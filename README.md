@@ -10,6 +10,10 @@ browser on the server, which you and Claude can both drive. Everything (tabs, hi
 output, conversations, working directory) is stored in LMDB, so it is still there
 after a restart or from another computer.
 
+lightshell is free and open source ([Apache-2.0](#license)). You run it on your
+own machine, for yourself. Before using Claude tabs, read
+[Sign-in and Anthropic's terms](#sign-in-and-anthropics-terms).
+
 ## Run
 
 ```
@@ -105,6 +109,29 @@ look local.
 for one user and restarts it if it stops. The steps are at the top of that
 file. Set a password before enabling it.
 
+## Projects and tabs
+
+A project is a folder on the server with its own row of tabs. Drag a tab to
+move it along the row; the order is kept.
+
+### Worktrees
+
+In a project that is a git repository, the **Worktrees** menu beside the tabs
+lists the repository's worktrees: other checkouts of it, each on its own
+branch, so separate pieces of work do not get in each other's way.
+
+- **Create** makes a worktree for a branch name in
+  `.claude/worktrees/<name>` inside the project, where Claude Code keeps its
+  own. A new branch starts at the current commit; an existing branch is checked
+  out as it is.
+- **+ Shell**, **+ Claude**, **+ Files** and **+ Changes** open a tab in that
+  worktree. Such a tab carries the worktree's name.
+- When Claude moves a conversation into a worktree by itself, its tab gets the
+  same label.
+- **Remove** deletes the worktree's folder and keeps the branch and its
+  commits. Tabs open in it go back to the project folder. A worktree with
+  uncommitted changes is removed only after a second confirmation.
+
 ## Shell tabs
 
 Each command is a block with its output, exit status and duration; the tab
@@ -126,19 +153,22 @@ keeps its history and working directory across restarts.
 
 A Changes tab shows what git says has changed in the project since the last
 commit: the branch, how far it is ahead or behind, and the changed and new
-files. Pick a file to see its differences. It refreshes by itself while it is
+files. One opened from the Worktrees menu shows that worktree instead. Pick a file to see its differences. It refreshes by itself while it is
 open, so you can watch what a command or Claude is changing. It only reads:
 staging, committing and discarding are done in a shell tab.
 
 ## Claude tabs
 
-Claude tabs run through the Claude Agent SDK, which drives the Claude Code
-executable on the server. That executable uses its own sign-in and settings:
-sign in once with `claude` in a terminal on the server (or set
+Claude tabs run through the Claude Agent SDK, which drives the unmodified
+Claude Code executable on the server. That executable uses its own sign-in and
+settings: sign in once with `claude` in a terminal on the server (or set
 `ANTHROPIC_API_KEY` before starting lightshell). lightshell does not read or
-store those credentials.
+store those credentials. See
+[Sign-in and Anthropic's terms](#sign-in-and-anthropics-terms) below.
 
-- Replies stream in; tool calls are shown as collapsible entries with their input and result.
+- Replies stream in; tool calls are shown as collapsible entries with their input and result. Two or more tool calls in a row fold into one line that says what they were; click it to see them.
+- Subagents and background commands that Claude starts are listed in a **Subagents** sidebar, which opens when one starts. Each shows its state, running time, tool calls and tokens. **Show work** shows what it was asked and what it did, **Find in chat** goes to where it was started, **Pause** and **Resume** hold a subagent before its next step, **Background** lets Claude go on while it keeps running, and **Stop** ends it for good. The tab shows how many are still running. When one finishes, Claude may start a turn by itself to deal with the result.
+- Meters at the bottom show how full the conversation's **Context** is and, when you are signed in with a subscription plan, how much of the plan's **5 hours** and **Week** allowances is used; hover for the numbers and the reset time. They appear after a tab's first turn and update after each turn. The plan figures come from a part of the Agent SDK that is marked experimental, so those two meters may stop working with a later SDK version.
 - In *Ask first* mode, edits and commands wait for Allow, Always allow or Deny in the tab.
 - *Accept edits* applies file edits without asking, *Plan only* changes nothing, and in *Auto* a safety check run by Claude Code approves routine actions by itself and asks only when it cannot decide. Modes that skip every check are not offered.
 - Type `/` for the slash commands of the server's Claude Code, including your own commands and skills: `/compact` summarizes the conversation to free up context, `/clear` starts over, `/context` and `/usage` report on the session. Their output appears in the conversation. Commands that open a dialog in Claude Code's terminal (such as `/config` or `/permissions`) have nothing to show here.
@@ -154,9 +184,40 @@ count is also in the browser tab's title. Tick **Notify me** in the sidebar for
 desktop notifications as well. Browsers allow those only over HTTPS or on
 `localhost`, so the box is not shown on a plain-HTTP network address.
 
-Anthropic's terms for the Agent SDK apply. In particular, a product offered to
-other people may not use claude.ai sign-in without Anthropic's approval; use
-API keys for that.
+### Sign-in and Anthropic's terms
+
+lightshell is not made, endorsed or supported by Anthropic. Claude tabs use
+Anthropic's Agent SDK and Claude Code, and Anthropic's terms apply to them.
+
+What lightshell does: it starts the unmodified Claude Code executable on your
+machine, which uses whatever sign-in that executable already has. lightshell
+has no sign-in screen for Claude, never sees your password or tokens, and
+sends your requests nowhere but to that executable. Each person installs
+lightshell themselves and uses their own Anthropic account.
+
+There are two ways to sign in, and they do not stand on the same footing:
+
+- **An API key** (`ANTHROPIC_API_KEY`, from the Claude Console, or a supported
+  cloud provider). This is what Anthropic tells developers building on the
+  Agent SDK to use, and it is certainly allowed. It is billed per use.
+- **Your Claude subscription** (signing in with `claude`). Anthropic's
+  [legal and compliance page](https://code.claude.com/docs/en/legal-and-compliance)
+  says: "Anthropic does not permit third-party developers to offer Claude.ai
+  login into their own applications, or to route requests through Free, Pro,
+  Max, or Ultra plan credentials on behalf of their users." The same page says
+  this does not "prevent an end user from signing in to the unmodified Claude
+  Code binary with their own Claude subscription". The author reads lightshell
+  as the second case, but **Anthropic has not confirmed that**, and it says it
+  may enforce these rules without notice. If you use your subscription here,
+  that is your own decision and at your own risk; read the page yourself, and
+  use an API key if you want to be sure.
+
+Whichever you use:
+
+- An install is for the person who runs it. Do not let other people use
+  Claude tabs through your sign-in, and do not offer lightshell to others as a
+  hosted service on a subscription. Sharing an account breaks Anthropic's terms.
+- Plan limits assume ordinary use by one person.
 
 ## Files tabs
 
@@ -241,7 +302,7 @@ npm run test:claude -w server   # live Claude tab test; uses the signed-in accou
 - `server/src/claude.ts`: one agent session per Claude tab
 - `server/src/complete.ts`: tab completion for shell tabs
 - `server/src/files.ts`: folder listings, file contents, file changes and uploads for Files tabs
-- `server/src/git.ts`: changed files and differences for Changes tabs
+- `server/src/git.ts`: changed files and differences for Changes tabs, and worktrees
 - `server/src/browser.ts`: the server-side browser behind Browser tabs
 - `server/src/browsertools.ts`: the browser tools given to Claude tabs
 - `server/src/auth.ts`: access token, password and wrong-guess limits
@@ -249,7 +310,7 @@ npm run test:claude -w server   # live Claude tab test; uses the signed-in accou
 - `server/src/selfsign.ts`: the certificate made for `--https`
 - `server/src/manager.ts`: projects, tabs, running commands and conversations
 - `server/src/index.ts`: HTTP, WebSocket and authentication
-- `web/src`: React client; `ansi.ts` renders terminal output as text, `Term.tsx` is the terminal for full-screen programs
+- `web/src`: React client; `ansi.ts` renders terminal output as text, `Term.tsx` is the terminal for full-screen programs, `Worktrees.tsx` is the Worktrees menu
 - `contrib/lightshell.service`: systemd unit
 - `.github/workflows/test.yml`: runs the smoke test on Linux and Windows
 
@@ -262,3 +323,22 @@ npm run test:claude -w server   # live Claude tab test; uses the signed-in accou
 - Files tabs: moving files between folders, downloading folders, PDF preview, live refresh when files change
 - Changes tabs: staging, committing, discarding
 - Claude tabs: slash commands that need Claude Code's terminal dialogs, attachments other than images
+- Dragging tabs on touch screens
+
+## License
+
+lightshell's own code is licensed under the Apache License, Version 2.0; see
+[LICENSE](LICENSE). Copyright 2026 XCiteDB LLC.
+
+That licence covers lightshell only. `npm install` downloads other packages
+under their own licences, mostly MIT, Apache-2.0, ISC and BSD. Two are worth
+knowing about:
+
+- `@anthropic-ai/claude-agent-sdk`, and the Claude Code executable it
+  includes, are not open source. They are Anthropic's and are used under
+  Anthropic's terms. lightshell does not include or redistribute them; npm
+  fetches them from Anthropic's package.
+- `lightningcss` (MPL-2.0) is used only while building the web client.
+
+"Claude" and "Claude Code" are Anthropic's names. lightshell is an independent
+project.
