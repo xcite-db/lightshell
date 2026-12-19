@@ -90,27 +90,50 @@ export class Auth {
     if (!this.password) {
       return { ok: false, message: 'That is not the access token, and no password is set on this server.' };
     }
+    const problem = await this.wrongPassword(given.password);
+    return problem ? { ok: false, message: problem } : { ok: true, byPassword: true };
+  }
+
+  /** Why `password` is not accepted as the current password, or null when it is right. Wrong guesses count towards the pause. */
+  private async wrongPassword(password: string): Promise<string | null> {
+    if (!this.password) return 'No password is set on this server.';
     const wait = this.lockedUntil - Date.now();
     if (wait > 0) {
       const secs = Math.ceil(wait / 1000);
-      return {
-        ok: false,
-        message: `Too many wrong passwords. Try again in ${secs >= 90 ? `${Math.ceil(secs / 60)} minutes` : `${secs} seconds`}.`,
-      };
+      return `Too many wrong passwords. Try again in ${secs >= 90 ? `${Math.ceil(secs / 60)} minutes` : `${secs} seconds`}.`;
     }
     // Count the attempt before the slow part, so guesses sent in parallel are all counted.
     const attempt = ++this.failures;
     if (attempt >= FREE_ATTEMPTS) {
       this.lockedUntil = Date.now() + Math.min(MAX_LOCK_MS, FIRST_LOCK_MS * 2 ** (attempt - FREE_ATTEMPTS));
     }
-    const hash = await derive(given.password, this.password.salt);
+    const hash = await derive(password, this.password.salt);
     if (same(hash, this.password.hash)) {
       this.failures = 0;
       this.lockedUntil = 0;
-      return { ok: true, byPassword: true };
+      return null;
     }
     await new Promise((r) => setTimeout(r, 400));
-    return { ok: false, message: 'Wrong password.' };
+    return 'Wrong password.';
+  }
+
+  /**
+   * Sets, changes or removes (null) the password on behalf of a signed-in browser. When a
+   * password exists, the current one must be given; the access token does not stand in for it.
+   */
+  async changePassword(current: unknown, next: string | null): Promise<void> {
+    if (this.password) {
+      if (typeof current !== 'string' || !current) throw new Error('Type the current password.');
+      const problem = await this.wrongPassword(current);
+      if (problem) throw new Error(problem === 'Wrong password.' ? 'The current password is wrong.' : problem);
+    } else if (next === null) return;
+    if (next !== null && next.length > 1000) throw new Error('That password is too long.');
+    try {
+      await this.setPassword(next);
+    } catch (err) {
+      const text = err instanceof Error ? err.message : String(err);
+      throw new Error(text[0].toUpperCase() + text.slice(1) + '.');
+    }
   }
 }
 

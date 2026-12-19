@@ -243,6 +243,17 @@ async function handle(ws: WebSocket, viewer: Viewer, m: ClientMsg): Promise<void
     case 'fsOp':
       for (const out of await manager.fsOp(m.proj, m.tab, m.op, String(m.path), m.name === undefined ? undefined : String(m.name))) send(ws, out);
       return;
+    case 'setPassword': {
+      try {
+        await auth.changePassword(m.current, m.password === null ? null : String(m.password));
+      } catch (err) {
+        return send(ws, { type: 'passwordSet', ok: false, error: err instanceof Error ? err.message : String(err), hasPassword: auth.hasPassword });
+      }
+      send(ws, { type: 'passwordSet', ok: true, token: auth.token, hasPassword: auth.hasPassword });
+      // The access token changed with it: every other browser has to sign in again.
+      for (const other of clients) if (other !== ws) other.close(4401, 'sign in again');
+      return;
+    }
     case 'gitStatus':
       return send(ws, await manager.gitStatus(m.proj, m.tab));
     case 'gitDiff':
@@ -287,7 +298,7 @@ wss.on('connection', (ws) => {
           clients.add(ws);
           send(ws, {
             type: 'authOk',
-            info: { platform: process.platform, home: homedir(), shell: shell.path, version: VERSION },
+            info: { platform: process.platform, home: homedir(), shell: shell.path, version: VERSION, hasPassword: auth.hasPassword },
             // Lets the browser stay signed in without keeping the password.
             token: result.byPassword ? auth.token : undefined,
           });
@@ -317,6 +328,9 @@ async function stop(): Promise<void> {
   https?.close();
   await manager.shutdown();
   await store.close();
+  // On Windows a normal exit can wait forever on a terminal helper that has already failed.
+  // Everything is saved by now, so end the process outright there.
+  if (process.platform === 'win32') process.kill(process.pid);
   process.exit(0);
 }
 process.on('SIGINT', () => void stop());

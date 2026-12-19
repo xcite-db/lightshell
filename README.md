@@ -47,8 +47,11 @@ remembers the sign-in, so you type it once per browser.
 - `--set-password` asks twice without showing the text, stores only a salted
   hash, and exits. In scripts, put the password in `LIGHTSHELL_PASSWORD`.
   `--clear-password` removes it.
+- The password can also be set, changed or removed in the web app, from the
+  link at the bottom of the sidebar. Changing or removing one asks for the
+  current password; the access token does not stand in for it.
 - Changing or removing the password replaces the access token, which signs
-  every browser out.
+  every browser out except the one it was changed from.
 - After 5 wrong passwords, password sign-in pauses for 30 seconds, doubling up
   to 15 minutes. The access token keeps working meanwhile.
 - `--lan` is short for `--host 0.0.0.0`. Your firewall may ask to allow it.

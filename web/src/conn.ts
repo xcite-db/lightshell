@@ -305,6 +305,15 @@ class Conn {
     }
   }
 
+  /** How the last password change went; null while none was asked for or one is under way. */
+  passwordResult: { ok: boolean; error?: string; had: boolean } | null = null;
+
+  /** Sets or changes the password, or removes it with null. */
+  setPassword(current: string | undefined, password: string | null): void {
+    this.passwordResult = null;
+    this.send({ type: 'setPassword', current, password });
+  }
+
   private taps = new Set<(m: ServerMsg) => void>();
 
   /** Lets a pane read the server's messages itself, for answers that only it cares about. */
@@ -414,6 +423,14 @@ class Conn {
           localStorage.setItem(TOKEN_KEY, m.token);
         }
         this.typed = null;
+        break;
+      case 'passwordSet':
+        if (m.ok && m.token) {
+          this.token = m.token;
+          localStorage.setItem(TOKEN_KEY, m.token);
+        }
+        if (this.info) this.info = { ...this.info, hasPassword: m.hasPassword };
+        this.passwordResult = { ok: m.ok, error: m.error, had: this.passwordResult?.had ?? false };
         break;
       case 'authFailed':
         this.status = 'needToken';

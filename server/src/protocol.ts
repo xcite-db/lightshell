@@ -181,6 +181,8 @@ export interface ServerInfo {
   home: string;
   shell: string;
   version: string;
+  /** Whether a password is set, for the password dialog. */
+  hasPassword: boolean;
 }
 
 export type ClientMsg =
@@ -250,12 +252,16 @@ export type ClientMsg =
   /** Files tabs: `path` is the folder for mkdir and create, the item for rename and delete; `name` the new name. */
   | { type: 'fsOp'; proj: string; tab: string; op: 'mkdir' | 'create' | 'rename' | 'delete'; path: string; name?: string }
   | { type: 'gitStatus'; proj: string; tab: string }
-  | { type: 'gitDiff'; proj: string; tab: string; path: string };
+  | { type: 'gitDiff'; proj: string; tab: string; path: string }
+  /** Sets or changes the password, or removes it with `password: null`. `current` is needed when one is set. */
+  | { type: 'setPassword'; current?: string; password: string | null };
 
 export type ServerMsg =
   /** `token` is sent after a password sign-in, for the browser to keep. */
   | { type: 'authOk'; info: ServerInfo; token?: string }
   | { type: 'authFailed'; message?: string }
+  /** Answer to setPassword. On success `token` is the new access token, for this browser to keep. */
+  | { type: 'passwordSet'; ok: boolean; error?: string; token?: string; hasPassword: boolean }
   | { type: 'projects'; projects: ProjectView[] }
   | {
       type: 'history';

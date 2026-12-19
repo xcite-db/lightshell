@@ -468,6 +468,103 @@ function Terminal({ proj, tab, state, home, tick }: { proj: string; tab: TabView
   );
 }
 
+// ---------- password ----------
+
+/** Plain HTTP to anything but this computer sends what is typed unencrypted. */
+const openLine = location.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(location.hostname) && !location.hostname.endsWith('.localhost');
+
+function PasswordBox({ has, result }: { has: boolean; result: { ok: boolean; error?: string } | null }) {
+  const [open, setOpen] = useState(false);
+  const [current, setCurrent] = useState('');
+  const [next, setNext] = useState('');
+  const [again, setAgain] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!busy || !result) return;
+    setBusy(false);
+    if (!result.ok) return setProblem(result.error ?? 'The password was not changed.');
+    setOpen(false);
+    setCurrent('');
+    setNext('');
+    setAgain('');
+    setNote(has ? 'Password saved. Other browsers have to sign in again.' : 'Password removed. Other browsers have to sign in again.');
+  }, [result]);
+
+  const ask = (password: string | null) => {
+    setProblem(null);
+    if (password !== null && password !== again) return setProblem('The two new passwords are not the same.');
+    if (password !== null && password.length < 8) return setProblem('The password must have at least 8 characters.');
+    if (has && !current) return setProblem('Type the current password.');
+    setBusy(true);
+    conn.setPassword(has ? current : undefined, password);
+  };
+
+  if (!open)
+    return (
+      <div className="password-closed">
+        <button
+          className="link"
+          onClick={() => {
+            setOpen(true);
+            setNote(null);
+            setProblem(null);
+          }}
+          title="A password lets you sign in from another computer without the access token"
+        >
+          {has ? 'Change password' : 'Set a password'}
+        </button>
+        {note && <div className="muted">{note}</div>}
+      </div>
+    );
+
+  return (
+    <form
+      className="project-form password-form"
+      onSubmit={(e) => {
+        e.preventDefault();
+        ask(next);
+      }}
+    >
+      {has && (
+        <label>
+          Current password
+          <input type="password" autoFocus autoComplete="current-password" value={current} onChange={(e) => setCurrent(e.target.value)} />
+        </label>
+      )}
+      <label>
+        New password
+        <input type="password" autoFocus={!has} autoComplete="new-password" value={next} onChange={(e) => setNext(e.target.value)} />
+      </label>
+      <label>
+        Type it again
+        <input type="password" autoComplete="new-password" value={again} onChange={(e) => setAgain(e.target.value)} />
+      </label>
+      {openLine && <div className="muted">This connection is not encrypted, so the password can be read by others on this network.</div>}
+      {problem && (
+        <div className="msg error" role="alert">
+          {problem}
+        </div>
+      )}
+      <div className="row">
+        <button className="primary small" disabled={busy}>
+          {has ? 'Change' : 'Set password'}
+        </button>
+        <button type="button" className="ghost small" onClick={() => setOpen(false)}>
+          Cancel
+        </button>
+      </div>
+      {has && (
+        <button type="button" className="link" disabled={busy} onClick={() => ask(null)} title="After this, only the access token signs in">
+          Remove the password
+        </button>
+      )}
+    </form>
+  );
+}
+
 // ---------- inline rename ----------
 
 function Editable({ value, onSave, className }: { value: string; onSave: (v: string) => void; className?: string }) {
@@ -706,6 +803,7 @@ export function App() {
             + New project
           </button>
         )}
+        {c.info && <PasswordBox has={c.info.hasPassword} result={c.passwordResult} />}
         {c.canNotify && (
           <label className="notify" title="Show a desktop notification when Claude finishes or needs an answer, or a long command ends, while you are looking elsewhere">
             <input type="checkbox" checked={c.notifyOn} onChange={(e) => void conn.setNotify(e.target.checked)} />

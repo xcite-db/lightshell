@@ -738,3 +738,11 @@ button.danger { background: var(--bad); color: #fff; border-radius: 5px; padding
 .notify input { width: auto; flex: none; margin: 0; }
 .notify + .foot { margin-top: 0; }
 @media (hover: none) { .entry-tools { display: flex; position: static; transform: none; } .entry-row { display: flex; align-items: center; } .entry-row .entry { flex: 1; min-width: 0; } }
+
+/* Password box in the sidebar */
+.password-closed { margin-top: auto; padding: 6px 12px 0; font-size: 12px; }
+.password-closed .muted, .password-form .muted { color: var(--muted); font-size: 12px; margin-top: 4px; }
+.password-form { margin-top: auto; }
+.password-form .row { display: flex; gap: 6px; }
+.password-closed + .notify, .password-form + .notify { margin-top: 0; }
+.password-closed + .foot, .password-form + .foot { margin-top: 0; }

@@ -63,7 +63,7 @@ function stopServer(s: Server): Promise<void> {
 
 class Client {
   projects: ProjectView[] = [];
-  private ws!: WebSocket;
+  ws!: WebSocket;
   private waiters: { test: (m: ServerMsg) => boolean; resolve: (m: ServerMsg) => void }[] = [];
   /** Live output keyed by sequence number, for the tab named in watch. */
   output = new Map<number, string>();
@@ -433,6 +433,41 @@ async function main(): Promise<void> {
   const refused = c.wait<Extract<ServerMsg, { type: 'error' }>>((m) => m.type === 'error');
   c.send({ type: 'fsReveal', proj, path: 'nothing-here.txt', base: filesDir });
   check('a path that does not exist is reported', /No file or folder/.test((await refused).message));
+
+  // ---- Password set from the web app ----
+  // A fresh server: the pause from the wrong guesses above is over.
+  c.close();
+  await stopServer(server);
+  server = await startServer();
+  c = new Client();
+  await c.connect(server.token);
+  type PwMsg = Extract<ServerMsg, { type: 'passwordSet' }>;
+  const pw = async (current: string | undefined, password: string | null) => {
+    const got = c.wait<PwMsg>((m) => m.type === 'passwordSet');
+    c.send({ type: 'setPassword', current, password });
+    return got;
+  };
+  const webPw = 'set from the browser 1';
+  let changed = await pw(undefined, webPw);
+  check('changing the password needs the current one', !changed.ok && /current password/i.test(changed.error ?? ''), changed);
+  changed = await pw(server.token, webPw);
+  check('the access token does not stand in for the current password', !changed.ok && /wrong/i.test(changed.error ?? ''), changed);
+  changed = await pw('correct horse battery', 'short');
+  check('a short new password is refused from the web app too', !changed.ok && /at least 8/.test(changed.error ?? ''), changed);
+  const second = new Client();
+  await second.connect(server.token);
+  const kicked = new Promise<number>((res) => second.ws.once('close', (code) => res(code)));
+  changed = await pw('correct horse battery', webPw);
+  check('the password is changed and this browser gets the new token', changed.ok && !!changed.token && changed.token !== server.token && changed.hasPassword, changed.ok);
+  check('other browsers are signed out', (await Promise.race([kicked, new Promise<number>((r) => setTimeout(() => r(0), 3000))])) === 4401);
+  check('the old token stops working and the new password signs in', (await signIn({ type: 'auth', token: server.token })).type === 'authFailed' && (await signIn({ type: 'auth', password: webPw })).type === 'authOk');
+  server.token = changed.token!;
+  changed = await pw(webPw, null);
+  check('the password can be removed', changed.ok && !changed.hasPassword && (await signIn({ type: 'auth', password: webPw })).type === 'authFailed', changed.ok);
+  server.token = changed.token!;
+  changed = await pw(undefined, webPw);
+  check('a first password needs only the sign-in', changed.ok && changed.hasPassword, changed);
+  server.token = changed.token!;
 
   // ---- Files tab: create, rename, delete, upload ----
   const op = async (m: Omit<Extract<ClientMsg, { type: 'fsOp' }>, 'type' | 'proj' | 'tab'>) => {
