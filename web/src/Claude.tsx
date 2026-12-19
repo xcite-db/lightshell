@@ -1,5 +1,5 @@
 import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import type { ClaudeEvent, ClaudeMode, ClaudeTask, ProjectView } from '../../server/src/protocol.ts';
+import type { ClaudeEvent, ClaudeMode, ClaudeTask, ProjectView, QuotaWindow } from '../../server/src/protocol.ts';
 import { conn, useConn, type ClaudeTabState } from './conn.ts';
 import { Markdown } from './markdown.tsx';
 import { PathContext } from './paths.tsx';
@@ -461,120 +461,216 @@ function elapsed(ms: number): string {
 
 const tokens = (n: number): string => (n >= 1000 ? `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1)}k tokens` : `${n} tokens`);
 
-/** Tasks the user cleared from the list, by tab. */
-const clearedTasks = new Map<string, Set<string>>();
+/** The tool call a subagent's entry belongs to, when it is one. */
+const parentOf = (e: ClaudeEvent): string | undefined => (e.k === 'tool' || e.k === 'text' || e.k === 'thinking' ? e.parent : undefined);
 
-function Tasks({ tasks, proj, tab, onShow }: { tasks: ClaudeTask[]; proj: string; tab: string; onShow: (toolId: string) => void }) {
-  const tabKey = `${proj}#${tab}`;
-  const [open, setOpen] = useState(true);
-  const [, repaint] = useState(0);
-  const cleared = clearedTasks.get(tabKey);
-  const list = tasks.filter((t) => !cleared?.has(t.id));
-  const running = list.filter((t) => t.status === 'running');
-  const background = running.filter((t) => t.background).length;
-  const waitedFor = running.length - background;
-  const finished = list.length - running.length;
+/**
+ * Per tab, once the user opened or closed the sidebar: 'open', or the tasks that were listed when it was closed.
+ * A closed one opens again when a new subagent or background command starts.
+ */
+const sideChoice = new Map<string, 'open' | Set<string>>();
+/** Tasks whose work is shown in the sidebar, by tab and task. */
+const openWork = new Set<string>();
 
-  // Running times move on by themselves.
-  useEffect(() => {
-    if (!running.length || !open) return;
-    const timer = window.setInterval(() => repaint((n) => n + 1), 1000);
-    return () => clearInterval(timer);
-  }, [running.length > 0, open]);
+function taskStatus(t: ClaudeTask, child: boolean): string {
+  if (t.status !== 'running') return t.status;
+  if (t.paused) return t.held ? 'paused' : 'pausing';
+  return t.background ? 'in the background' : child ? 'its agent is waiting' : 'Claude is waiting';
+}
 
-  if (!list.length) return null;
-  const clear = () => {
-    clearedTasks.set(tabKey, new Set([...(cleared ?? []), ...list.filter((t) => t.status !== 'running').map((t) => t.id)]));
-    repaint((n) => n + 1);
+function TaskCard({ t, child, work, proj, tab, onShow }: { t: ClaudeTask; child: boolean; work: ClaudeEvent[]; proj: string; tab: string; onShow: (toolId: string) => void }) {
+  const workKey = `${proj}#${tab}#${t.id}`;
+  const [open, setOpen] = useState(() => openWork.has(workKey));
+  const live = t.status === 'running';
+  const asking = work.some((e) => e.k === 'tool' && e.perm === 'pending');
+  const shown = open || asking;
+  const steps = work.filter((e) => e.k === 'tool').length;
+  const act = (type: 'claudeTaskStop' | 'claudeTaskBackground' | 'claudeTaskPause' | 'claudeTaskResume' | 'claudeTaskRemove') =>
+    conn.send({ type, proj, tab, id: t.id });
+  const what = t.kind === 'agent' ? 'subagent' : 'command';
+  const remove = () => {
+    if (live && !confirm(`Stop this ${what} and take it off the list? What it has done so far is kept; it cannot be continued.`)) return;
+    act('claudeTaskRemove');
   };
-  const title = [
-    background ? `${background} running in the background` : '',
-    waitedFor ? `${waitedFor} being waited for` : '',
-    finished ? `${finished} finished` : '',
-  ]
-    .filter(Boolean)
-    .join(' · ');
-  const now = Date.now();
-  // Running first, the newest on top; what a subagent started comes right under it.
-  const byAge = [...list].sort((a, b) => Number(b.status === 'running') - Number(a.status === 'running') || b.started - a.started);
-  const ids = new Set(list.map((t) => t.id));
-  const rows: (ClaudeTask & { child?: boolean })[] = [];
-  for (const t of byAge) {
-    if (t.parent && ids.has(t.parent)) continue;
-    rows.push(t, ...byAge.filter((x) => x.parent === t.id).map((x) => ({ ...x, child: true })));
-  }
-
+  const toggle = () => {
+    if (open) openWork.delete(workKey);
+    else openWork.add(workKey);
+    setOpen(!open);
+  };
+  const facts = [
+    elapsed((t.ended ?? Date.now()) - t.started),
+    t.toolUses ? `${t.toolUses} tool ${t.toolUses === 1 ? 'call' : 'calls'}` : '',
+    t.tokens ? tokens(t.tokens) : '',
+  ].filter(Boolean);
+  const note =
+    t.paused
+      ? t.held
+        ? 'It waits here until you resume it.'
+        : 'It finishes the step it is in, then waits.'
+      : (t.summary !== t.description && t.summary) || (live && t.lastTool ? `Using ${toolLabel(t.lastTool)}` : '');
   return (
-    <section className="tasks" aria-label="Subagents and background commands">
-      <div className="tasks-head">
-        <button className="tasks-toggle" onClick={() => setOpen(!open)} aria-expanded={open}>
-          <span className="caret" aria-hidden="true">
-            {open ? '▾' : '▸'}
-          </span>
-          {running.length > 0 && <span className="spinner" />}
-          <span>{title}</span>
+    <li className={`task ${t.status}${t.paused ? ' paused' : ''}${child ? ' child' : ''}${asking ? ' asking' : ''}`}>
+      <div className="task-line">
+        <span className="task-mark" aria-hidden="true">
+          {live ? t.paused && t.held ? '‖' : <span className="spinner" /> : t.status === 'completed' ? '✓' : t.status === 'failed' ? '✕' : '■'}
+        </span>
+        <span className="badge">{t.kind === 'agent' ? t.agent || 'Agent' : t.kind === 'shell' ? 'Shell' : t.kind}</span>
+        <span className="task-state">{taskStatus(t, child)}</span>
+        <button className="x" onClick={remove} aria-label={`Delete this ${what}`} title={live ? 'Stop it and take it off this list' : 'Take it off this list'}>
+          ×
         </button>
-        {open && finished > 0 && (
-          <button className="link" onClick={clear} title="Take the finished ones off this list">
-            Clear finished
+      </div>
+      <div className="task-desc" title={t.prompt || t.description}>
+        {t.description || 'No description'}
+      </div>
+      <div className="task-facts">{facts.join(' · ')}</div>
+      {note && <div className="task-facts">{note}</div>}
+      <div className="task-acts">
+        {live && t.kind === 'agent' && !t.paused && (
+          <button className="ghost bordered small" onClick={() => act('claudeTaskPause')} title="Keep it from going on. It finishes the step it is in, then waits until you resume it.">
+            Pause
+          </button>
+        )}
+        {live && t.paused && (
+          <button className="primary small" onClick={() => act('claudeTaskResume')} title="Let it go on from where it waits">
+            Resume
+          </button>
+        )}
+        {live && !t.background && t.tool && (
+          <button className="ghost bordered small" onClick={() => act('claudeTaskBackground')} title="Let Claude go on while this keeps running">
+            Background
+          </button>
+        )}
+        {live && (
+          <button className="stop small" onClick={() => act('claudeTaskStop')} title="Stop only this one. It cannot be continued afterwards.">
+            Stop
+          </button>
+        )}
+        {(work.length > 0 || t.prompt) && (
+          <button className="link" onClick={toggle} aria-expanded={shown} title="What it was asked and what it did">
+            {shown ? 'Hide work' : steps ? `Show work (${steps})` : 'Show work'}
+          </button>
+        )}
+        {t.tool && !child && (
+          <button className="link" onClick={() => onShow(t.tool!)} title="Go to where this was started in the conversation">
+            Find in chat
           </button>
         )}
       </div>
-      {open && (
-        <ul>
-          {rows.map((t) => {
-            const live = t.status === 'running';
-            const facts = [
-              live ? (t.background ? 'in the background' : t.child ? 'its agent is waiting' : 'Claude is waiting') : t.status === 'stopped' ? 'stopped' : t.status,
-              elapsed((t.ended ?? now) - t.started),
-              t.toolUses ? `${t.toolUses} tool ${t.toolUses === 1 ? 'call' : 'calls'}` : '',
-              t.tokens ? tokens(t.tokens) : '',
-            ].filter(Boolean);
-            const note = (t.summary !== t.description && t.summary) || (live && t.lastTool ? `Using ${toolLabel(t.lastTool)}` : '');
-            return (
-              <li key={t.id} className={`task ${t.status}${t.child ? ' child' : ''}`}>
-                <span className="task-mark" aria-hidden="true">
-                  {live ? <span className="spinner" /> : t.status === 'completed' ? '✓' : t.status === 'failed' ? '✕' : '■'}
-                </span>
-                <span className="task-main">
-                  <span className="task-line">
-                    <span className="badge">{t.kind === 'agent' ? t.agent || 'Agent' : t.kind === 'shell' ? 'Shell' : t.kind}</span>
-                    <span className="task-desc" title={t.description}>
-                      {t.description || 'No description'}
-                    </span>
-                  </span>
-                  <span className="task-facts">
-                    {facts.join(' · ')}
-                    {note ? ` · ${note}` : ''}
-                  </span>
-                </span>
-                {t.tool && (
-                  <button className="link" onClick={() => onShow(t.tool!)} title="Go to where this was started in the conversation">
-                    Show
-                  </button>
-                )}
-                {live && !t.background && t.tool && (
-                  <button
-                    className="ghost bordered small"
-                    onClick={() => conn.send({ type: 'claudeTaskBackground', proj, tab, id: t.id })}
-                    title="Let Claude go on while this keeps running"
-                  >
-                    Background
-                  </button>
-                )}
-                {live && (
-                  <button className="stop" onClick={() => conn.send({ type: 'claudeTaskStop', proj, tab, id: t.id })} title="Stop only this one">
-                    Stop
-                  </button>
-                )}
-              </li>
-            );
-          })}
-        </ul>
+      {shown && (
+        <div className="task-work">
+          {t.prompt && (
+            <details className="thinking">
+              <summary>What it was asked</summary>
+              <div className="plain">{t.prompt}</div>
+            </details>
+          )}
+          {work.map((e) => (
+            <Entry key={e.seq} e={e} proj={proj} tab={tab} />
+          ))}
+          {!work.length && <div className="task-facts">Nothing to show yet.</div>}
+        </div>
       )}
-    </section>
+    </li>
   );
 }
+
+/** The sidebar of a Claude tab: its subagents and background commands, with what each one did. */
+function TaskSide({ tasks, events, proj, tab, onShow, onClose }: { tasks: ClaudeTask[]; events: ClaudeEvent[]; proj: string; tab: string; onShow: (toolId: string) => void; onClose: () => void }) {
+  const [, repaint] = useState(0);
+  const running = tasks.filter((t) => t.status === 'running');
+  const finished = tasks.filter((t) => t.status !== 'running');
+
+  // Running times move on by themselves.
+  useEffect(() => {
+    if (!running.length) return;
+    const timer = window.setInterval(() => repaint((n) => n + 1), 1000);
+    return () => clearInterval(timer);
+  }, [running.length > 0]);
+
+  const work = useMemo(() => {
+    const tools = new Set(tasks.map((t) => t.tool).filter(Boolean));
+    const by = new Map<string, ClaudeEvent[]>();
+    for (const e of events) {
+      const p = parentOf(e);
+      if (!p || !tools.has(p)) continue;
+      const list = by.get(p);
+      if (list) list.push(e);
+      else by.set(p, [e]);
+    }
+    return by;
+  }, [tasks, events]);
+
+  // Running first, the newest on top; what a subagent started comes right under it.
+  const byAge = [...tasks].sort((a, b) => Number(b.status === 'running') - Number(a.status === 'running') || b.started - a.started);
+  const ids = new Set(tasks.map((t) => t.id));
+  const rows: { t: ClaudeTask; child: boolean }[] = [];
+  for (const t of byAge) {
+    if (t.parent && ids.has(t.parent)) continue;
+    rows.push({ t, child: false }, ...byAge.filter((x) => x.parent === t.id).map((x) => ({ t: x, child: true })));
+  }
+  const paused = running.filter((t) => t.paused).length;
+  const title = [running.length - paused ? `${running.length - paused} running` : '', paused ? `${paused} paused` : '', finished.length ? `${finished.length} finished` : '']
+    .filter(Boolean)
+    .join(' · ');
+
+  return (
+    <aside className="side" aria-label="Subagents and background commands">
+      <div className="side-head">
+        <span className="side-title">
+          <strong>Subagents</strong>
+          <span className="task-facts">{title}</span>
+        </span>
+        {finished.length > 0 && (
+          <button
+            className="link"
+            onClick={() => finished.forEach((t) => conn.send({ type: 'claudeTaskRemove', proj, tab, id: t.id }))}
+            title="Take the finished ones off this list"
+          >
+            Clear finished
+          </button>
+        )}
+        <button className="x" onClick={onClose} aria-label="Close the subagents sidebar" title="Close. It opens again when a new subagent starts.">
+          ×
+        </button>
+      </div>
+      <ul>
+        {rows.map(({ t, child }) => (
+          <TaskCard key={t.id} t={t} child={child} work={(t.tool && work.get(t.tool)) || NO_WORK} proj={proj} tab={tab} onShow={onShow} />
+        ))}
+      </ul>
+    </aside>
+  );
+}
+
+const NO_WORK: ClaudeEvent[] = [];
+
+// ---------- context and plan limits ----------
+
+/** A small bar that fills as something is used up; it turns amber, then red, near the end. */
+function Meter({ label, used, title }: { label: string; used: number; title: string }) {
+  const level = used >= 90 ? ' bad' : used >= 75 ? ' warn' : '';
+  const text = `${Math.max(0, Math.min(100, Math.round(used)))}% used`;
+  return (
+    <span className={`meter${level}`} title={title} role="meter" aria-label={label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(used)} aria-valuetext={`${label}: ${text}`}>
+      {label}
+      <span className="meter-bar" aria-hidden="true">
+        <span style={{ width: `${Math.max(0, Math.min(100, used))}%` }} />
+      </span>
+      {text}
+    </span>
+  );
+}
+
+function resetText(w: QuotaWindow): string {
+  if (!w.resets) return '';
+  const d = new Date(w.resets);
+  const sameDay = d.toDateString() === new Date().toDateString();
+  const time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  return ` It starts again from zero ${sameDay ? `at ${time}` : `on ${d.toLocaleDateString([], { weekday: 'long', month: 'short', day: 'numeric' })} at ${time}`}.`;
+}
+
+const kTokens = (n: number): string => (n >= 1000 ? `${Math.round(n / 1000)}k` : String(n));
 
 const drafts = new Map<string, string>();
 const draftImages = new Map<string, Attachment[]>();
@@ -595,6 +691,7 @@ export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; s
   const lastHeight = useRef(0);
   const firstSeq = useRef<number | undefined>(undefined);
   const busy = tab.busy;
+  const quota = useConn().quota;
 
   const [atts, setAtts] = useState<Attachment[]>(() => draftImages.get(draftKey) ?? []);
   const picker = useRef<HTMLInputElement>(null);
@@ -721,7 +818,26 @@ export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; s
     }
   };
 
-  const items = useMemo(() => fold(state.events), [state.events]);
+  // What the listed subagents did is shown in the sidebar, not in the conversation.
+  const sideTools = useMemo(() => new Set(state.tasks.map((t) => t.tool).filter(Boolean)), [state.tasks]);
+  const items = useMemo(
+    () => fold(sideTools.size ? state.events.filter((e) => !sideTools.has(parentOf(e))) : state.events),
+    [state.events, sideTools],
+  );
+  // The sidebar opens when a subagent or background command starts, and whenever one of them needs an answer.
+  const [, repaintSide] = useState(0);
+  const choice = sideChoice.get(draftKey);
+  const sideAsking = state.events.some((e) => e.k === 'tool' && e.perm === 'pending' && !!e.parent && sideTools.has(e.parent));
+  const sideOpen =
+    state.tasks.length > 0 &&
+    (sideAsking ||
+      choice === 'open' ||
+      // A command Claude is waiting for does not open it; that one is already in the conversation.
+      state.tasks.some((t) => (t.kind === 'agent' || t.background) && !(choice && choice.has(t.id))));
+  const setSide = (open: boolean) => {
+    sideChoice.set(draftKey, open ? 'open' : new Set(state.tasks.map((t) => t.id)));
+    repaintSide((n) => n + 1);
+  };
   const [reveal, setReveal] = useState<Reveal | null>(null);
   const show = useCallback(
     (id: string) => {
@@ -741,6 +857,7 @@ export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; s
 
   return (
     <div className="terminal claude">
+      <div className="claude-main">
       <div
         className="scroll"
         ref={scroller}
@@ -820,7 +937,6 @@ export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; s
         }}
       >
         <div className="chat">
-          <Tasks tasks={state.tasks} proj={proj} tab={tab.id} onShow={show} />
           {atts.length > 0 && (
             <div className="thumbs draft">
               {atts.map((a, i) => (
@@ -939,9 +1055,51 @@ export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; s
             </label>
             {tab.model && <span className="model" title="The model the last reply came from">{tab.model}</span>}
             {tab.sessionId && <span title={`Session ${tab.sessionId}`}>resumable</span>}
+            {state.tasks.length > 0 && (
+              <button
+                className="link side-toggle"
+                onClick={() => setSide(!sideOpen)}
+                aria-expanded={sideOpen}
+                title={sideOpen ? 'Hide the subagents sidebar' : 'Show the subagents and background commands of this conversation'}
+              >
+                {(() => {
+                  const live = state.tasks.filter((t) => t.status === 'running').length;
+                  return live ? `Subagents · ${live} running` : 'Subagents';
+                })()}
+              </button>
+            )}
+            <span className="meters">
+              {state.context && (
+                <Meter
+                  label="Context"
+                  used={state.context.pct}
+                  title={`${kTokens(state.context.tokens)} of ${kTokens(state.context.max)} tokens of this conversation's context are in use. When it fills up, earlier messages are replaced by a summary.`}
+                />
+              )}
+              {quota?.session && (
+                <Meter
+                  label="5 hours"
+                  used={quota.session.used}
+                  title={`${Math.round(quota.session.used)}% of your plan's five-hour allowance is used.${resetText(quota.session)}`}
+                />
+              )}
+              {quota?.week && (
+                <Meter
+                  label="Week"
+                  used={quota.week.used}
+                  title={`${Math.round(quota.week.used)}% of your plan's weekly allowance is used.${resetText(quota.week)}`}
+                />
+              )}
+            </span>
           </div>
         </div>
       </div>
+      </div>
+      {sideOpen && (
+        <PathContext.Provider value={openPath}>
+          <TaskSide tasks={state.tasks} events={state.events} proj={proj} tab={tab.id} onShow={show} onClose={() => setSide(false)} />
+        </PathContext.Provider>
+      )}
     </div>
   );
 }

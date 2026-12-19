@@ -777,24 +777,39 @@ button.danger { background: var(--bad); color: #fff; border-radius: 5px; padding
 .run-body { margin-left: 10px; padding-left: 10px; border-left: 2px solid var(--line); }
 .tool.flash { outline: 2px solid var(--accent); outline-offset: 1px; }
 
-/* Claude tabs: subagents and background commands */
-.tasks { margin-bottom: 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); font-size: 12.5px; }
-.tasks-head { display: flex; align-items: center; gap: 10px; padding-right: 10px; }
-.tasks-toggle { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; text-align: left; padding: 5px 10px; color: var(--fg); }
-.tasks ul { list-style: none; margin: 0; padding: 0; max-height: 190px; overflow-y: auto; border-top: 1px solid var(--line); }
-.task { display: flex; align-items: center; gap: 8px; padding: 5px 10px; }
-.task + .task { border-top: 1px solid var(--line); }
-.task.child { padding-left: 28px; }
+/* Claude tabs: the sidebar of subagents and background commands */
+.terminal.claude { flex-direction: row; }
+.claude-main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.side { flex: none; width: 340px; min-height: 0; display: flex; flex-direction: column; border-left: 1px solid var(--line); background: var(--panel); font-size: 12.5px; }
+.side-head { flex: none; display: flex; align-items: center; gap: 10px; padding: 8px 8px 8px 12px; border-bottom: 1px solid var(--line); }
+.side-title { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.side ul { flex: 1; min-height: 0; overflow-y: auto; list-style: none; margin: 0; padding: 0; }
+.task { display: flex; flex-direction: column; gap: 3px; padding: 9px 12px; border-bottom: 1px solid var(--line); }
+.task.child { padding-left: 26px; }
+.task.asking { background: color-mix(in srgb, var(--warn) 9%, transparent); }
+.task-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.task-line .badge { flex: none; }
+.task-line .x { margin-left: auto; flex: none; }
 .task-mark { width: 14px; flex: none; text-align: center; color: var(--muted); }
 .task.completed .task-mark { color: var(--a2); }
 .task.failed .task-mark { color: var(--bad); }
-.task-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
-.task-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.task-line .badge { flex: none; }
-.task-desc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.task-facts { color: var(--muted); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task.paused .task-mark, .task.paused .task-state { color: var(--warn); }
+.task-state { color: var(--muted); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-desc { overflow-wrap: anywhere; }
+.task-facts { color: var(--muted); font-size: 11.5px; overflow-wrap: anywhere; }
 .task:not(.running) .task-desc { color: var(--muted); }
-.task .stop { padding: 2px 9px; font-size: 12px; flex: none; }
+.task-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 3px; }
+.task-acts:empty { display: none; }
+.task-acts .stop { padding: 3px 8px; font-size: 12px; }
+.task-work { margin-top: 4px; min-width: 0; }
+.task-work .nested { margin-left: 0; }
+.task-work .msg.assistant { font-size: 12.5px; }
+.side-toggle { font-size: inherit; }
+.side button.x { visibility: visible; }
+@media (max-width: 900px) {
+  /* Too narrow for two columns: the sidebar lies over the conversation. */
+  .side { position: absolute; top: 0; right: 0; bottom: 0; z-index: 5; width: min(340px, 92vw); box-shadow: -10px 0 30px rgb(0 0 0 / 0.3); }
+}
 .bg-badge { font: 600 10.5px var(--mono); color: var(--accent); border: 1px solid currentColor; border-radius: 8px; padding: 0 5px; }
 
 /* Tab bar: dragging a tab to a new place */
@@ -838,4 +853,14 @@ button.danger { background: var(--bad); color: #fff; border-radius: 5px; padding
 .tree-line .badge, .task-line .badge { background: var(--raised); color: var(--muted); font-weight: 500; font-size: 11px; }
 .tree-line .badge.warn { color: var(--warn); }
 .task-mark { display: inline-flex; justify-content: center; }
-.task-mark .spinner, .tasks-toggle .spinner { flex: none; }
+.task-mark .spinner { flex: none; }
+
+/* Claude tabs: context and plan limits, at the right of the controls row */
+.controls { flex-wrap: wrap; row-gap: 4px; }
+.meters { display: flex; align-items: center; gap: 14px; margin-left: auto; }
+.meter { display: flex; align-items: center; gap: 6px; white-space: nowrap; cursor: default; }
+.meter-bar { width: 46px; height: 5px; border-radius: 3px; background: var(--line); overflow: hidden; }
+.meter-bar span { display: block; height: 100%; background: var(--accent); border-radius: 3px; }
+.meter.warn .meter-bar span { background: var(--warn); }
+.meter.bad { color: var(--bad); }
+.meter.bad .meter-bar span { background: var(--bad); }

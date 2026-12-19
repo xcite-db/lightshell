@@ -11,7 +11,9 @@ import { describeFile, fileOp, listDir, resolvePath, writeText, type FileOp } fr
 import type {
   ClaudeEvent,
   ClaudeEventBody,
+  ClaudeContext,
   ClaudeMode,
+  ClaudeQuota,
   ClaudeTask,
   CommandRec,
   CommandWithOutput,
@@ -98,6 +100,10 @@ export class Manager {
   private commands = new Map<string, SlashCmd[]>();
   private lastCommands: SlashCmd[];
   private models: ModelChoice[];
+  /** Claude tabs: how full each session's context was when last measured. */
+  private contexts = new Map<string, ClaudeContext>();
+  /** What is used of the Claude plan's limits, as last read; kept across restarts. */
+  private quota: ClaudeQuota | undefined;
   /** Browser tabs: the clients each page is being streamed to. */
   private viewers = new Map<string, Set<Viewer>>();
   private stopping = false;
@@ -110,6 +116,7 @@ export class Manager {
   ) {
     this.lastCommands = store.getMeta<SlashCmd[]>('claudeCommands') ?? [];
     this.models = store.getMeta<ModelChoice[]>('claudeModels') ?? [];
+    this.quota = store.getMeta<ClaudeQuota>('claudeQuota') ?? undefined;
     this.recover();
   }
 
@@ -453,6 +460,7 @@ export class Manager {
     this.running.delete(k);
     this.tabCache.delete(k);
     this.queue.delete(k);
+    this.contexts.delete(k);
     this.commands.delete(k);
     this.viewers.delete(k);
     if (this.browser.has(k)) void this.browser.close(k);
@@ -853,6 +861,16 @@ export class Manager {
     await a.backgroundTask(id);
   }
 
+  claudeTaskPause(proj: string, tab: string, id: string, paused: boolean): void {
+    const a = this.agents.get(key(proj, tab));
+    if (!a) throw new Error('this subagent is no longer running');
+    a.pauseTask(id, paused);
+  }
+
+  async claudeTaskRemove(proj: string, tab: string, id: string): Promise<void> {
+    await this.agents.get(key(proj, tab))?.removeTask(id);
+  }
+
   claudePermission(proj: string, tab: string, id: string, decision: 'allow' | 'always' | 'deny'): void {
     if (decision !== 'allow' && decision !== 'always' && decision !== 'deny') throw new Error('unknown decision');
     if (!this.agents.get(key(proj, tab))?.decide(id, decision)) {
@@ -903,6 +921,8 @@ export class Manager {
       commands: this.commands.get(k) ?? this.lastCommands,
       models: this.models,
       tasks: this.agents.get(k)?.taskList ?? [],
+      context: this.contexts.get(k),
+      quota: this.quota,
     };
   }
 
@@ -984,6 +1004,15 @@ export class Manager {
         this.drain(proj, tab);
       },
       woke: () => this.announce(),
+      context: (context) => {
+        this.contexts.set(k, context);
+        this.broadcast({ type: 'claudeContext', proj, tab, context });
+      },
+      quota: (quota) => {
+        this.quota = quota ?? undefined;
+        void this.store.putMeta('claudeQuota', quota);
+        this.broadcast({ type: 'claudeQuota', quota });
+      },
       tasks: (list: ClaudeTask[]) => {
         this.broadcast({ type: 'claudeTasks', proj, tab, tasks: list });
         // The tab bar shows how many run in the background.

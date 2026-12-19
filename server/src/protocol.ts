@@ -81,6 +81,41 @@ export interface ClaudeTask {
   lastTool?: string;
   tokens?: number;
   toolUses?: number;
+  /** Subagents: what it was asked to do. */
+  prompt?: string;
+  /** A running subagent the user paused. It goes on until it is about to use a tool, and waits there. */
+  paused?: boolean;
+  /** With `paused`: it has reached that point and is waiting to be resumed. */
+  held?: boolean;
+}
+
+/** How full a Claude session's context window is. */
+export interface ClaudeContext {
+  tokens: number;
+  /** The size of the window, in tokens. */
+  max: number;
+  /** Percent of the window in use, 0 to 100. */
+  pct: number;
+}
+
+/** One of the plan's usage limits. */
+export interface QuotaWindow {
+  /** Percent of the allowance used, 0 to 100. */
+  used: number;
+  /** When the allowance is full again, in ms since 1970. */
+  resets?: number;
+}
+
+/** What is used of the Claude plan's allowances. They belong to the account, not to one tab. */
+export interface ClaudeQuota {
+  /** The limit that renews every five hours. */
+  session?: QuotaWindow;
+  /** The weekly limit. */
+  week?: QuotaWindow;
+  /** Such as "pro" or "max". */
+  plan?: string;
+  /** When this was read. */
+  at: number;
 }
 
 /** Permission modes a Claude tab can be put in. */
@@ -248,6 +283,11 @@ export type ClientMsg =
   | { type: 'claudeTaskStop'; proj: string; tab: string; id: string }
   /** Lets the turn go on while a subagent or command Claude is waiting for keeps running. */
   | { type: 'claudeTaskBackground'; proj: string; tab: string; id: string }
+  /** Holds a running subagent before the next tool it uses, until claudeTaskResume. */
+  | { type: 'claudeTaskPause'; proj: string; tab: string; id: string }
+  | { type: 'claudeTaskResume'; proj: string; tab: string; id: string }
+  /** Takes a subagent or background command off the list; one that still runs is stopped first. */
+  | { type: 'claudeTaskRemove'; proj: string; tab: string; id: string }
   | { type: 'renameTab'; proj: string; tab: string; title: string }
   | { type: 'closeTab'; proj: string; tab: string }
   | { type: 'openTab'; proj: string; tab: string; before?: number; limit?: number }
@@ -358,7 +398,13 @@ export type ServerMsg =
       models: ModelChoice[];
       /** Subagents and background commands of the running session. */
       tasks: ClaudeTask[];
+      /** Unknown until the session has answered once. */
+      context?: ClaudeContext;
+      /** Absent when the account has no plan limits (an API key), or before they were first read. */
+      quota?: ClaudeQuota;
     }
+  | { type: 'claudeContext'; proj: string; tab: string; context: ClaudeContext }
+  | { type: 'claudeQuota'; quota: ClaudeQuota | null }
   | { type: 'claudeTasks'; proj: string; tab: string; tasks: ClaudeTask[] }
   /** The project's worktrees: the answer to worktrees, and sent to everyone when they change. `op` is set on the answer to an add or remove. */
   | { type: 'worktrees'; proj: string; list: Worktree[]; error?: string; op?: { ok: boolean; added?: string; error?: string; dirty?: boolean } }

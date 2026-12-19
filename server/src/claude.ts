@@ -22,7 +22,7 @@ import {
   type SDKUserMessage,
   type SlashCommand,
 } from '@anthropic-ai/claude-agent-sdk';
-import type { ClaudeEventBody, ClaudeMode, ClaudeTask, ImageData, ModelChoice, SlashCmd } from './protocol.js';
+import type { ClaudeContext, ClaudeEventBody, ClaudeMode, ClaudeQuota, ClaudeTask, ImageData, ModelChoice, SlashCmd } from './protocol.js';
 
 /** The tool Claude uses to ask the user multiple-choice questions. */
 const QUESTION_TOOL = 'AskUserQuestion';
@@ -30,6 +30,9 @@ const RESULT_CHARS = 20_000;
 const INPUT_CHARS = 50_000;
 /** Finished subagents and background commands stay listed up to this many. */
 const KEEP_TASKS = 30;
+const PROMPT_CHARS = 4000;
+/** A paused subagent waits inside a hook; Claude Code would let it go on when the hook's time is up. */
+const PAUSE_LIMIT_SECONDS = 30 * 24 * 3600;
 const WORKTREE_TOOLS = new Set(['EnterWorktree', 'ExitWorktree']);
 
 /** What Claude Code calls a kind of task, as the name shown for it. */
@@ -112,6 +115,10 @@ export interface ClaudeCallbacks {
   models(list: ModelChoice[]): void;
   /** The current turn is over; the session is ready for the next message. */
   idle(): void;
+  /** How full the context window is now. */
+  context(c: ClaudeContext): void;
+  /** What is used of the plan's limits; null when the account has none. */
+  quota(q: ClaudeQuota | null): void;
   /** Claude started a turn by itself, for example to report what a background task found. */
   woke(): void;
   /** The subagents and background commands changed. */
@@ -172,6 +179,12 @@ export class ClaudeSession {
   private terminalOnly = new Set<string>();
   private askedCommands = false;
   private tasks = new Map<string, ClaudeTask>();
+  /** Subagents the user paused. */
+  private paused = new Set<string>();
+  /** Paused subagents that are waiting before a tool call, and what lets each of them go on. */
+  private held = new Map<string, (() => void)[]>();
+  /** Running tasks the user deleted: hidden, and forgotten once they have ended. */
+  private removed = new Set<string>();
   /** Calls of the tools that move Claude between worktrees, by tool-call id. */
   private treeCalls = new Map<string, string>();
 
@@ -194,6 +207,9 @@ export class ClaudeSession {
         pathToClaudeCodeExecutable: findClaude(),
         systemPrompt: { type: 'preset', preset: 'claude_code' },
         mcpServers: extra.mcpServers,
+        hooks: {
+          PreToolUse: [{ timeout: PAUSE_LIMIT_SECONDS, hooks: [(input, _id, opts) => this.gate(input.agent_id, opts.signal).then(() => ({}))] }],
+        },
         canUseTool: (tool, input, opts) =>
           new Promise<PermissionResult>((resolve) => {
             if (extra.allow?.has(tool)) return resolve({ behavior: 'allow' });
@@ -288,8 +304,97 @@ export class ClaudeSession {
     if (!this.dead) await this.q.setPermissionMode(mode).catch(() => undefined);
   }
 
+  /** The plan's limits are read from Anthropic; one read serves every tab for this long. */
+  private static quotaRead = 0;
+
+  /** Reads how full the context is and what is left of the plan's limits. */
+  private measure(): void {
+    if (this.dead || this.closing) return;
+    void this.q.getContextUsage({ detail: 'summary' }).then(
+      (u) => {
+        if (u.maxTokens > 0) this.cb.context({ tokens: u.totalTokens, max: u.maxTokens, pct: Math.max(0, Math.min(100, u.percentage)) });
+      },
+      () => undefined,
+    );
+    if (Date.now() - ClaudeSession.quotaRead < 20_000) return;
+    ClaudeSession.quotaRead = Date.now();
+    void this.q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true }).then(
+      (u) => {
+        if (!u.rate_limits_available || !u.rate_limits) return this.cb.quota(null);
+        const win = (w: { utilization: number | null; utilization_precise?: number | null; resets_at: string | null } | null | undefined) => {
+          const used = w?.utilization_precise ?? w?.utilization;
+          if (typeof used !== 'number') return undefined;
+          const resets = w?.resets_at ? Date.parse(w.resets_at) : NaN;
+          return { used: Math.max(0, Math.min(100, used)), ...(Number.isFinite(resets) ? { resets } : {}) };
+        };
+        this.cb.quota({ session: win(u.rate_limits.five_hour), week: win(u.rate_limits.seven_day), plan: u.subscription_type ?? undefined, at: Date.now() });
+      },
+      () => {
+        ClaudeSession.quotaRead = 0;
+      },
+    );
+  }
+
   get taskList(): ClaudeTask[] {
-    return [...this.tasks.values()];
+    const out: ClaudeTask[] = [];
+    for (const t of this.tasks.values()) {
+      if (this.removed.has(t.id)) continue;
+      const paused = t.status === 'running' && t.kind === 'agent' && this.pausedBy(t.id) !== undefined;
+      out.push(paused ? { ...t, paused: true, held: this.held.has(t.id) } : t);
+    }
+    return out;
+  }
+
+  /** The paused subagent that keeps this one waiting: itself, or the one that started it. */
+  private pausedBy(id: string): string | undefined {
+    let cur: string | undefined = id;
+    for (let depth = 0; cur && depth < 20; depth++) {
+      if (this.paused.has(cur)) return cur;
+      cur = this.tasks.get(cur)?.parent;
+    }
+    return undefined;
+  }
+
+  /**
+   * Runs before every tool call. One made by a paused subagent waits here until the subagent is resumed or stopped.
+   * Claude Code has no pause of its own; this is the one point where a subagent can be kept waiting and go on unharmed.
+   */
+  private async gate(agent: string | undefined, signal: AbortSignal): Promise<void> {
+    if (!agent || this.dead || signal.aborted || this.pausedBy(agent) === undefined) return;
+    await new Promise<void>((resolve) => {
+      this.held.set(agent, [...(this.held.get(agent) ?? []), resolve]);
+      // The subagent was stopped, or the turn it works for was interrupted.
+      signal.addEventListener(
+        'abort',
+        () => {
+          const rest = (this.held.get(agent) ?? []).filter((go) => go !== resolve);
+          if (rest.length) this.held.set(agent, rest);
+          else if (this.held.delete(agent)) this.reportTasks();
+          resolve();
+        },
+        { once: true },
+      );
+      this.reportTasks();
+    });
+  }
+
+  /** Lets waiting subagents go on; all of them, or only those that nothing pauses any more. */
+  private release(all = false): void {
+    for (const [agent, waiting] of this.held) {
+      if (!all && this.pausedBy(agent) !== undefined) continue;
+      this.held.delete(agent);
+      for (const go of waiting) go();
+    }
+  }
+
+  /** Pauses or resumes a running subagent. A paused one finishes the step it is in, then waits. */
+  pauseTask(id: string, paused: boolean): void {
+    const t = this.tasks.get(id);
+    if (this.dead || t?.status !== 'running') throw new Error('this subagent is no longer running');
+    if (t.kind !== 'agent') throw new Error('only subagents can be paused');
+    if (paused) this.paused.add(id);
+    else this.paused.delete(id);
+    this.reportTasks();
   }
 
   /** Stops one subagent or background command. */
@@ -297,6 +402,21 @@ export class ClaudeSession {
     if (this.dead) return;
     if (this.tasks.get(id)?.status !== 'running') throw new Error('this task is no longer running');
     await this.q.stopTask(id);
+  }
+
+  /** Takes a task off the list. One that still runs is stopped first. */
+  async removeTask(id: string): Promise<void> {
+    const t = this.tasks.get(id);
+    if (!t) return;
+    if (t.status === 'running' && !this.dead) {
+      // Hidden from now on, and forgotten when Claude Code reports its end.
+      this.removed.add(id);
+      this.reportTasks();
+      await this.q.stopTask(id).catch(() => undefined);
+      return;
+    }
+    this.tasks.delete(id);
+    this.reportTasks();
   }
 
   /** Stops waiting for a task the turn is blocked on; it keeps running in the background. */
@@ -312,11 +432,20 @@ export class ClaudeSession {
     if (!cur) return;
     const next = { ...cur, ...patch };
     if (next.status !== 'running' && next.ended === undefined) next.ended = Date.now();
-    this.tasks.set(id, next);
+    // A command Claude waited for is over with its tool call; only subagents and background work stay listed.
+    if (next.status !== 'running' && next.kind !== 'agent' && !next.background) this.tasks.delete(id);
+    else this.tasks.set(id, next);
     this.reportTasks();
   }
 
   private reportTasks(): void {
+    for (const id of this.paused) if (this.tasks.get(id)?.status !== 'running') this.paused.delete(id);
+    for (const id of this.removed) {
+      if (this.tasks.get(id)?.status === 'running') continue;
+      this.removed.delete(id);
+      this.tasks.delete(id);
+    }
+    this.release();
     const done = [...this.tasks.values()].filter((t) => t.status !== 'running');
     for (const t of done.slice(0, Math.max(0, done.length - KEEP_TASKS))) this.tasks.delete(t.id);
     this.cb.tasks(this.taskList);
@@ -328,6 +457,10 @@ export class ClaudeSession {
       case 'task_started': {
         if (m.ambient || m.skip_transcript) return true;
         const old = this.tasks.get(m.task_id);
+        // A command a subagent runs and waits for is one step of its work, not a task of its own.
+        if (!old && m.parent_task_id && !m.is_backgrounded && taskKind(m.task_type) !== 'agent') return true;
+        // Claude started a deleted one again: it is listed again.
+        this.removed.delete(m.task_id);
         this.tasks.set(m.task_id, {
           id: m.task_id,
           kind: taskKind(m.task_type),
@@ -340,6 +473,7 @@ export class ClaudeSession {
           started: old?.started ?? Date.now(),
           tokens: old?.tokens,
           toolUses: old?.toolUses,
+          prompt: m.prompt?.slice(0, PROMPT_CHARS) || old?.prompt,
         });
         this.reportTasks();
         return true;
@@ -451,6 +585,8 @@ export class ClaudeSession {
     }
     this.pending.clear();
     this.busy = false;
+    this.paused.clear();
+    this.release(true);
     if (this.tasks.size) {
       // Nothing outlives the process.
       for (const t of this.tasks.values()) if (t.status === 'running') this.tasks.set(t.id, { ...t, status: 'stopped', ended: Date.now() });
@@ -466,6 +602,7 @@ export class ClaudeSession {
         if (m.subtype === 'init') {
           this.cb.started({ sessionId: m.session_id, model: m.model });
           this.terminalOnly = new Set(m.terminal_slash_commands ?? []);
+          this.measure();
           if (!this.askedCommands) {
             this.askedCommands = true;
             void this.q.supportedCommands().then((list) => this.reportCommands(list), () => undefined);
@@ -486,6 +623,7 @@ export class ClaudeSession {
               'The conversation was compacted: earlier messages were replaced by a summary' +
               (c?.pre_tokens && c.post_tokens ? ` (${k(c.pre_tokens)} → ${k(c.post_tokens)} tokens).` : '.'),
           });
+          this.measure();
         }
         break;
       case 'stream_event': {
@@ -544,6 +682,7 @@ export class ClaudeSession {
           errors: m.subtype === 'success' ? undefined : m.errors,
         });
         this.turnOver();
+        this.measure();
         // A new process is needed to pick up a sign-in made after this one started.
         if (this.authFailed) this.close();
         break;

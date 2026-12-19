@@ -210,6 +210,12 @@ async function handle(ws: WebSocket, viewer: Viewer, m: ClientMsg): Promise<void
       return manager.claudeTaskStop(m.proj, m.tab, String(m.id));
     case 'claudeTaskBackground':
       return manager.claudeTaskBackground(m.proj, m.tab, String(m.id));
+    case 'claudeTaskPause':
+      return manager.claudeTaskPause(m.proj, m.tab, String(m.id), true);
+    case 'claudeTaskResume':
+      return manager.claudeTaskPause(m.proj, m.tab, String(m.id), false);
+    case 'claudeTaskRemove':
+      return manager.claudeTaskRemove(m.proj, m.tab, String(m.id));
     case 'renameTab':
       return manager.renameTab(m.proj, m.tab, String(m.title ?? ''));
     case 'closeTab':

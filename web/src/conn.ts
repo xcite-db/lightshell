@@ -6,7 +6,9 @@ import type {
   ModelChoice,
   SlashCmd,
   FileInfo,
+  ClaudeContext,
   ClaudeEvent,
+  ClaudeQuota,
   ClaudeTask,
   ClientMsg,
   Worktree,
@@ -47,6 +49,8 @@ export interface ClaudeTabState {
   models: ModelChoice[];
   /** Subagents and background commands of the running session. */
   tasks: ClaudeTask[];
+  /** How full the session's context window is, once known. */
+  context?: ClaudeContext;
 }
 
 export interface WorktreeState {
@@ -102,6 +106,8 @@ class Conn {
   claude = new Map<string, ClaudeTabState>();
   files = new Map<string, FilesTabState>();
   browsers = new Map<string, BrowserTabState>();
+  /** What is used of the Claude plan's limits; they are the account's, shared by every tab. */
+  quota: ClaudeQuota | null = null;
   /** Worktrees of each project's repository, once asked for. */
   worktrees = new Map<string, WorktreeState>();
   private worktreesAsked = new Set<string>();
@@ -553,6 +559,8 @@ class Conn {
           t.commands = m.commands;
           t.models = m.models;
           t.tasks = m.tasks;
+          t.context = m.context;
+          this.quota = m.quota ?? null;
           t.loaded = true;
         } else {
           t.events = [...m.events, ...t.events];
@@ -561,6 +569,15 @@ class Conn {
         t.more = m.more;
         break;
       }
+      case 'claudeContext': {
+        const t = this.claude.get(tabKey(m.proj, m.tab));
+        if (!t) return;
+        t.context = m.context;
+        break;
+      }
+      case 'claudeQuota':
+        this.quota = m.quota;
+        break;
       case 'claudeTasks': {
         const t = this.claude.get(tabKey(m.proj, m.tab));
         if (!t) return;
