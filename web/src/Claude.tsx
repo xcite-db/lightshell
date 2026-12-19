@@ -1,4 +1,4 @@
-import { memo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import type { ClaudeEvent, ClaudeMode, ProjectView } from '../../server/src/protocol.ts';
 import { conn, useConn, type ClaudeTabState } from './conn.ts';
 import { Markdown } from './markdown.tsx';
@@ -11,6 +11,7 @@ const MODES: { value: ClaudeMode; label: string; hint: string }[] = [
   { value: 'default', label: 'Ask first', hint: 'Claude asks before it edits files or runs commands' },
   { value: 'acceptEdits', label: 'Accept edits', hint: 'File edits are applied without asking; commands still ask' },
   { value: 'plan', label: 'Plan only', hint: 'Claude investigates and proposes a plan without changing anything' },
+  { value: 'auto', label: 'Auto', hint: 'A safety check approves routine actions by itself; Claude asks only when the check cannot decide' },
 ];
 
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
@@ -329,6 +330,8 @@ const Entry = memo(function Entry({ e, proj, tab }: { e: ClaudeEvent; proj: stri
           {e.errors?.length ? ` · ${e.errors.join('; ')}` : ''}
         </div>
       );
+    case 'note':
+      return <div className="turn-end note">{e.text}</div>;
     case 'error':
       return (
         <div className="msg error" role="alert">
@@ -429,7 +432,50 @@ export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; s
   };
   const stop = () => conn.send({ type: 'claudeInterrupt', proj, tab: tab.id });
 
+  // The command menu shows while the message is only a slash and the start of a name.
+  const typedCmd = !atts.length ? /^\/([^\s/]*)$/.exec(text)?.[1] : undefined;
+  const [menuOff, setMenuOff] = useState(false);
+  const [menuAt, setMenuAt] = useState(0);
+  const matches = useMemo(() => {
+    if (typedCmd === undefined || menuOff) return [];
+    const want = typedCmd.toLowerCase();
+    const starts = state.commands.filter((c) => c.name.toLowerCase().startsWith(want));
+    const within = state.commands.filter((c) => !c.name.toLowerCase().startsWith(want) && c.name.toLowerCase().includes(want));
+    return [...starts, ...within].slice(0, 50);
+  }, [typedCmd, menuOff, state.commands]);
+  useEffect(() => {
+    setMenuAt(0);
+    if (typedCmd === undefined) setMenuOff(false);
+  }, [typedCmd]);
+  const pick = (name: string) => {
+    change(`/${name} `);
+    input.current?.focus();
+  };
+  const menuList = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    menuList.current?.querySelector('.current')?.scrollIntoView({ block: 'nearest' });
+  }, [menuAt]);
+
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (matches.length && !e.nativeEvent.isComposing) {
+      const chosen = matches[Math.min(menuAt, matches.length - 1)];
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        setMenuAt((menuAt + (e.key === 'ArrowDown' ? 1 : matches.length - 1)) % matches.length);
+        return;
+      }
+      // Enter completes the name first; a name typed in full is sent as it is.
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && chosen.name !== typedCmd)) {
+        e.preventDefault();
+        pick(chosen.name);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setMenuOff(true);
+        return;
+      }
+    }
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       send();
@@ -530,12 +576,34 @@ export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; s
             <span className="sigil" aria-hidden="true">
               ›
             </span>
+            {matches.length > 0 && (
+              <div className="cmd-menu" role="listbox" aria-label="Slash commands" ref={menuList}>
+                {matches.map((cmd, i) => (
+                  <button
+                    key={cmd.name}
+                    type="button"
+                    role="option"
+                    aria-selected={i === menuAt}
+                    className={`cmd-item${i === menuAt ? ' current' : ''}`}
+                    // Keep the focus in the message box.
+                    onMouseDown={(ev) => ev.preventDefault()}
+                    onClick={() => pick(cmd.name)}
+                  >
+                    <span className="cmd-name">
+                      /{cmd.name}
+                      {cmd.hint ? <span className="cmd-hint"> {cmd.hint}</span> : null}
+                    </span>
+                    <span className="cmd-desc">{cmd.description}</span>
+                  </button>
+                ))}
+              </div>
+            )}
             <textarea
               ref={input}
               rows={1}
               value={text}
               aria-label="Message to Claude"
-              placeholder={busy ? 'Queue a message for when Claude finishes · Esc stops it' : 'Message Claude'}
+              placeholder={busy ? 'Queue a message for when Claude finishes · Esc stops it' : 'Message Claude, or type / for commands'}
               onChange={(e) => change(e.target.value)}
               onKeyDown={onKey}
               onPaste={(e) => {

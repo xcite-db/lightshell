@@ -280,6 +280,32 @@ async function main(): Promise<void> {
   const recall = c.list().find((e) => e.k === 'text');
   check('resumed session remembers the conversation', recall?.k === 'text' && /heliotrope/i.test(recall.text), recall);
 
+  // ---- slash commands and auto mode ----
+  const cmds = c.wait<Extract<ServerMsg, { type: 'claudeHistory' }>>((m) => m.type === 'claudeHistory');
+  c.send({ type: 'openTab', proj, tab: tab.id });
+  const names = (await cmds).commands.map((x) => x.name);
+  check('slash commands are listed', names.includes('compact') && names.includes('clear'), names.length);
+
+  c.events.clear();
+  done = c.turn();
+  c.send({ type: 'claudeSend', proj, tab: tab.id, text: '/context' });
+  await done;
+  check('/context shows its output', c.list().some((e) => e.k === 'text' && /context usage/i.test(e.text)), c.list().map((e) => e.k));
+
+  // Nobody answers an approval request here, so the file appears only if none was needed.
+  c.send({ type: 'claudeMode', proj, tab: tab.id, mode: 'auto' });
+  c.events.clear();
+  done = c.turn();
+  c.send({ type: 'claudeSend', proj, tab: tab.id, text: 'Use the Write tool to create a file named auto.txt in the current directory containing exactly: auto. Then say done.' });
+  await done;
+  check('auto mode writes a file without asking', existsSync(join(workDir, 'auto.txt')), c.list().map((e) => e.k));
+
+  c.events.clear();
+  done = c.turn();
+  c.send({ type: 'claudeSend', proj, tab: tab.id, text: '/clear' });
+  await done;
+  check('/clear leaves a note in the conversation', c.list().some((e) => e.k === 'note' && /cleared/.test(e.text)), c.list().map((e) => e.k));
+
   c.close();
   await stopServer(server.proc);
 }

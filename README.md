@@ -99,6 +99,8 @@ store those credentials.
 
 - Replies stream in; tool calls are shown as collapsible entries with their input and result.
 - In *Ask first* mode, edits and commands wait for Allow, Always allow or Deny in the tab.
+- *Accept edits* applies file edits without asking, *Plan only* changes nothing, and in *Auto* a safety check run by Claude Code approves routine actions by itself and asks only when it cannot decide. Modes that skip every check are not offered.
+- Type `/` for the slash commands of the server's Claude Code, including your own commands and skills: `/compact` summarizes the conversation to free up context, `/clear` starts over, `/context` and `/usage` report on the session. Their output appears in the conversation. Commands that open a dialog in Claude Code's terminal (such as `/config` or `/permissions`) have nothing to show here.
 - Each tab keeps its agent session id, so the conversation resumes after a server restart.
 - When Claude asks a multiple-choice question, the tab shows a form; pick options or type your own answer.
 - Attach images with the Image button, by pasting, or by dropping them on the message box (up to 8 per message; large ones are scaled down in the browser).
@@ -200,4 +202,4 @@ npm run test:claude -w server   # live Claude tab test; uses the signed-in accou
 - Environment variables are not restored after a restart (the working directory is)
 - zsh and fish
 - Files tabs: creating, renaming and deleting files, uploading, downloading folders, PDF preview, live refresh when files change
-- Claude tabs: slash commands, attachments other than images
+- Claude tabs: slash commands that need Claude Code's terminal dialogs, attachments other than images

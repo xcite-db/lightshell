@@ -35,7 +35,15 @@ export interface FsEntry {
 }
 
 /** Permission modes a Claude tab can be put in. */
-export type ClaudeMode = 'default' | 'acceptEdits' | 'plan';
+export type ClaudeMode = 'default' | 'acceptEdits' | 'plan' | 'auto';
+
+/** A slash command a Claude tab can run, as in `/compact`. */
+export interface SlashCmd {
+  name: string;
+  description: string;
+  /** What to type after the name, such as "<file>". */
+  hint?: string;
+}
 
 export interface ProjectMeta {
   id: string;
@@ -138,6 +146,8 @@ export type ClaudeEventBody =
       turns: number;
       errors?: string[];
     }
+  /** Something that happened to the conversation itself, such as being compacted or cleared. */
+  | { k: 'note'; text: string }
   | { k: 'error'; text: string };
 
 export type ClaudeEvent = ClaudeEventBody & { seq: number; ts: number };
@@ -243,7 +253,10 @@ export type ServerMsg =
       /** Text of the reply being written right now, not yet stored as an event. */
       live: string;
       queued: QueuedMsg[];
+      /** Slash commands for the command menu; empty until a session has reported them. */
+      commands: SlashCmd[];
     }
+  | { type: 'claudeCommands'; proj: string; tab: string; commands: SlashCmd[] }
   | { type: 'claudeQueue'; proj: string; tab: string; queued: QueuedMsg[] }
   | { type: 'claudeImage'; proj: string; tab: string; seq: number; n: number; image: ImageData | null }
   /** A new event, or a changed one (same seq) such as a tool call that got its result. */

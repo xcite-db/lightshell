@@ -20,8 +20,9 @@ import {
   type Query,
   type SDKMessage,
   type SDKUserMessage,
+  type SlashCommand,
 } from '@anthropic-ai/claude-agent-sdk';
-import type { ClaudeEventBody, ClaudeMode, ImageData } from './protocol.js';
+import type { ClaudeEventBody, ClaudeMode, ImageData, SlashCmd } from './protocol.js';
 
 /** The tool Claude uses to ask the user multiple-choice questions. */
 const QUESTION_TOOL = 'AskUserQuestion';
@@ -95,6 +96,8 @@ export interface ClaudeCallbacks {
   permission(ask: PermissionAsk): void;
   permissionDone(id: string, decision: 'allow' | 'always' | 'deny' | 'expired', answers?: Record<string, string>): void;
   started(info: { sessionId: string; model: string }): void;
+  /** The slash commands this session can run. */
+  commands(list: SlashCmd[]): void;
   /** The current turn is over; the session is ready for the next message. */
   idle(): void;
   /** The process is gone. `error` is set when it did not end on request. */
@@ -144,6 +147,9 @@ export class ClaudeSession {
   private closing = false;
   private dead = false;
   private idleTimer: NodeJS.Timeout | undefined;
+  /** Commands that only make sense in Claude Code's own terminal. */
+  private terminalOnly = new Set<string>();
+  private askedCommands = false;
 
   constructor(
     cwd: string,
@@ -295,7 +301,26 @@ export class ClaudeSession {
   private handle(m: SDKMessage): void {
     switch (m.type) {
       case 'system':
-        if (m.subtype === 'init') this.cb.started({ sessionId: m.session_id, model: m.model });
+        if (m.subtype === 'init') {
+          this.cb.started({ sessionId: m.session_id, model: m.model });
+          this.terminalOnly = new Set(m.terminal_slash_commands ?? []);
+          if (!this.askedCommands) {
+            this.askedCommands = true;
+            void this.q.supportedCommands().then((list) => this.reportCommands(list), () => undefined);
+          }
+        } else if (m.subtype === 'commands_changed') this.reportCommands(m.commands);
+        else if (m.subtype === 'local_command_output') {
+          if (m.content.trim()) this.cb.event({ k: 'text', text: m.content });
+        } else if (m.subtype === 'compact_boundary') {
+          const c = m.compact_metadata as { pre_tokens?: number; post_tokens?: number };
+          const k = (n: number) => `${Math.round(n / 1000)}k`;
+          this.cb.event({
+            k: 'note',
+            text:
+              'The conversation was compacted: earlier messages were replaced by a summary' +
+              (c?.pre_tokens && c.post_tokens ? ` (${k(c.pre_tokens)} → ${k(c.post_tokens)} tokens).` : '.'),
+          });
+        }
         break;
       case 'stream_event': {
         if (m.parent_tool_use_id) break;
@@ -344,8 +369,23 @@ export class ClaudeSession {
         if (this.authFailed) this.close();
         break;
       default:
+        // Not in every SDK version's message types: /clear started a fresh conversation.
+        if ((m as { type: string }).type === 'conversation_reset') {
+          this.cb.event({ k: 'note', text: 'The conversation was cleared. Claude no longer remembers the messages above.' });
+        }
         break;
     }
+  }
+
+  private reportCommands(list: SlashCommand[]): void {
+    const seen = new Set<string>();
+    const out: SlashCmd[] = [];
+    for (const c of list) {
+      if (!c.name || seen.has(c.name) || this.terminalOnly.has(c.name) || /\s/.test(c.name)) continue;
+      seen.add(c.name);
+      out.push({ name: c.name, description: (c.description ?? '').slice(0, 300), hint: c.argumentHint || undefined });
+    }
+    this.cb.commands(out);
   }
 }
 

@@ -473,6 +473,22 @@ async function main(): Promise<void> {
     await c.wait((m) => m.type === 'projects' && m.projects[0].tabs.length === 2);
   }
 
+  // ---- Claude tab settings that need no Claude session ----
+  c.send({ type: 'createTab', proj, kind: 'claude' });
+  await c.wait((m) => m.type === 'projects' && m.projects[0].tabs.length === 3);
+  const ctab = c.projects[0].tabs[2].id;
+  const autoSet = c.wait((m) => m.type === 'projects' && m.projects[0]?.tabs[2]?.mode === 'auto', 3000).then(() => true, () => false);
+  c.send({ type: 'claudeMode', proj, tab: ctab, mode: 'auto' });
+  check('a Claude tab can be put in auto mode', await autoSet, c.projects[0].tabs[2]);
+  const badMode = c.wait<Extract<ServerMsg, { type: 'error' }>>((m) => m.type === 'error');
+  c.send({ type: 'claudeMode', proj, tab: ctab, mode: 'bypassPermissions' as never });
+  check('modes that skip every check are refused', /unknown mode/.test((await badMode).message));
+  const chist = c.wait<Extract<ServerMsg, { type: 'claudeHistory' }>>((m) => m.type === 'claudeHistory' && m.tab === ctab);
+  c.send({ type: 'openTab', proj, tab: ctab });
+  check('a Claude tab opens with a command list', Array.isArray((await chist).commands));
+  c.send({ type: 'closeTab', proj, tab: ctab });
+  await c.wait((m) => m.type === 'projects' && m.projects[0].tabs.length === 2);
+
   c.send({ type: 'closeTab', proj, tab: tab2 });
   await c.wait((m) => m.type === 'projects' && m.projects[0].tabs.length === 1);
   c.send({ type: 'deleteProject', proj });

@@ -3,6 +3,7 @@
 import { useSyncExternalStore } from 'react';
 import type {
   BrowserState,
+  SlashCmd,
   FileInfo,
   ClaudeEvent,
   ClientMsg,
@@ -36,6 +37,8 @@ export interface ClaudeTabState {
   live: string;
   /** Messages waiting for the current turn to end. */
   queued: QueuedMsg[];
+  /** Slash commands for the command menu. */
+  commands: SlashCmd[];
 }
 
 type FsListMsg = Extract<ServerMsg, { type: 'fsList' }>;
@@ -199,7 +202,7 @@ class Conn {
     const k = tabKey(proj, tab);
     let t = this.claude.get(k);
     if (!t) {
-      t = { loaded: false, events: [], more: false, loadingMore: false, live: '', queued: [] };
+      t = { loaded: false, events: [], more: false, loadingMore: false, live: '', queued: [], commands: [] };
       this.claude.set(k, t);
     }
     return t;
@@ -348,6 +351,7 @@ class Conn {
           t.events = m.events;
           t.live = m.live;
           t.queued = m.queued;
+          t.commands = m.commands;
           t.loaded = true;
         } else {
           t.events = [...m.events, ...t.events];
@@ -356,6 +360,9 @@ class Conn {
         t.more = m.more;
         break;
       }
+      case 'claudeCommands':
+        this.claudeTab(m.proj, m.tab).commands = m.commands;
+        break;
       case 'claudeEvent': {
         const t = this.claude.get(tabKey(m.proj, m.tab));
         if (!t?.loaded) return;

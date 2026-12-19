@@ -18,6 +18,7 @@ import type {
   ProjectMeta,
   ProjectView,
   ServerMsg,
+  SlashCmd,
   TabMeta,
   TabType,
 } from './protocol.js';
@@ -76,6 +77,9 @@ export class Manager {
   /** Claude tabs: messages sent while a turn was running, delivered when it ends. */
   private queue = new Map<string, Queued[]>();
   private queueId = 0;
+  /** Claude tabs: slash commands each tab's session reported, and the latest list from any tab. */
+  private commands = new Map<string, SlashCmd[]>();
+  private lastCommands: SlashCmd[];
   /** Browser tabs: the clients each page is being streamed to. */
   private viewers = new Map<string, Set<Viewer>>();
   private stopping = false;
@@ -86,6 +90,7 @@ export class Manager {
     private broadcast: (msg: ServerMsg) => void,
     private browser: BrowserHost,
   ) {
+    this.lastCommands = store.getMeta<SlashCmd[]>('claudeCommands') ?? [];
     this.recover();
   }
 
@@ -323,6 +328,7 @@ export class Manager {
     this.running.delete(k);
     this.tabCache.delete(k);
     this.queue.delete(k);
+    this.commands.delete(k);
     this.viewers.delete(k);
     if (this.browser.has(k)) void this.browser.close(k);
     this.agents.get(k)?.close();
@@ -648,7 +654,7 @@ export class Manager {
   async claudeMode(proj: string, tab: string, mode: ClaudeMode): Promise<void> {
     const t = this.tab(proj, tab);
     if (t.type !== 'claude') throw new Error('not a Claude tab');
-    if (mode !== 'default' && mode !== 'acceptEdits' && mode !== 'plan') throw new Error('unknown mode');
+    if (mode !== 'default' && mode !== 'acceptEdits' && mode !== 'plan' && mode !== 'auto') throw new Error('unknown mode');
     await this.saveTab({ ...t, mode });
     await this.agents.get(key(proj, tab))?.setMode(mode);
     this.announce();
@@ -675,6 +681,7 @@ export class Manager {
       before,
       live: before === undefined ? (this.live.get(k) ?? '') : '',
       queued: this.queueView(k),
+      commands: this.commands.get(k) ?? this.lastCommands,
     };
   }
 
@@ -731,6 +738,12 @@ export class Manager {
         patchTool(ask.id, { perm: 'pending', permTitle: ask.title, permAlways: ask.always });
       },
       permissionDone: (id, decision, answers) => patchTool(id, { perm: decision, ...(answers ? { answers } : {}) }),
+      commands: (list) => {
+        this.commands.set(k, list);
+        this.lastCommands = list;
+        void this.store.putMeta('claudeCommands', list);
+        this.broadcast({ type: 'claudeCommands', proj, tab, commands: list });
+      },
       started: ({ sessionId, model }) => {
         started = true;
         const cur = this.tabCache.get(k) ?? this.store.getTab(proj, tab);
