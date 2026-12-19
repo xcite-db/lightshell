@@ -4,7 +4,8 @@ A persistent, browser-based development shell. A server runs on the development
 machine; the web client shows projects, each with its own tabs. A shell tab is a
 real shell whose commands are shown as blocks. A Claude tab is a conversation
 with a Claude agent working in the project directory. A Files tab browses the
-server's files and previews them. Everything (tabs, history,
+server's files and previews them. A Browser tab shows a page running in a
+browser on the server, which you and Claude can both drive. Everything (tabs, history,
 output, conversations, working directory) is stored in LMDB, so it is still there
 after a restart or from another computer.
 
@@ -140,6 +141,34 @@ scripts but cannot reach lightshell's access token. Anyone who can sign in to
 lightshell can read every file the server's user can read; the shell tabs
 already allow that.
 
+## Browser tabs
+
+A Browser tab shows a web page that runs in a browser **on the server**, with
+your mouse and keyboard passed through. Because it runs there, `localhost` in
+it is the development machine: type `localhost:3000` to open the app you are
+working on, from whichever computer you are sitting at.
+
+Claude tabs in the same project can drive that page. Claude gets tools to open
+an address, read the page (text plus a numbered list of what can be clicked),
+click, type, press keys, scroll, run JavaScript, read the console and take a
+screenshot. It uses the project's first Browser tab and makes one if there is
+none, so you can watch what it does and take over at any point. Looking at the
+page needs no approval; actions ask like any other tool.
+
+- The server needs Chrome, Chromium or Edge installed. It is found
+  automatically; set `LIGHTSHELL_BROWSER` to its program file otherwise, and
+  `LIGHTSHELL_BROWSER_ARGS` for extra options (for example `--no-sandbox` in
+  some containers). The browser starts with the first Browser tab and stops
+  when the last one closes.
+- It keeps its own profile (cookies, sign-ins) in `browser-profile` inside the
+  data folder, separate from your normal browser.
+- The tab reopens its last address after a restart.
+- Only `http` and `https` addresses are opened. Links that would open a new
+  window open in the same tab. Downloads are refused, and page dialogs
+  (alert, confirm) are accepted automatically and noted in the console.
+- Paste works with Ctrl+V. Copying out of the page, on-screen keyboards and
+  input methods that compose characters are not supported yet.
+
 ## Develop
 
 ```
@@ -156,6 +185,8 @@ npm run test:claude -w server   # live Claude tab test; uses the signed-in accou
 - `server/src/shell.ts`: one PTY shell per tab, cut into command blocks by shell-integration markers
 - `server/src/claude.ts`: one agent session per Claude tab
 - `server/src/files.ts`: folder listings and file contents for Files tabs
+- `server/src/browser.ts`: the server-side browser behind Browser tabs
+- `server/src/browsertools.ts`: the browser tools given to Claude tabs
 - `server/src/auth.ts`: access token, password and wrong-guess limits
 - `server/src/net.ts`: which clients may use plain HTTP
 - `server/src/manager.ts`: projects, tabs, running commands and conversations

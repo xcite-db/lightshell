@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocket } from 'ws';
+import { findBrowser } from '../src/browser.js';
 import { isNearby, parseTrusted } from '../src/net.js';
 import type { ClientMsg, CommandRec, ProjectView, ServerMsg } from '../src/protocol.js';
 
@@ -435,6 +436,42 @@ async function main(): Promise<void> {
   c.send({ type: 'closeTab', proj, tab: shown.tab });
   await c.wait((m) => m.type === 'projects' && m.projects[0].tabs.length === 2);
   rmSync(filesDir, { recursive: true, force: true });
+
+  // ---- Browser tab: a page on the server, streamed and driven ----
+  if (!findBrowser()) console.log('skip the Browser tab checks: no Chrome, Chromium or Edge on this machine');
+  else {
+    type StateMsg = Extract<ServerMsg, { type: 'browserState' }>;
+    c.send({ type: 'createTab', proj, kind: 'browser' });
+    await c.wait((m) => m.type === 'projects' && m.projects[0].tabs.length === 3);
+    const btab = c.projects[0].tabs[2].id;
+    const opened = c.wait<StateMsg>((m) => m.type === 'browserState' && m.tab === btab, 40_000);
+    const firstFrame = c.wait<Extract<ServerMsg, { type: 'browserFrame' }>>((m) => m.type === 'browserFrame', 40_000);
+    c.send({ type: 'browserOpen', proj, tab: btab, width: 800, height: 600 });
+    const first = await opened;
+    check('the browser starts and reports a blank page', first.state?.url === 'about:blank', first);
+    const f = await firstFrame;
+    check('a picture of the page arrives', f.width === 800 && f.height === 600 && Buffer.from(f.data, 'base64').subarray(0, 2).toString('hex') === 'ffd8', [f.width, f.height]);
+    // The server's own sign-in page is a handy local page to drive.
+    const own = `http://127.0.0.1:${port}/`;
+    const arrived = c.wait<StateMsg>((m) => m.type === 'browserState' && m.state?.url === own && !m.state.loading && m.state.title === 'lightshell', 30_000);
+    c.send({ type: 'browserNav', proj, tab: btab, url: `127.0.0.1:${port}` });
+    check('it opens a local address typed without http', (await arrived).state?.title === 'lightshell');
+    await c.wait((m) => m.type === 'projects' && m.projects[0]?.tabs[2]?.url === own, 3000).catch(() => undefined);
+    check('the tab remembers its address', c.projects[0].tabs[2].url === own, c.projects[0].tabs[2]);
+    // Type into the sign-in box and submit: the page then shows the server's refusal.
+    await new Promise((r) => setTimeout(r, 800));
+    for (const key of ['n', 'o', 'p', 'e', 'Enter']) {
+      c.send({ type: 'browserKey', proj, tab: btab, kind: 'down', key, code: '' });
+      c.send({ type: 'browserKey', proj, tab: btab, kind: 'up', key, code: '' });
+    }
+    const changed = await c.wait((m) => m.type === 'browserFrame', 10_000).then(() => true, () => false);
+    check('typing into the page changes it', changed);
+    const refusedNav = c.wait<Extract<ServerMsg, { type: 'error' }>>((m) => m.type === 'error');
+    c.send({ type: 'browserNav', proj, tab: btab, url: 'file:///etc/passwd' });
+    check('only http and https addresses are opened', /only http/.test((await refusedNav).message));
+    c.send({ type: 'closeTab', proj, tab: btab });
+    await c.wait((m) => m.type === 'projects' && m.projects[0].tabs.length === 2);
+  }
 
   c.send({ type: 'closeTab', proj, tab: tab2 });
   await c.wait((m) => m.type === 'projects' && m.projects[0].tabs.length === 1);

@@ -242,7 +242,7 @@ const Tool = memo(function Tool({ e, proj, tab }: { e: ToolEvent; proj: string; 
         <span className="caret" aria-hidden="true">
           {shown ? '▾' : '▸'}
         </span>
-        <span className="tool-name">{e.name}</span>
+        <span className="tool-name">{toolLabel(e.name)}</span>
         <span className="tool-sum">{summary(e)}</span>
         {state === 'running' && <span className="spinner" />}
         {state === 'failed' && <span className="badge bad">failed</span>}
@@ -265,7 +265,7 @@ const Tool = memo(function Tool({ e, proj, tab }: { e: ToolEvent; proj: string; 
       )}
       {asking && (
         <div className="ask" role="group" aria-label="Approval needed">
-          <span className="ask-text">{e.permTitle || `Claude wants to use ${e.name}`}</span>
+          <span className="ask-text">{e.permTitle || `Claude wants to use ${toolLabel(e.name)}`}</span>
           <button className="primary" onClick={() => decide('allow')}>
             Allow
           </button>
@@ -340,6 +340,12 @@ const Entry = memo(function Entry({ e, proj, tab }: { e: ClaudeEvent; proj: stri
 
 const drafts = new Map<string, string>();
 const draftImages = new Map<string, Attachment[]>();
+
+/** A readable name for a tool; lightshell's own browser tools arrive as mcp__browser__click. */
+function toolLabel(name: string): string {
+  const m = /^mcp__browser__(.+)$/.exec(name);
+  return m ? `Browser: ${m[1].replace(/_/g, ' ')}` : name;
+}
 
 export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; state: ClaudeTabState }) {
   const draftKey = `${proj}#${tab.id}`;

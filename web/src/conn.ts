@@ -2,6 +2,7 @@
 
 import { useSyncExternalStore } from 'react';
 import type {
+  BrowserState,
   FileInfo,
   ClaudeEvent,
   ClientMsg,
@@ -40,6 +41,16 @@ export interface ClaudeTabState {
 type FsListMsg = Extract<ServerMsg, { type: 'fsList' }>;
 export type { FileInfo };
 
+export interface BrowserTabState {
+  /** The server has answered: there is a page, or a reason there is none. */
+  loaded: boolean;
+  /** What the page shows; null when there is no page. */
+  state: BrowserState | null;
+  error?: string;
+}
+
+type BrowserFrame = Extract<ServerMsg, { type: 'browserFrame' }>;
+
 export interface FilesTabState {
   /** The folder listing, once it has arrived. */
   list?: FsListMsg;
@@ -71,6 +82,8 @@ class Conn {
   tabs = new Map<string, TabState>();
   claude = new Map<string, ClaudeTabState>();
   files = new Map<string, FilesTabState>();
+  browsers = new Map<string, BrowserTabState>();
+  private frameListeners = new Map<string, (f: BrowserFrame) => void>();
   /** The Files tab a clicked path was opened in; a new object each time. */
   revealed: { proj: string; tab: string } | null = null;
   private saves = 0;
@@ -161,6 +174,7 @@ class Conn {
       for (const t of this.claude.values()) t.loaded = false;
       // File links are only valid for the server process that issued them.
       this.files.clear();
+      this.browsers.clear();
       this.notify();
       const delay = Math.min(5000, 300 * 2 ** this.retry++);
       setTimeout(() => this.connect(), delay);
@@ -189,6 +203,25 @@ class Conn {
       this.claude.set(k, t);
     }
     return t;
+  }
+
+  browserTab(proj: string, tab: string): BrowserTabState {
+    const k = tabKey(proj, tab);
+    let t = this.browsers.get(k);
+    if (!t) {
+      t = { loaded: false, state: null };
+      this.browsers.set(k, t);
+    }
+    return t;
+  }
+
+  /** Pictures of a Browser tab's page go straight to its pane, without repainting the app. */
+  onBrowserFrame(proj: string, tab: string, fn: (f: BrowserFrame) => void): () => void {
+    const k = tabKey(proj, tab);
+    this.frameListeners.set(k, fn);
+    return () => {
+      if (this.frameListeners.get(k) === fn) this.frameListeners.delete(k);
+    };
   }
 
   filesTab(proj: string, tab: string): FilesTabState {
@@ -340,6 +373,12 @@ class Conn {
         t.list = m.error && t.list ? { ...t.list, error: `${m.path}: ${m.error}` } : m;
         break;
       }
+      case 'browserFrame':
+        this.frameListeners.get(tabKey(m.proj, m.tab))?.(m);
+        return;
+      case 'browserState':
+        this.browsers.set(tabKey(m.proj, m.tab), { loaded: true, state: m.state, error: m.error });
+        break;
       case 'fsRevealed':
         this.revealed = { proj: m.proj, tab: m.tab };
         break;

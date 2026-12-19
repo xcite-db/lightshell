@@ -20,8 +20,9 @@ import { dirname, extname, join, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { Auth, readNewPassword } from './auth.js';
+import { BrowserHost } from './browser.js';
 import { serveFile } from './files.js';
-import { Manager } from './manager.js';
+import { Manager, type Viewer } from './manager.js';
 import { isNearby, parseTrusted } from './net.js';
 import type { ClientMsg, ServerMsg } from './protocol.js';
 import { detectShell } from './shell.js';
@@ -82,7 +83,7 @@ const broadcast = (msg: ServerMsg) => {
 };
 
 const shell = detectShell();
-const manager = new Manager(store, shell, broadcast);
+const manager = new Manager(store, shell, broadcast, new BrowserHost(join(dataDir, 'browser-profile')));
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -155,8 +156,29 @@ http.on('upgrade', onUpgrade(false));
 const https = tls ? createHttpsServer(tls, onRequest(true)) : undefined;
 https?.on('upgrade', onUpgrade(true));
 
-async function handle(ws: WebSocket, m: ClientMsg): Promise<void> {
+async function handle(ws: WebSocket, viewer: Viewer, m: ClientMsg): Promise<void> {
   switch (m.type) {
+    case 'browserOpen':
+      return manager.browserOpen(viewer, m.proj, m.tab, Number(m.width), Number(m.height), m.scale === undefined ? undefined : Number(m.scale));
+    case 'browserLeave':
+      return manager.browserLeave(viewer, m.proj, m.tab);
+    case 'browserNav':
+      return manager.browserNav(m.proj, m.tab, m.url === undefined ? undefined : String(m.url), m.action);
+    case 'browserResize':
+      return manager.browserResize(m.proj, m.tab, Number(m.width), Number(m.height), m.scale === undefined ? undefined : Number(m.scale));
+    case 'browserMouse':
+      // Input for a page that just went away is not worth an error message.
+      return manager
+        .browserInput(m.proj, m.tab, {
+          mouse: { kind: m.kind, x: Number(m.x), y: Number(m.y), button: m.button, buttons: m.buttons, clicks: m.clicks, dx: m.dx, dy: m.dy, mods: m.mods },
+        })
+        .catch(() => undefined);
+    case 'browserKey':
+      return manager
+        .browserInput(m.proj, m.tab, { key: { kind: m.kind, key: String(m.key), code: String(m.code ?? ''), mods: m.mods } })
+        .catch(() => undefined);
+    case 'browserText':
+      return manager.browserInput(m.proj, m.tab, { text: String(m.text ?? '') });
     case 'createProject':
       return manager.createProject(String(m.name ?? ''), m.root);
     case 'renameProject':
@@ -214,6 +236,7 @@ async function handle(ws: WebSocket, m: ClientMsg): Promise<void> {
 wss.on('connection', (ws) => {
   let authed = false;
   let checking = false;
+  const viewer: Viewer = { send: (msg) => send(ws, msg), backlog: () => ws.bufferedAmount };
   const deadline = setTimeout(() => {
     if (!authed) ws.close(4401, 'auth timeout');
   }, 10_000);
@@ -251,7 +274,7 @@ wss.on('connection', (ws) => {
         });
       return;
     }
-    handle(ws, m).catch((err: unknown) => {
+    handle(ws, viewer, m).catch((err: unknown) => {
       send(ws, { type: 'error', message: err instanceof Error ? err.message : String(err) });
     });
   });
@@ -259,6 +282,7 @@ wss.on('connection', (ws) => {
   ws.on('close', () => {
     clearTimeout(deadline);
     clients.delete(ws);
+    manager.browserLeave(viewer);
   });
   ws.on('error', () => ws.close());
 });

@@ -1,0 +1,229 @@
+// A Browser tab: the picture of a page that runs in a browser on the server, with the
+// mouse and keyboard forwarded to it. Claude tabs drive the same page with their tools.
+
+import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
+import type { ProjectView } from '../../server/src/protocol.ts';
+import { conn, useConn } from './conn.ts';
+
+type TabView = ProjectView['tabs'][number];
+
+const mods = (e: { altKey: boolean; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }) =>
+  (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+
+const BUTTONS = ['left', 'middle', 'right'] as const;
+
+export function BrowserPane({ proj, tab }: { proj: string; tab: TabView }) {
+  const c = useConn();
+  const st = c.browserTab(proj, tab.id);
+  const view = useRef<HTMLDivElement>(null);
+  const img = useRef<HTMLImageElement>(null);
+  /** Size of the page in its own pixels, from the latest picture. */
+  const frame = useRef({ width: 0, height: 0 });
+  const [hasFrame, setHasFrame] = useState(false);
+  const [typed, setTyped] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const online = c.status === 'online';
+  const send = conn.send.bind(conn);
+
+  // Show the page while this tab is on screen, at the size of the pane.
+  useEffect(() => {
+    const el = view.current;
+    if (!el || !online) return;
+    const size = () => ({ width: Math.round(el.clientWidth), height: Math.round(el.clientHeight), scale: window.devicePixelRatio || 1 });
+    send({ type: 'browserOpen', proj, tab: tab.id, ...size() });
+    const stopFrames = conn.onBrowserFrame(proj, tab.id, (f) => {
+      frame.current = { width: f.width, height: f.height };
+      if (img.current) img.current.src = `data:image/jpeg;base64,${f.data}`;
+      setHasFrame(true);
+    });
+    let timer = 0;
+    const ro = new ResizeObserver(() => {
+      clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        const s = size();
+        if (s.width > 0 && s.height > 0) send({ type: 'browserResize', proj, tab: tab.id, ...s });
+      }, 200);
+    });
+    ro.observe(el);
+    return () => {
+      ro.disconnect();
+      clearTimeout(timer);
+      stopFrames();
+      send({ type: 'browserLeave', proj, tab: tab.id });
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [proj, tab.id, online, attempt]);
+
+  // The wheel listener must be able to stop the outer page from scrolling.
+  useEffect(() => {
+    const el = view.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const p = point(e);
+      if (!p) return;
+      const unit = e.deltaMode === 1 ? 40 : 1;
+      send({ type: 'browserMouse', proj, tab: tab.id, kind: 'wheel', ...p, dx: e.deltaX * unit, dy: e.deltaY * unit, mods: mods(e) });
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [proj, tab.id]);
+
+  /** A pointer position in the page's own pixels. */
+  function point(e: { clientX: number; clientY: number }): { x: number; y: number } | null {
+    const el = img.current;
+    const f = frame.current;
+    if (!el || !f.width) return null;
+    const r = el.getBoundingClientRect();
+    if (!r.width || !r.height) return null;
+    return {
+      x: Math.round(((e.clientX - r.left) * f.width) / r.width),
+      y: Math.round(((e.clientY - r.top) * f.height) / r.height),
+    };
+  }
+
+  const moved = useRef<{ x: number; y: number; buttons: number; mods: number } | null>(null);
+  const mouse = (kind: 'down' | 'up') => (e: ReactPointerEvent<HTMLDivElement>) => {
+    const p = point(e);
+    if (!p) return;
+    if (kind === 'down') {
+      view.current?.focus();
+      e.currentTarget.setPointerCapture(e.pointerId);
+    }
+    send({
+      type: 'browserMouse',
+      proj,
+      tab: tab.id,
+      kind,
+      ...p,
+      button: BUTTONS[e.button] ?? 'left',
+      buttons: e.buttons,
+      clicks: Math.max(1, e.detail),
+      mods: mods(e),
+    });
+  };
+  const onMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const p = point(e);
+    if (!p) return;
+    // At most one move per painted frame.
+    const first = !moved.current;
+    moved.current = { ...p, buttons: e.buttons, mods: mods(e) };
+    if (!first) return;
+    requestAnimationFrame(() => {
+      const m = moved.current;
+      moved.current = null;
+      if (m) send({ type: 'browserMouse', proj, tab: tab.id, kind: 'move', ...m });
+    });
+  };
+
+  const onKey = (kind: 'down' | 'up') => (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing || e.key === 'Process' || e.key === 'Unidentified') return;
+    // Paste arrives as a paste event, with the text of this computer's clipboard.
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') return;
+    e.preventDefault();
+    send({ type: 'browserKey', proj, tab: tab.id, kind, key: e.key, code: e.code, mods: mods(e) });
+  };
+
+  const go = (url: string) => {
+    setTyped(null);
+    send({ type: 'browserNav', proj, tab: tab.id, url });
+    view.current?.focus();
+  };
+  const nav = (action: 'back' | 'forward' | 'reload' | 'stop') => send({ type: 'browserNav', proj, tab: tab.id, action });
+
+  const state = st.state;
+  const address = state && state.url !== 'about:blank' ? state.url : '';
+  const blank = !!state && state.url === 'about:blank';
+  const closed = st.loaded && !state && !st.error;
+
+  return (
+    <div className="browser">
+      <form
+        className="browser-bar"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (typed?.trim()) go(typed);
+        }}
+      >
+        <button type="button" className="ghost bordered small" disabled={!state?.canBack} onClick={() => nav('back')} title="Back" aria-label="Back">
+          ←
+        </button>
+        <button type="button" className="ghost bordered small" disabled={!state?.canForward} onClick={() => nav('forward')} title="Forward" aria-label="Forward">
+          →
+        </button>
+        <button type="button" className="ghost bordered small" disabled={!state} onClick={() => nav(state?.loading ? 'stop' : 'reload')}>
+          {state?.loading ? 'Stop' : 'Reload'}
+        </button>
+        <input
+          value={typed ?? address}
+          spellCheck={false}
+          aria-label="Address"
+          placeholder="Address, for example localhost:3000"
+          onChange={(e) => setTyped(e.target.value)}
+          onFocus={(e) => e.target.select()}
+          onBlur={() => setTyped((t) => (t === address ? null : t))}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              setTyped(null);
+              view.current?.focus();
+            }
+          }}
+        />
+        <button className="primary small" disabled={!typed?.trim()}>
+          Go
+        </button>
+      </form>
+      {state?.loading && <div className="browser-loading" aria-hidden="true" />}
+      <div
+        className="browser-view"
+        ref={view}
+        tabIndex={0}
+        role="application"
+        aria-label={state?.title ? `Page: ${state.title}` : 'Page'}
+        onPointerDown={mouse('down')}
+        onPointerUp={mouse('up')}
+        onPointerMove={onMove}
+        onContextMenu={(e) => e.preventDefault()}
+        onKeyDown={onKey('down')}
+        onKeyUp={onKey('up')}
+        onPaste={(e) => {
+          e.preventDefault();
+          const text = e.clipboardData.getData('text/plain');
+          if (text) send({ type: 'browserText', proj, tab: tab.id, text });
+        }}
+      >
+        <img ref={img} alt="" draggable={false} hidden={!hasFrame || !state} />
+        {st.error && (
+          <div className="browser-note">
+            <div className="msg error" role="alert">
+              {st.error}
+            </div>
+            <button className="ghost bordered" onClick={() => setAttempt((n) => n + 1)}>
+              Try again
+            </button>
+          </div>
+        )}
+        {closed && (
+          <div className="browser-note">
+            <div className="hint">The page was closed.</div>
+            <button className="ghost bordered" onClick={() => setAttempt((n) => n + 1)}>
+              Open it again
+            </button>
+          </div>
+        )}
+        {!st.loaded && !st.error && <div className="browser-note hint">Starting the browser…</div>}
+        {blank && (
+          <div className="browser-note hint">
+            <p>
+              Type an address above.
+              <br />
+              This browser runs on the server, so <code>localhost</code> means the server: it can open the apps you
+              are developing there. Claude tabs in this project can drive it too.
+            </p>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

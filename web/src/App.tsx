@@ -12,6 +12,7 @@ import {
 } from 'react';
 import type { ProjectView } from '../../server/src/protocol.ts';
 import type { AnsiScreen, Style } from './ansi.ts';
+import { BrowserPane } from './Browser.tsx';
 import { ClaudePane } from './Claude.tsx';
 import { FilesPane } from './Files.tsx';
 import { PathContext, PathText } from './paths.tsx';
@@ -526,12 +527,13 @@ export function App() {
   const tab = project ? (project.tabs.find((t) => t.id === sel.tabs[project.id]) ?? project.tabs[0]) : undefined;
   const isClaude = tab?.type === 'claude';
   const isFiles = tab?.type === 'files';
+  const isBrowser = tab?.type === 'browser';
   const state = project && tab && tab.type === 'shell' ? c.tab(project.id, tab.id) : undefined;
   const claudeState = project && tab && isClaude ? c.claudeTab(project.id, tab.id) : undefined;
   const loaded = (state ?? claudeState)?.loaded;
 
   useEffect(() => {
-    if (project && tab && tab.type !== 'files' && !loaded && c.status === 'online') conn.openTab(project.id, tab.id, tab.type);
+    if (project && tab && tab.type !== 'files' && tab.type !== 'browser' && !loaded && c.status === 'online') conn.openTab(project.id, tab.id, tab.type);
   }, [project?.id, tab?.id, loaded, c.status]);
 
   useEffect(() => {
@@ -658,7 +660,7 @@ export function App() {
                     <span className="spinner" />
                   ) : (
                     <span className="kind" aria-hidden="true">
-                      {t.type === 'claude' ? '✳' : t.type === 'files' ? '▤' : '$'}
+                      {t.type === 'claude' ? '✳' : t.type === 'files' ? '▤' : t.type === 'browser' ? '◎' : '$'}
                     </span>
                   )}
                   <Editable
@@ -680,21 +682,23 @@ export function App() {
                   </button>
                 </div>
               ))}
-              {(['shell', 'claude', 'files'] as const).map((kind) => (
+              {(['shell', 'claude', 'files', 'browser'] as const).map((kind) => (
                 <button
                   key={kind}
                   className="ghost new-tab"
-                  title={kind === 'claude' ? 'New Claude tab' : kind === 'files' ? 'New Files tab' : 'New shell tab'}
+                  title={kind === 'claude' ? 'New Claude tab' : kind === 'files' ? 'New Files tab' : kind === 'browser' ? 'New Browser tab' : 'New shell tab'}
                   onClick={() => {
                     awaitingTab.current = { proj: project.id, count: project.tabs.length };
                     conn.send({ type: 'createTab', proj: project.id, kind });
                   }}
                 >
-                  + {kind === 'claude' ? 'Claude' : kind === 'files' ? 'Files' : 'Shell'}
+                  + {kind === 'claude' ? 'Claude' : kind === 'files' ? 'Files' : kind === 'browser' ? 'Browser' : 'Shell'}
                 </button>
               ))}
             </div>
-            {tab && isFiles ? (
+            {tab && isBrowser ? (
+              <BrowserPane key={tab.id} proj={project.id} tab={tab} />
+            ) : tab && isFiles ? (
               <FilesPane key={tab.id} proj={project.id} tab={tab} root={project.root} />
             ) : tab && claudeState ? (
               <ClaudePane key={tab.id} proj={project.id} tab={tab} state={claudeState} />

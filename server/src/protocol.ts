@@ -1,7 +1,16 @@
 // Wire protocol and record shapes shared by the server and the web client.
 // Everything travels as JSON over a single WebSocket, so a relay can carry it later.
 
-export type TabType = 'shell' | 'claude' | 'files';
+export type TabType = 'shell' | 'claude' | 'files' | 'browser';
+
+/** What a Browser tab's page is showing. */
+export interface BrowserState {
+  url: string;
+  title: string;
+  loading: boolean;
+  canBack: boolean;
+  canForward: boolean;
+}
 
 /** How a file is previewed in a Files tab. */
 export type FileKind = 'image' | 'video' | 'audio' | 'markdown' | 'html' | 'text' | 'binary';
@@ -46,6 +55,8 @@ export interface TabMeta {
   cwd: string;
   /** Files tabs: the file being previewed. */
   file?: string;
+  /** Browser tabs: the address last shown, reopened after a restart. */
+  url?: string;
   nextSeq: number;
   created: number;
   /** Claude tabs: the agent session to resume, once one exists. */
@@ -170,6 +181,30 @@ export type ClientMsg =
   | { type: 'fsList'; proj: string; tab: string; path?: string }
   /** Describes a file for preview and remembers it on the tab; null closes the preview. */
   | { type: 'fsOpen'; proj: string; tab: string; path: string | null }
+  /** Starts showing a Browser tab's page to this client, at this size in CSS pixels. */
+  | { type: 'browserOpen'; proj: string; tab: string; width: number; height: number; scale?: number }
+  /** Stops the stream to this client; the page stays open on the server. */
+  | { type: 'browserLeave'; proj: string; tab: string }
+  | { type: 'browserNav'; proj: string; tab: string; url?: string; action?: 'back' | 'forward' | 'reload' | 'stop' }
+  | { type: 'browserResize'; proj: string; tab: string; width: number; height: number; scale?: number }
+  | {
+      type: 'browserMouse';
+      proj: string;
+      tab: string;
+      kind: 'move' | 'down' | 'up' | 'wheel';
+      x: number;
+      y: number;
+      button?: 'left' | 'middle' | 'right';
+      buttons?: number;
+      clicks?: number;
+      dx?: number;
+      dy?: number;
+      mods?: number;
+    }
+  /** `mods`: Alt 1, Ctrl 2, Meta 4, Shift 8. */
+  | { type: 'browserKey'; proj: string; tab: string; kind: 'down' | 'up'; key: string; code: string; mods?: number }
+  /** Text to insert where the page's cursor is, as from a paste. */
+  | { type: 'browserText'; proj: string; tab: string; text: string }
   /**
    * Shows a path that appeared in a shell or Claude tab in the project's Files tab (made if there is
    * none). A relative path is tried against `base`, then the folder of tab `from`, then the project root,
@@ -234,6 +269,9 @@ export type ServerMsg =
       file: FileInfo | null;
       error?: string;
     }
+  | { type: 'browserState'; proj: string; tab: string; state: BrowserState | null; error?: string }
+  /** A JPEG of the page, base64; sent only to clients showing the tab. */
+  | { type: 'browserFrame'; proj: string; tab: string; data: string; width: number; height: number }
   /** Answers fsReveal: the Files tab that now shows the path. */
   | { type: 'fsRevealed'; proj: string; tab: string }
   | {

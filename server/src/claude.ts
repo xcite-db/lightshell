@@ -14,6 +14,7 @@ import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import {
   query,
+  type McpServerConfig,
   type PermissionResult,
   type PermissionUpdate,
   type Query,
@@ -149,6 +150,8 @@ export class ClaudeSession {
     resume: string | undefined,
     mode: ClaudeMode,
     private cb: ClaudeCallbacks,
+    /** Extra tools for this session, and the names among them that need no approval. */
+    extra: { mcpServers?: Record<string, McpServerConfig>; allow?: Set<string> } = {},
   ) {
     this.q = query({
       prompt: this.inbox,
@@ -159,8 +162,10 @@ export class ClaudeSession {
         includePartialMessages: true,
         pathToClaudeCodeExecutable: findClaude(),
         systemPrompt: { type: 'preset', preset: 'claude_code' },
+        mcpServers: extra.mcpServers,
         canUseTool: (tool, input, opts) =>
           new Promise<PermissionResult>((resolve) => {
+            if (extra.allow?.has(tool)) return resolve({ behavior: 'allow' });
             const id = opts.toolUseID;
             this.pending.set(id, { tool, input, resolve, suggestions: opts.suggestions });
             opts.signal.addEventListener('abort', () => {

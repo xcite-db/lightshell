@@ -3,6 +3,8 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
+import type { BrowserHost, BrowserPage, KeyInput, MouseInput } from './browser.js';
+import { BROWSER_READ_ONLY, BROWSER_SERVER, browserTools } from './browsertools.js';
 import { ClaudeSession } from './claude.js';
 import { dirname, resolve } from 'node:path';
 import { describeFile, listDir, resolvePath, writeText } from './files.js';
@@ -51,6 +53,13 @@ interface Running {
   timer: NodeJS.Timeout | undefined;
 }
 
+/** One connected client, for messages that go only to whoever is looking at something. */
+export interface Viewer {
+  send(msg: ServerMsg): void;
+  /** Bytes waiting to be sent to this client. */
+  backlog(): number;
+}
+
 const newId = () => randomBytes(5).toString('hex');
 const key = (proj: string, tab: string) => `${proj}#${tab}`;
 
@@ -67,12 +76,15 @@ export class Manager {
   /** Claude tabs: messages sent while a turn was running, delivered when it ends. */
   private queue = new Map<string, Queued[]>();
   private queueId = 0;
+  /** Browser tabs: the clients each page is being streamed to. */
+  private viewers = new Map<string, Set<Viewer>>();
   private stopping = false;
 
   constructor(
     private store: Store,
     private shell: ShellSpec,
     private broadcast: (msg: ServerMsg) => void,
+    private browser: BrowserHost,
   ) {
     this.recover();
   }
@@ -150,7 +162,7 @@ export class Manager {
   }
 
   async createTab(proj: string, title?: string, kind: TabType = 'shell'): Promise<TabMeta> {
-    if (kind !== 'shell' && kind !== 'claude' && kind !== 'files') throw new Error('unknown tab type');
+    if (kind !== 'shell' && kind !== 'claude' && kind !== 'files' && kind !== 'browser') throw new Error('unknown tab type');
     const p = this.project(proj);
     const count = this.store.listTabs(proj).filter((x) => x.type === kind).length;
     const t: TabMeta = {
@@ -260,6 +272,8 @@ export class Manager {
     this.sessions.clear();
     for (const a of this.agents.values()) a.close();
     this.agents.clear();
+    this.viewers.clear();
+    await this.browser.shutdown();
     await this.store.flush();
   }
 
@@ -309,6 +323,8 @@ export class Manager {
     this.running.delete(k);
     this.tabCache.delete(k);
     this.queue.delete(k);
+    this.viewers.delete(k);
+    if (this.browser.has(k)) void this.browser.close(k);
     this.agents.get(k)?.close();
     this.agents.delete(k);
     this.live.delete(k);
@@ -437,6 +453,99 @@ export class Manager {
     } catch (err) {
       return { type: 'fsSaved', proj, tab, path, file: null, error: err instanceof Error ? err.message : String(err) };
     }
+  }
+
+  // ---------- Browser tabs ----------
+
+  /** The page behind a Browser tab, opened at the tab's last address when needed. */
+  private page(proj: string, tab: string): Promise<BrowserPage> {
+    const k = key(proj, tab);
+    const t = this.tab(proj, tab);
+    if (t.type !== 'browser') throw new Error('not a Browser tab');
+    return this.browser.open(
+      k,
+      {
+        state: (state) => {
+          this.broadcast({ type: 'browserState', proj, tab, state });
+          const cur = this.tabCache.get(k) ?? this.store.getTab(proj, tab);
+          if (cur && cur.url !== state.url && state.url !== 'about:blank' && !/^chrome-error:/.test(state.url)) {
+            void this.saveTab({ ...cur, url: state.url }).then(() => this.announce());
+          }
+        },
+        frame: (data, width, height) => {
+          const msg: ServerMsg = { type: 'browserFrame', proj, tab, data, width, height };
+          // A client on a slow link gets fewer frames, not a growing queue of old ones.
+          for (const v of this.viewers.get(k) ?? []) if (v.backlog() < 1_500_000) v.send(msg);
+        },
+        gone: () => {
+          if (!this.stopping) this.broadcast({ type: 'browserState', proj, tab, state: null });
+        },
+      },
+      t.url,
+    );
+  }
+
+  /** Starts streaming a Browser tab's page to a client. */
+  async browserOpen(viewer: Viewer, proj: string, tab: string, width: number, height: number, scale?: number): Promise<void> {
+    const k = key(proj, tab);
+    let set = this.viewers.get(k);
+    if (!set) this.viewers.set(k, (set = new Set()));
+    set.add(viewer);
+    try {
+      const page = await this.page(proj, tab);
+      if (Number.isFinite(width) && Number.isFinite(height)) await page.resize(width, height, scale);
+      await page.startCast();
+      viewer.send({ type: 'browserState', proj, tab, state: page.state });
+      const shot = await page.screenshot();
+      viewer.send({ type: 'browserFrame', proj, tab, ...shot });
+    } catch (err) {
+      set.delete(viewer);
+      viewer.send({ type: 'browserState', proj, tab, state: null, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  /** Stops streaming to a client: one tab, or every tab when the client disconnects. */
+  browserLeave(viewer: Viewer, proj?: string, tab?: string): void {
+    for (const [k, set] of this.viewers) {
+      if (proj !== undefined && k !== key(proj, tab ?? '')) continue;
+      if (!set.delete(viewer) || set.size) continue;
+      this.viewers.delete(k);
+      const [p, t] = k.split('#');
+      // Nobody is looking; the page stays open but stops sending pictures.
+      if (this.browser.has(k)) void this.page(p, t).then((page) => page.stopCast()).catch(() => undefined);
+    }
+  }
+
+  async browserNav(proj: string, tab: string, url?: string, action?: string): Promise<void> {
+    const page = await this.page(proj, tab);
+    if (url !== undefined) await page.navigate(url);
+    else if (action === 'back') await page.history(-1);
+    else if (action === 'forward') await page.history(1);
+    else if (action === 'reload') await page.reload();
+    else if (action === 'stop') await page.stop();
+  }
+
+  async browserResize(proj: string, tab: string, width: number, height: number, scale?: number): Promise<void> {
+    if (!Number.isFinite(width) || !Number.isFinite(height)) return;
+    await (await this.page(proj, tab)).resize(width, height, scale);
+  }
+
+  /** Mouse, keyboard and pasted text from a client. Input for a page that is gone is dropped. */
+  async browserInput(proj: string, tab: string, input: { mouse?: MouseInput; key?: KeyInput; text?: string }): Promise<void> {
+    if (!this.browser.has(key(proj, tab))) return;
+    const page = await this.page(proj, tab);
+    if (input.mouse) await page.mouse(input.mouse);
+    else if (input.key) await page.key(input.key);
+    else if (input.text) await page.insertText(input.text.slice(0, 100_000));
+  }
+
+  /** The page Claude drives for a project: its first Browser tab, made when there is none. */
+  private async browserFor(proj: string): Promise<BrowserPage> {
+    const p = this.project(proj);
+    const tabs = new Map(this.store.listTabs(proj).map((t) => [t.id, this.tabCache.get(key(proj, t.id)) ?? t]));
+    const existing = p.tabOrder.map((id) => tabs.get(id)).find((t) => t?.type === 'browser');
+    const tab = existing ?? (await this.createTab(proj, undefined, 'browser'));
+    return this.page(proj, tab.id);
   }
 
   // ---------- Claude tabs ----------
@@ -653,6 +762,9 @@ export class Manager {
         this.announce();
         this.drain(proj, tab);
       },
+    }, {
+      mcpServers: { [BROWSER_SERVER]: browserTools(() => this.browserFor(proj)) },
+      allow: BROWSER_READ_ONLY,
     });
     this.agents.set(k, created);
     return created;
