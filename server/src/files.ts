@@ -12,9 +12,10 @@
 // from disk runs in an origin of its own and cannot reach lightshell's token
 // or WebSocket, even when opened directly in a browser tab.
 
-import { randomBytes } from 'node:crypto';
-import { createReadStream, existsSync } from 'node:fs';
-import { open, readdir, stat, writeFile } from 'node:fs/promises';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createReadStream, createWriteStream, existsSync } from 'node:fs';
+import { mkdir, open, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { pipeline } from 'node:stream/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
@@ -152,6 +153,93 @@ export async function writeText(path: string, text: string, expectMtime?: number
   if (s && expectMtime !== undefined && Math.abs(s.mtimeMs - expectMtime) > 1) return 'conflict';
   await writeFile(file, text, 'utf8');
   return 'saved';
+}
+
+export type FileOp = 'mkdir' | 'create' | 'rename' | 'delete';
+
+/** A plain name for a new file or folder: no path parts, nothing the system reserves. */
+function checkName(name: string): string {
+  const n = name.trim();
+  if (!n || n === '.' || n === '..' || /[\\/\0]/.test(n) || n.length > 255) throw new Error('That is not a usable name.');
+  if (process.platform === 'win32' && (/[<>:"|?*]/.test(n) || /[. ]$/.test(n))) throw new Error('That name has characters Windows does not allow.');
+  return n;
+}
+
+/**
+ * Creates, renames or deletes one file or folder. `path` is the folder for mkdir and create, and
+ * the item itself for rename and delete; `name` is the new name. Returns the path that now exists
+ * (for delete, the folder it was in).
+ */
+export async function fileOp(op: FileOp, path: string, name?: string): Promise<string> {
+  const target = resolve(path);
+  if (op === 'mkdir' || op === 'create') {
+    const made = join(target, checkName(name ?? ''));
+    if (existsSync(made)) throw new Error(`“${basename(made)}” already exists here.`);
+    if (op === 'mkdir') await mkdir(made);
+    else await writeFile(made, '', { flag: 'wx' });
+    return made;
+  }
+  const parent = dirname(target);
+  if (parent === target) throw new Error('A drive or the top folder cannot be changed from here.');
+  if (resolve(homedir()) === target) throw new Error('Your home folder cannot be changed from here.');
+  if (op === 'rename') {
+    const to = join(parent, checkName(name ?? ''));
+    if (to === target) return to;
+    // A change of letter case only is the same file on Windows and macOS, and still a rename.
+    if (existsSync(to) && to.toLowerCase() !== target.toLowerCase()) throw new Error(`“${basename(to)}” already exists here.`);
+    await rename(target, to);
+    return to;
+  }
+  if (op === 'delete') {
+    await stat(target);
+    await rm(target, { recursive: true, force: false, maxRetries: 2 });
+    return parent;
+  }
+  throw new Error('unknown file operation');
+}
+
+const MAX_UPLOAD = 2 * 1024 * 1024 * 1024;
+
+/**
+ * Receives one uploaded file: PUT /upload with the access token, the folder and the file name in
+ * headers. The custom headers also keep other websites from sending a file here.
+ */
+export function receiveUpload(req: IncomingMessage, res: ServerResponse, token: string): void {
+  const reply = (code: number, text: string) => {
+    res.writeHead(code, { 'content-type': TEXT, 'cache-control': 'no-store', connection: 'close' }).end(text);
+  };
+  void (async () => {
+    if (req.method !== 'PUT') return reply(405, 'Method not allowed');
+    const header = (name: string) => {
+      const v = req.headers[name];
+      return typeof v === 'string' ? decodeURIComponent(v) : '';
+    };
+    const digest = (s: string) => createHash('sha256').update(s).digest();
+    if (!timingSafeEqual(digest(header('x-lightshell-token')), digest(token))) return reply(401, 'Not signed in');
+    const dir = resolve(header('x-lightshell-dir'));
+    const name = checkName(header('x-lightshell-name'));
+    if (!(await stat(dir).catch(() => undefined))?.isDirectory()) return reply(404, 'That folder does not exist.');
+    const file = join(dir, name);
+    if (existsSync(file) && req.headers['x-lightshell-overwrite'] !== '1') return reply(409, `“${name}” already exists here.`);
+    if (Number(req.headers['content-length'] ?? 0) > MAX_UPLOAD) return reply(413, 'That file is too large to upload.');
+    const part = join(dir, `.${name}.${randomBytes(4).toString('hex')}.part`);
+    let size = 0;
+    try {
+      req.on('data', (chunk: Buffer) => {
+        size += chunk.length;
+        if (size > MAX_UPLOAD) req.destroy(new Error('too large'));
+      });
+      await pipeline(req, createWriteStream(part, { flags: 'wx' }));
+      await rename(part, file);
+    } catch (err) {
+      await rm(part, { force: true }).catch(() => undefined);
+      throw err;
+    }
+    reply(200, 'ok');
+  })().catch((err: unknown) => {
+    if (!res.headersSent) reply(400, err instanceof Error ? err.message : 'Upload failed');
+    else res.destroy();
+  });
 }
 
 /**

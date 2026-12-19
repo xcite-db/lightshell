@@ -292,6 +292,26 @@ async function main(): Promise<void> {
   await done;
   check('/context shows its output', c.list().some((e) => e.k === 'text' && /context usage/i.test(e.text)), c.list().map((e) => e.k));
 
+  // ---- model choice ----
+  const ms = c.wait<Extract<ServerMsg, { type: 'claudeHistory' }>>((m) => m.type === 'claudeHistory');
+  c.send({ type: 'openTab', proj, tab: tab.id });
+  const models = (await ms).models;
+  check('models are listed', models.length > 0, models);
+  const other = models.find((m) => /haiku/i.test(m.value + m.name)) ?? models.find((m) => /sonnet/i.test(m.value + m.name));
+  if (!other) console.log('skip the model switch check: no Haiku or Sonnet model is offered');
+  else {
+    const before = c.projects[0].tabs[1].model;
+    c.send({ type: 'claudeModel', proj, tab: tab.id, model: other.value });
+    c.events.clear();
+    done = c.turn();
+    c.send({ type: 'claudeSend', proj, tab: tab.id, text: 'Reply with only the word ok.' });
+    await done;
+    await c.wait((m) => m.type === 'projects' && !!m.projects[0].tabs[1].model && m.projects[0].tabs[1].model !== before, 5000).catch(() => undefined);
+    const now = c.projects[0].tabs[1];
+    check('the picked model is used for the next message', now.wantModel === other.value && !!now.model && now.model !== before, [before, now.model, other.value]);
+    c.send({ type: 'claudeModel', proj, tab: tab.id, model: null });
+  }
+
   // Nobody answers an approval request here, so the file appears only if none was needed.
   c.send({ type: 'claudeMode', proj, tab: tab.id, mode: 'auto' });
   c.events.clear();

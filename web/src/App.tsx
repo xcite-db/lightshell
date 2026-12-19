@@ -13,10 +13,12 @@ import {
 import type { ProjectView } from '../../server/src/protocol.ts';
 import type { AnsiScreen, Style } from './ansi.ts';
 import { BrowserPane } from './Browser.tsx';
+import { ChangesPane } from './Changes.tsx';
 import { ClaudePane } from './Claude.tsx';
 import { FilesPane } from './Files.tsx';
 import { PathContext, PathText } from './paths.tsx';
 import { Splitter, useStoredWidth } from './Splitter.tsx';
+import { FullScreen } from './Term.tsx';
 import { conn, useConn, type CmdView, type TabState } from './conn.ts';
 
 type TabView = ProjectView['tabs'][number];
@@ -191,6 +193,12 @@ function Terminal({ proj, tab, state, home, tick }: { proj: string; tab: TabView
   const firstSeq = useRef<number | undefined>(undefined);
 
   const running = state.commands.at(-1)?.rec.end === undefined && state.commands.length > 0;
+  const fullScreen = useRef(false);
+  fullScreen.current = state.screen !== undefined;
+  // Back from a full-screen program: typing goes to the command line again.
+  useEffect(() => {
+    if (state.screen === undefined) input.current?.focus();
+  }, [state.screen]);
 
   const past = useMemo(() => {
     const seen = new Set<string>();
@@ -231,7 +239,8 @@ function Terminal({ proj, tab, state, home, tick }: { proj: string; tab: TabView
     let timer = 0;
     const measure = () => {
       const w = probe.current?.getBoundingClientRect().width;
-      if (!w) return;
+      // A full-screen program's terminal reports its own size.
+      if (!w || fullScreen.current) return;
       const cols = Math.floor((el.clientWidth - 40) / (w / 20));
       if (cols > 20 && cols !== sent) {
         sent = cols;
@@ -277,10 +286,46 @@ function Terminal({ proj, tab, state, home, tick }: { proj: string; tab: TabView
     [draftKey],
   );
 
+  // Tab completion: one match is filled in; several fill in what they share and are listed.
+  const [choices, setChoices] = useState<{ from: number; to: number; items: { insert: string; label: string; dir?: boolean }[] } | null>(null);
+  const latest = useRef(text);
+  latest.current = text;
+  const putWord = (from: number, to: number, insert: string) => {
+    const next = latest.current.slice(0, from) + insert + latest.current.slice(to);
+    change(next);
+    const at = from + insert.length;
+    requestAnimationFrame(() => {
+      input.current?.focus();
+      input.current?.setSelectionRange(at, at);
+    });
+    return at;
+  };
+  const completeAt = async (pos: number) => {
+    const asked = latest.current;
+    const r = await conn.complete(proj, tab.id, asked, pos);
+    if (!r || latest.current !== asked) return;
+    if (r.items.length === 0) return setChoices(null);
+    if (r.items.length === 1) {
+      const it = r.items[0];
+      putWord(r.from, r.to, it.insert + (it.dir ? '' : ' '));
+      return setChoices(null);
+    }
+    let shared = r.items[0].insert;
+    for (const it of r.items) {
+      let n = 0;
+      while (n < shared.length && n < it.insert.length && shared[n] === it.insert[n]) n++;
+      shared = shared.slice(0, n);
+    }
+    const typed = asked.slice(r.from, r.to);
+    const to = shared.length > typed.length ? putWord(r.from, r.to, shared) : r.to;
+    setChoices({ from: r.from, to, items: r.items });
+  };
+
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     const el = e.currentTarget;
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
+      setChoices(null);
       if (running) {
         conn.send({ type: 'input', proj, tab: tab.id, data: text + '\r' });
         change('');
@@ -306,6 +351,16 @@ function Terminal({ proj, tab, state, home, tick }: { proj: string; tab: TabView
       }
     }
     if (running) return;
+    if (e.key === 'Tab' && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && el.selectionStart === el.selectionEnd && text.trim()) {
+      e.preventDefault();
+      void completeAt(el.selectionStart);
+      return;
+    }
+    if (e.key === 'Escape' && choices) {
+      e.preventDefault();
+      setChoices(null);
+      return;
+    }
     if (e.key === 'ArrowUp' && !text.slice(0, el.selectionStart).includes('\n')) {
       const next = Math.min(histAt + 1, past.length - 1);
       if (next >= 0 && next !== histAt) {
@@ -323,6 +378,7 @@ function Terminal({ proj, tab, state, home, tick }: { proj: string; tab: TabView
 
   return (
     <div className="terminal">
+      {state.screen !== undefined && <FullScreen proj={proj} tab={tab.id} onStop={stop} />}
       <div
         className="scroll"
         ref={scroller}
@@ -367,6 +423,26 @@ function Terminal({ proj, tab, state, home, tick }: { proj: string; tab: TabView
           {running ? 'input to the running command' : shortPath(tab.cwd, home)}
         </div>
         <div className="row">
+          {choices && (
+            <div className="cmd-menu completions" role="listbox" aria-label="Completions">
+              {choices.items.map((it) => (
+                <button
+                  key={it.insert}
+                  type="button"
+                  role="option"
+                  aria-selected={false}
+                  className={`cmd-item${it.dir ? ' dir' : ''}`}
+                  onMouseDown={(ev) => ev.preventDefault()}
+                  onClick={() => {
+                    putWord(choices.from, choices.to, it.insert + (it.dir ? '' : ' '));
+                    setChoices(null);
+                  }}
+                >
+                  {it.label}
+                </button>
+              ))}
+            </div>
+          )}
           <span className="sigil" aria-hidden="true">
             {running ? '›' : '$'}
           </span>
@@ -378,9 +454,10 @@ function Terminal({ proj, tab, state, home, tick }: { proj: string; tab: TabView
             autoCapitalize="off"
             autoCorrect="off"
             aria-label={running ? 'Input to the running command' : 'Command'}
-            placeholder={running ? 'Enter sends a line · Ctrl+C stops · Ctrl+D ends input' : 'Type a command'}
+            placeholder={running ? 'Enter sends a line · Ctrl+C stops · Ctrl+D ends input' : 'Type a command · Tab completes names'}
             onChange={(e) => {
               change(e.target.value);
+              setChoices(null);
               setHistAt(-1);
             }}
             onKeyDown={onKey}
@@ -533,12 +610,32 @@ export function App() {
   const loaded = (state ?? claudeState)?.loaded;
 
   useEffect(() => {
-    if (project && tab && tab.type !== 'files' && tab.type !== 'browser' && !loaded && c.status === 'online') conn.openTab(project.id, tab.id, tab.type);
+    if (project && tab && (tab.type === 'shell' || tab.type === 'claude') && !loaded && c.status === 'online') conn.openTab(project.id, tab.id, tab.type);
   }, [project?.id, tab?.id, loaded, c.status]);
 
+  const waiting = c.unread.size;
   useEffect(() => {
-    document.title = project ? `${project.name} · lightshell` : 'lightshell';
-  }, [project?.name]);
+    document.title = (waiting ? `(${waiting}) ` : '') + (project ? `${project.name} · lightshell` : 'lightshell');
+  }, [project?.name, waiting]);
+
+  // What is on screen counts as seen, also when coming back to the window.
+  const viewKey = project && tab ? `${project.id}#${tab.id}` : '';
+  useEffect(() => {
+    conn.view(viewKey);
+    const back = () => conn.view(viewKey);
+    window.addEventListener('focus', back);
+    document.addEventListener('visibilitychange', back);
+    return () => {
+      window.removeEventListener('focus', back);
+      document.removeEventListener('visibilitychange', back);
+    };
+  }, [viewKey]);
+
+  // A clicked notification shows its tab.
+  useEffect(() => {
+    const w = c.wanted;
+    if (w) setSel((s) => ({ proj: w.proj, tabs: { ...s.tabs, [w.proj]: w.tab } }));
+  }, [c.wanted]);
 
   useEffect(() => {
     const want = awaitingTab.current;
@@ -581,6 +678,7 @@ export function App() {
                   onSave={(name) => conn.send({ type: 'renameProject', proj: p.id, name })}
                 />
                 {p.tabs.some((t) => t.busy) && <span className="spinner" title="A command is running" />}
+                {p.tabs.some((t) => c.unread.has(`${p.id}#${t.id}`)) && <span className="unread-dot" title="Something finished or is waiting for you" />}
                 <button
                   className="x"
                   title="Delete project"
@@ -607,6 +705,12 @@ export function App() {
           <button className="ghost add" onClick={() => setAdding(true)}>
             + New project
           </button>
+        )}
+        {c.canNotify && (
+          <label className="notify" title="Show a desktop notification when Claude finishes or needs an answer, or a long command ends, while you are looking elsewhere">
+            <input type="checkbox" checked={c.notifyOn} onChange={(e) => void conn.setNotify(e.target.checked)} />
+            Notify me
+          </label>
         )}
         {c.info && (
           <div className="foot" title={c.info.shell}>
@@ -647,20 +751,21 @@ export function App() {
           </div>
         ) : (
           <>
-            <div className="tabs" role="tablist">
+            <div className="tabs">
+              <div className="tabs-open" role="tablist">
               {project.tabs.map((t) => (
                 <div
                   key={t.id}
                   role="tab"
                   aria-selected={t.id === tab?.id}
-                  className={`tab${t.id === tab?.id ? ' active' : ''}`}
+                  className={`tab${t.id === tab?.id ? ' active' : ''}${c.unread.has(`${project.id}#${t.id}`) ? ' unread' : ''}`}
                   onClick={() => pickTab(project.id, t.id)}
                 >
                   {t.busy ? (
                     <span className="spinner" />
                   ) : (
                     <span className="kind" aria-hidden="true">
-                      {t.type === 'claude' ? '✳' : t.type === 'files' ? '▤' : t.type === 'browser' ? '◎' : '$'}
+                      {t.type === 'claude' ? '✳' : t.type === 'files' ? '▤' : t.type === 'browser' ? '◎' : t.type === 'changes' ? '±' : '$'}
                     </span>
                   )}
                   <Editable
@@ -682,21 +787,26 @@ export function App() {
                   </button>
                 </div>
               ))}
-              {(['shell', 'claude', 'files', 'browser'] as const).map((kind) => (
+              </div>
+              <div className="tabs-new">
+              {(['shell', 'claude', 'files', 'browser', 'changes'] as const).map((kind) => (
                 <button
                   key={kind}
                   className="ghost new-tab"
-                  title={kind === 'claude' ? 'New Claude tab' : kind === 'files' ? 'New Files tab' : kind === 'browser' ? 'New Browser tab' : 'New shell tab'}
+                  title={kind === 'claude' ? 'New Claude tab' : kind === 'files' ? 'New Files tab' : kind === 'browser' ? 'New Browser tab' : kind === 'changes' ? 'New Changes tab: what git says has changed' : 'New shell tab'}
                   onClick={() => {
                     awaitingTab.current = { proj: project.id, count: project.tabs.length };
                     conn.send({ type: 'createTab', proj: project.id, kind });
                   }}
                 >
-                  + {kind === 'claude' ? 'Claude' : kind === 'files' ? 'Files' : kind === 'browser' ? 'Browser' : 'Shell'}
+                  + {kind === 'claude' ? 'Claude' : kind === 'files' ? 'Files' : kind === 'browser' ? 'Browser' : kind === 'changes' ? 'Changes' : 'Shell'}
                 </button>
               ))}
+              </div>
             </div>
-            {tab && isBrowser ? (
+            {tab && tab.type === 'changes' ? (
+              <ChangesPane key={tab.id} proj={project.id} tab={tab} />
+            ) : tab && isBrowser ? (
               <BrowserPane key={tab.id} proj={project.id} tab={tab} />
             ) : tab && isFiles ? (
               <FilesPane key={tab.id} proj={project.id} tab={tab} root={project.root} />

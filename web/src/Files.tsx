@@ -427,6 +427,11 @@ export function FilesPane({ proj, tab, root }: { proj: string; tab: TabView; roo
   /** Set when a folder was opened from the keyboard, so focus lands in the new listing. */
   const refocus = useRef(false);
   const needList = !st.list && c.status === 'online';
+  /** A file action in progress: naming something new, renaming, or confirming a delete. */
+  const [act, setAct] = useState<{ kind: 'create' | 'mkdir' | 'rename' | 'delete'; path: string; name: string } | null>(null);
+  const [uploading, setUploading] = useState<string | null>(null);
+  const [dropping, setDropping] = useState(false);
+  const picker = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!needList) return;
@@ -452,6 +457,54 @@ export function FilesPane({ proj, tab, root }: { proj: string; tab: TabView; roo
     conn.send({ type: 'fsList', proj, tab: tab.id, path });
   };
   const openFile = (path: string | null) => conn.send({ type: 'fsOpen', proj, tab: tab.id, path });
+  const runAct = () => {
+    if (!act) return;
+    if (act.kind !== 'delete' && !act.name.trim()) return;
+    conn.send({ type: 'fsOp', proj, tab: tab.id, op: act.kind, path: act.path, name: act.kind === 'delete' ? undefined : act.name.trim() });
+    setAct(null);
+  };
+  const upload = async (files: File[]) => {
+    const dir = here;
+    let n = 0;
+    for (const f of files) {
+      setUploading(`Uploading ${f.name} (${++n} of ${files.length})…`);
+      const error = await conn.upload(dir, f);
+      if (error) conn.fail(`${f.name}: ${error}`);
+    }
+    setUploading(null);
+    conn.send({ type: 'fsList', proj, tab: tab.id, path: dir });
+  };
+  const nameForm = (label: string) =>
+    act && (
+      <form
+        className="entry-act"
+        onSubmit={(e) => {
+          e.preventDefault();
+          runAct();
+        }}
+      >
+        <input
+          autoFocus
+          value={act.name}
+          aria-label={label}
+          placeholder={label}
+          spellCheck={false}
+          onChange={(e) => setAct({ ...act, name: e.target.value })}
+          onFocus={(e) => {
+            const dot = e.target.value.lastIndexOf('.');
+            e.target.setSelectionRange(0, dot > 0 ? dot : e.target.value.length);
+          }}
+          onKeyDown={(e) => {
+            e.stopPropagation();
+            if (e.key === 'Escape') setAct(null);
+          }}
+        />
+        <button className="primary small">{act.kind === 'rename' ? 'Rename' : 'Create'}</button>
+        <button type="button" className="ghost small" onClick={() => setAct(null)}>
+          Cancel
+        </button>
+      </form>
+    );
 
   const shown = useMemo(() => {
     const needle = filter.trim().toLowerCase();
@@ -501,7 +554,25 @@ export function FilesPane({ proj, tab, root }: { proj: string; tab: TabView; roo
 
   return (
     <div className="files">
-      <div className={`files-list${wide ? ' wide' : ''}`} style={{ width }}>
+      <div
+        className={`files-list${wide ? ' wide' : ''}${dropping ? ' dropping' : ''}`}
+        style={{ width }}
+        onDragOver={(e) => {
+          if (!e.dataTransfer.types.includes('Files')) return;
+          e.preventDefault();
+          setDropping(true);
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(false);
+        }}
+        onDrop={(e) => {
+          if (!e.dataTransfer.types.includes('Files')) return;
+          e.preventDefault();
+          setDropping(false);
+          const files = [...e.dataTransfer.files];
+          if (files.length && here) void upload(files);
+        }}
+      >
         <div className="pathbar">
           <button
             className="ghost bordered small"
@@ -569,6 +640,29 @@ export function FilesPane({ proj, tab, root }: { proj: string; tab: TabView; roo
             <button className="primary small">Go</button>
           </form>
         )}
+        <div className="pathbar file-actions">
+          <button className="ghost bordered small" disabled={!list || !here} onClick={() => setAct({ kind: 'create', path: here, name: '' })}>
+            New file
+          </button>
+          <button className="ghost bordered small" disabled={!list || !here} onClick={() => setAct({ kind: 'mkdir', path: here, name: '' })}>
+            New folder
+          </button>
+          <button className="ghost bordered small" disabled={!list || !here || !!uploading} onClick={() => picker.current?.click()} title="Send files from this computer to this folder; you can also drop them on the list">
+            Upload
+          </button>
+          <input
+            ref={picker}
+            type="file"
+            multiple
+            hidden
+            onChange={(e) => {
+              const files = [...(e.target.files ?? [])];
+              e.target.value = '';
+              if (files.length) void upload(files);
+            }}
+          />
+          {uploading && <span className="muted">{uploading}</span>}
+        </div>
         <div className="filter">
           <input
             type="search"
@@ -612,10 +706,27 @@ export function FilesPane({ proj, tab, root }: { proj: string; tab: TabView; roo
                   : 'This folder is empty.'}
             </div>
           )}
-          {shown.map((e) => (
+          {act && (act.kind === 'create' || act.kind === 'mkdir') && nameForm(act.kind === 'mkdir' ? 'Name of the new folder' : 'Name of the new file')}
+          {shown.map((e) =>
+            act && act.path === e.path && act.kind === 'rename' ? (
+              <div key={e.path} role="listitem">
+                {nameForm(`New name for ${e.name}`)}
+              </div>
+            ) : act && act.path === e.path && act.kind === 'delete' ? (
+              <div key={e.path} role="listitem" className="entry-act">
+                <span className="grow">
+                  Delete “{e.name}”{e.dir ? ' and everything in it' : ''}? This cannot be undone.
+                </span>
+                <button className="danger small" onClick={runAct}>
+                  Delete
+                </button>
+                <button className="ghost small" autoFocus onClick={() => setAct(null)}>
+                  Cancel
+                </button>
+              </div>
+            ) : (
+            <div key={e.path} role="listitem" className="entry-row">
             <button
-              key={e.path}
-              role="listitem"
               className={`entry${e.dir ? ' dir' : ''}${st.file?.path === e.path ? ' current' : ''}`}
               onClick={() => (e.dir ? go(e.path) : openFile(e.path))}
               onKeyDown={(ev) => {
@@ -632,7 +743,17 @@ export function FilesPane({ proj, tab, root }: { proj: string; tab: TabView; roo
               <span className="entry-size">{e.dir ? '' : size(e.size)}</span>
               <span className="entry-date">{shortWhen(e.mtime)}</span>
             </button>
-          ))}
+              <span className="entry-tools">
+                <button title={`Rename ${e.name}`} aria-label={`Rename ${e.name}`} onClick={() => setAct({ kind: 'rename', path: e.path, name: e.name })}>
+                  Rename
+                </button>
+                <button title={`Delete ${e.name}`} aria-label={`Delete ${e.name}`} onClick={() => setAct({ kind: 'delete', path: e.path, name: e.name })}>
+                  Delete
+                </button>
+              </span>
+            </div>
+            ),
+          )}
           {list?.truncated && <div className="hint">This folder has more entries than can be shown.</div>}
         </div>
         <div className="files-foot">

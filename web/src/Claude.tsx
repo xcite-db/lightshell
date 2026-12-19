@@ -660,7 +660,23 @@ export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; s
                 ))}
               </select>
             </label>
-            {tab.model && <span className="model">{tab.model}</span>}
+            <label>
+              Model
+              <select
+                value={tab.wantModel ?? ''}
+                title="The model for the messages that follow"
+                onChange={(e) => conn.send({ type: 'claudeModel', proj, tab: tab.id, model: e.target.value || null })}
+              >
+                <option value="">Default</option>
+                {tab.wantModel && !state.models.some((m) => m.value === tab.wantModel) && <option value={tab.wantModel}>{tab.wantModel}</option>}
+                {state.models.map((m) => (
+                  <option key={m.value} value={m.value} title={m.description}>
+                    {m.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {tab.model && <span className="model" title="The model the last reply came from">{tab.model}</span>}
             {tab.sessionId && <span title={`Session ${tab.sessionId}`}>resumable</span>}
           </div>
         </div>

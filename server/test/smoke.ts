@@ -5,13 +5,14 @@
 
 import { execFileSync, fork, type ChildProcess } from 'node:child_process';
 import { get as httpsGet } from 'node:https';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocket } from 'ws';
 import { findBrowser } from '../src/browser.js';
 import { isNearby, parseTrusted } from '../src/net.js';
+import { selfSigned } from '../src/selfsign.js';
 import type { ClientMsg, CommandRec, ProjectView, ServerMsg } from '../src/protocol.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -304,6 +305,11 @@ async function main(): Promise<void> {
     check('HTTPS serves the client and accepts sign-in', page === 200 && (await hello).type === 'authOk', page);
     secure.close();
   }
+  if (haveCert) {
+    const own = selfSigned(join(certDir, 'own'), 'bash');
+    const again = selfSigned(join(certDir, 'own'), 'bash');
+    check('lightshell makes its own certificate once and reuses it', own.made && !again.made && /^([0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(own.fingerprint) && again.fingerprint === own.fingerprint, own.fingerprint);
+  }
   rmSync(certDir, { recursive: true, force: true });
   const signIn = async (m: ClientMsg) => {
     const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
@@ -428,6 +434,109 @@ async function main(): Promise<void> {
   c.send({ type: 'fsReveal', proj, path: 'nothing-here.txt', base: filesDir });
   check('a path that does not exist is reported', /No file or folder/.test((await refused).message));
 
+  // ---- Files tab: create, rename, delete, upload ----
+  const op = async (m: Omit<Extract<ClientMsg, { type: 'fsOp' }>, 'type' | 'proj' | 'tab'>) => {
+    const relisted = c.wait<ListMsg | Extract<ServerMsg, { type: 'error' }>>((x) => x.type === 'fsList' || x.type === 'error');
+    c.send({ type: 'fsOp', proj, tab: ftab, ...m });
+    return relisted;
+  };
+  await op({ op: 'mkdir', path: filesDir, name: 'made' });
+  await op({ op: 'create', path: join(filesDir, 'made'), name: 'new.txt' });
+  check('a folder and a file can be created', existsSync(join(filesDir, 'made', 'new.txt')));
+  const clash = await op({ op: 'create', path: join(filesDir, 'made'), name: 'new.txt' });
+  check('creating over an existing file is refused', clash.type === 'error' && /already exists/.test(clash.message), clash);
+  const badName = await op({ op: 'mkdir', path: filesDir, name: '../escape' });
+  check('a name with a path in it is refused', badName.type === 'error' && !existsSync(join(filesDir, '..', 'escape')), badName);
+  await op({ op: 'rename', path: join(filesDir, 'made', 'new.txt'), name: 'renamed.txt' });
+  check('a file can be renamed', existsSync(join(filesDir, 'made', 'renamed.txt')) && !existsSync(join(filesDir, 'made', 'new.txt')));
+  await op({ op: 'delete', path: join(filesDir, 'made') });
+  check('a folder is deleted with what is in it', !existsSync(join(filesDir, 'made')));
+  const put = (token: string, name: string, body: string, overwrite = false) =>
+    fetch(`http://127.0.0.1:${port}/upload`, {
+      method: 'PUT',
+      body,
+      headers: {
+        'x-lightshell-token': token,
+        'x-lightshell-dir': encodeURIComponent(filesDir),
+        'x-lightshell-name': encodeURIComponent(name),
+        ...(overwrite ? { 'x-lightshell-overwrite': '1' } : {}),
+      },
+    }).then((r) => r.status);
+  check('an upload needs the access token', (await put('wrong', 'up.txt', 'x')) === 401 && !existsSync(join(filesDir, 'up.txt')));
+  check('an upload lands in the folder', (await put(server.token, 'up one.txt', 'uploaded')) === 200 && readFileSync(join(filesDir, 'up one.txt'), 'utf8') === 'uploaded');
+  check('an upload does not replace a file unless asked', (await put(server.token, 'up one.txt', 'second')) === 409 && (await put(server.token, 'up one.txt', 'second', true)) === 200 && readFileSync(join(filesDir, 'up one.txt'), 'utf8') === 'second');
+  check('an upload cannot name a path', (await put(server.token, '../out.txt', 'x')) === 400);
+  rmSync(join(filesDir, 'up one.txt'));
+
+  // ---- Shell tab: tab completion ----
+  type Done = Extract<ServerMsg, { type: 'completed' }>;
+  const completeLine = async (text: string) => {
+    const got = c.wait<Done>((m) => m.type === 'completed');
+    c.send({ type: 'complete', proj, tab: tab1, id: 1, text, pos: text.length });
+    return got;
+  };
+  const fwd = filesDir.replaceAll('\\', '/');
+  let done1 = await completeLine(`cat ${fwd}/b.`);
+  check('a file name is completed', done1.items.length === 1 && done1.items[0].insert === `${fwd}/b.txt` && done1.from === 4, done1);
+  done1 = await completeLine(`ls ${fwd}/i`);
+  check('a folder completes with a slash', done1.items[0]?.insert === `${fwd}/inner/` && done1.items[0].dir === true, done1);
+  done1 = await completeLine('echo hi | nod');
+  check('a program name is completed after a pipe', done1.items.some((i) => i.label === 'node') && done1.from === 10, done1.items.slice(0, 5));
+
+  // ---- Shell tab: a full-screen program ----
+  if (!isPowerShell) {
+    let drawn = '';
+    let openedAt = -1;
+    const closed = c.wait<Extract<ServerMsg, { type: 'term' }>>((m) => {
+      if (m.type !== 'term') return false;
+      if (m.open) openedAt = m.seq;
+      drawn += m.data ?? '';
+      return !!m.close;
+    }, 15_000);
+    const ran = await c.run(proj, tab1, "printf 'before\\n\\033[?1049hINSIDE'; sleep 1; printf '\\033[?1049l'; echo after");
+    await closed;
+    check('a full-screen program gets its own screen', openedAt === ran.cmd.seq && drawn.includes('INSIDE'), [openedAt, drawn.length]);
+    check('what it drew is kept out of the command block', /before/.test(ran.out) && /after/.test(ran.out) && !/INSIDE/.test(ran.out), ran.out);
+  }
+
+  // ---- Changes tab ----
+  let haveGit = true;
+  const gitIn = (...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...args], { cwd: filesDir, stdio: 'ignore' });
+  try {
+    gitIn('init', '-q');
+    gitIn('add', 'a.md', 'b.txt');
+    gitIn('commit', '-q', '-m', 'first');
+  } catch {
+    haveGit = false;
+    console.log('skip the Changes tab checks: git is not available');
+  }
+  if (haveGit) {
+    writeFileSync(join(filesDir, 'a.md'), '# title\nadded line\n');
+    const before = c.projects.length;
+    c.send({ type: 'createProject', name: 'repo', root: filesDir });
+    await c.wait((m) => m.type === 'projects' && m.projects.length === before + 1);
+    const repo = c.projects.at(-1)!.id;
+    c.send({ type: 'createTab', proj: repo, kind: 'changes' });
+    await c.wait((m) => m.type === 'projects' && m.projects.at(-1)!.tabs.some((t) => t.type === 'changes'));
+    const gtab = c.projects.at(-1)!.tabs.find((t) => t.type === 'changes')!.id;
+    const status = c.wait<Extract<ServerMsg, { type: 'gitStatus' }>>((m) => m.type === 'gitStatus');
+    c.send({ type: 'gitStatus', proj: repo, tab: gtab });
+    const st = await status;
+    const byPath = Object.fromEntries(st.files.map((f) => [f.path, f.status]));
+    check('changed and new files are listed', byPath['a.md'] === 'M' && byPath['blob.dat'] === '?' && byPath['inner/deep.txt'] === '?' && !('b.txt' in byPath) && !!st.branch, st);
+    let diffed = c.wait<Extract<ServerMsg, { type: 'gitDiff' }>>((m) => m.type === 'gitDiff');
+    c.send({ type: 'gitDiff', proj: repo, tab: gtab, path: 'a.md' });
+    check('a changed file shows what was added', /^\+added line$/m.test((await diffed).diff));
+    diffed = c.wait<Extract<ServerMsg, { type: 'gitDiff' }>>((m) => m.type === 'gitDiff');
+    c.send({ type: 'gitDiff', proj: repo, tab: gtab, path: 'inner/deep.txt' });
+    const newDiff = await diffed;
+    check('a new file shows as all added', /^\+/m.test(newDiff.diff) && !newDiff.error, newDiff);
+    c.send({ type: 'deleteProject', proj: repo });
+    await c.wait((m) => m.type === 'projects' && m.projects.length === before);
+    rmSync(join(filesDir, '.git'), { recursive: true, force: true });
+    writeFileSync(join(filesDir, 'a.md'), '# title');
+  }
+
   c.send({ type: 'closeTab', proj, tab: ftab });
   await c.wait((m) => m.type === 'projects' && m.projects[0].tabs.length === 2);
   shown = await reveal(join(filesDir, 'a.md'));
@@ -480,6 +589,9 @@ async function main(): Promise<void> {
   const autoSet = c.wait((m) => m.type === 'projects' && m.projects[0]?.tabs[2]?.mode === 'auto', 3000).then(() => true, () => false);
   c.send({ type: 'claudeMode', proj, tab: ctab, mode: 'auto' });
   check('a Claude tab can be put in auto mode', await autoSet, c.projects[0].tabs[2]);
+  const modelSet = c.wait((m) => m.type === 'projects' && m.projects[0]?.tabs[2]?.wantModel === 'some-model', 3000).then(() => true, () => false);
+  c.send({ type: 'claudeModel', proj, tab: ctab, model: 'some-model' });
+  check('a Claude tab remembers the model picked for it', await modelSet, c.projects[0].tabs[2]);
   const badMode = c.wait<Extract<ServerMsg, { type: 'error' }>>((m) => m.type === 'error');
   c.send({ type: 'claudeMode', proj, tab: ctab, mode: 'bypassPermissions' as never });
   check('modes that skip every check are refused', /unknown mode/.test((await badMode).message));

@@ -6,8 +6,8 @@ import { homedir } from 'node:os';
 import type { BrowserHost, BrowserPage, KeyInput, MouseInput } from './browser.js';
 import { BROWSER_READ_ONLY, BROWSER_SERVER, browserTools } from './browsertools.js';
 import { ClaudeSession } from './claude.js';
-import { dirname, resolve } from 'node:path';
-import { describeFile, listDir, resolvePath, writeText } from './files.js';
+import { dirname, resolve, sep } from 'node:path';
+import { describeFile, fileOp, listDir, resolvePath, writeText, type FileOp } from './files.js';
 import type {
   ClaudeEvent,
   ClaudeEventBody,
@@ -17,11 +17,14 @@ import type {
   ImageData,
   ProjectMeta,
   ProjectView,
+  ModelChoice,
   ServerMsg,
   SlashCmd,
   TabMeta,
   TabType,
 } from './protocol.js';
+import { complete, type Completion } from './complete.js';
+import { gitDiff, gitSummary } from './git.js';
 import { ShellSession, type ShellSpec } from './shell.js';
 import type { Store } from './store.js';
 
@@ -52,7 +55,20 @@ interface Running {
   pending: string;
   stored: number;
   timer: NodeJS.Timeout | undefined;
+  /** A full-screen program has the screen; its drawing is passed on but not stored. */
+  screen: boolean;
+  /** The end of the last read, held back because it may be the start of a screen switch. */
+  carry: string;
+  /** A full-screen program has come and gone during this command. */
+  hadScreen?: boolean;
 }
+
+/** Windows repaints the normal screen when a full-screen program leaves, which shows the hidden line that started the command. */
+const START_ECHO = / ?__ls_c=\$\(<"\$__LS_CMDFILE"\); __ls_st; eval "\$__ls_c"|^\s*\. __ls_run\s*$/gm;
+
+/** How programs take over and give back the whole screen. */
+const SCREEN_SWITCH = /\x1b\[\?(?:1049|1047|47)([hl])/g;
+const PARTIAL_SWITCH = /\x1b(?:\[(?:\?[0-9]{0,4})?)?$/;
 
 /** One connected client, for messages that go only to whoever is looking at something. */
 export interface Viewer {
@@ -80,6 +96,7 @@ export class Manager {
   /** Claude tabs: slash commands each tab's session reported, and the latest list from any tab. */
   private commands = new Map<string, SlashCmd[]>();
   private lastCommands: SlashCmd[];
+  private models: ModelChoice[];
   /** Browser tabs: the clients each page is being streamed to. */
   private viewers = new Map<string, Set<Viewer>>();
   private stopping = false;
@@ -91,6 +108,7 @@ export class Manager {
     private browser: BrowserHost,
   ) {
     this.lastCommands = store.getMeta<SlashCmd[]>('claudeCommands') ?? [];
+    this.models = store.getMeta<ModelChoice[]>('claudeModels') ?? [];
     this.recover();
   }
 
@@ -167,7 +185,7 @@ export class Manager {
   }
 
   async createTab(proj: string, title?: string, kind: TabType = 'shell'): Promise<TabMeta> {
-    if (kind !== 'shell' && kind !== 'claude' && kind !== 'files' && kind !== 'browser') throw new Error('unknown tab type');
+    if (!['shell', 'claude', 'files', 'browser', 'changes'].includes(kind)) throw new Error('unknown tab type');
     const p = this.project(proj);
     const count = this.store.listTabs(proj).filter((x) => x.type === kind).length;
     const t: TabMeta = {
@@ -217,6 +235,7 @@ export class Manager {
       return {
         ...(live ? run.rec : rec),
         output: live ? text + run.pending : text,
+        screen: (live && run.screen) || undefined,
         outputClipped: clipped || undefined,
       };
     });
@@ -238,7 +257,7 @@ export class Manager {
     if (this.running.has(k)) throw new Error('a command is already running in this tab');
     const s = this.session(proj, tab);
     const rec: CommandRec = { seq: t.nextSeq, text, cwd: s.cwd, start: Date.now() };
-    this.running.set(k, { rec, chunk: 0, pending: '', stored: 0, timer: undefined });
+    this.running.set(k, { rec, chunk: 0, pending: '', stored: 0, timer: undefined, screen: false, carry: '' });
     await this.saveTab({ ...t, nextSeq: t.nextSeq + 1 });
     await this.store.putCommand(proj, tab, rec);
     this.broadcast({ type: 'cmdStart', proj, tab, cmd: rec });
@@ -249,6 +268,12 @@ export class Manager {
       this.finish(proj, tab, { exit: null, cwd: s.cwd });
       throw err;
     }
+  }
+
+  complete(proj: string, tab: string, text: string, pos: number): Completion {
+    const t = this.tab(proj, tab);
+    if (t.type !== 'shell') throw new Error('not a shell tab');
+    return complete(text, pos, this.sessions.get(key(proj, tab))?.cwd ?? t.cwd, this.shell.kind);
   }
 
   input(proj: string, tab: string, data: string): void {
@@ -346,6 +371,39 @@ export class Manager {
   private onOutput(proj: string, tab: string, data: string): void {
     const run = this.running.get(key(proj, tab));
     if (!run) return;
+    data = run.carry + data;
+    const held = PARTIAL_SWITCH.exec(data)?.[0] ?? '';
+    run.carry = held;
+    if (held) data = data.slice(0, -held.length);
+    const seq = run.rec.seq;
+    let from = 0;
+    SCREEN_SWITCH.lastIndex = 0;
+    for (let m; (m = SCREEN_SWITCH.exec(data)); ) {
+      const on = m[1] === 'h';
+      if (on === run.screen) continue;
+      if (on) {
+        this.blockOutput(proj, tab, run, data.slice(from, m.index));
+        run.screen = true;
+        this.broadcast({ type: 'term', proj, tab, seq, open: true });
+        from = m.index;
+      } else {
+        const end = m.index + m[0].length;
+        this.broadcast({ type: 'term', proj, tab, seq, data: data.slice(from, end), close: true });
+        run.screen = false;
+        run.hadScreen = true;
+        from = end;
+      }
+    }
+    const rest = data.slice(from);
+    if (!rest) return;
+    if (run.screen) this.broadcast({ type: 'term', proj, tab, seq, data: rest });
+    else this.blockOutput(proj, tab, run, rest);
+  }
+
+  /** Output that belongs in the command's block: sent on and stored. */
+  private blockOutput(proj: string, tab: string, run: Running, data: string): void {
+    if (run.hadScreen && process.platform === 'win32') data = data.replace(START_ECHO, '');
+    if (!data) return;
     this.broadcast({ type: 'output', proj, tab, seq: run.rec.seq, data });
     if (run.stored + run.pending.length >= OUTPUT_CAP) {
       run.rec.truncated = true;
@@ -374,6 +432,7 @@ export class Manager {
     const k = key(proj, tab);
     const run = this.running.get(k);
     if (!run) return;
+    if (run.screen) this.broadcast({ type: 'term', proj, tab, seq: run.rec.seq, close: true });
     this.flushChunk(proj, tab, run);
     this.running.delete(k);
     const rec: CommandRec = {
@@ -390,6 +449,44 @@ export class Manager {
 
   private isBusy(k: string): boolean {
     return this.running.has(k) || !!this.agents.get(k)?.busy;
+  }
+
+  /** Creates, renames or deletes a file or folder, then lists the folder again. */
+  async fsOp(proj: string, tab: string, op: FileOp, path: string, name?: string): Promise<ServerMsg[]> {
+    const t = this.tab(proj, tab);
+    if (t.type !== 'files') throw new Error('not a Files tab');
+    const now = await fileOp(op, path, name);
+    const out: ServerMsg[] = [];
+    // The file on show moved or went away with what was changed.
+    const shown = t.file;
+    const inside = (p: string) => p === path || p.startsWith(path + sep);
+    if (shown && (op === 'rename' || op === 'delete') && inside(shown)) {
+      out.push(await this.fsOpen(proj, tab, op === 'rename' ? now + shown.slice(path.length) : null));
+    } else if (op === 'create') out.push(await this.fsOpen(proj, tab, now));
+    out.unshift(await this.fsList(proj, tab));
+    return out;
+  }
+
+  // ---------- Changes tabs ----------
+
+  async gitStatus(proj: string, tab: string): Promise<ServerMsg> {
+    const t = this.tab(proj, tab);
+    if (t.type !== 'changes') throw new Error('not a Changes tab');
+    try {
+      return { type: 'gitStatus', proj, tab, ...(await gitSummary(t.cwd)) };
+    } catch (err) {
+      return { type: 'gitStatus', proj, tab, files: [], error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  async gitDiff(proj: string, tab: string, path: string): Promise<ServerMsg> {
+    const t = this.tab(proj, tab);
+    if (t.type !== 'changes') throw new Error('not a Changes tab');
+    try {
+      return { type: 'gitDiff', proj, tab, path, ...(await gitDiff(t.cwd, path)) };
+    } catch (err) {
+      return { type: 'gitDiff', proj, tab, path, diff: '', clipped: false, error: err instanceof Error ? err.message : String(err) };
+    }
   }
 
   // ---------- Files tabs ----------
@@ -651,6 +748,16 @@ export class Manager {
     }
   }
 
+  async claudeModel(proj: string, tab: string, model: string | null): Promise<void> {
+    const t = this.tab(proj, tab);
+    if (t.type !== 'claude') throw new Error('not a Claude tab');
+    const want = model?.trim().slice(0, 200) || undefined;
+    await this.agents.get(key(proj, tab))?.setModel(want);
+    // The model shown is the one in use, which the next turn reports.
+    await this.saveTab({ ...t, wantModel: want, model: want ? undefined : t.model });
+    this.announce();
+  }
+
   async claudeMode(proj: string, tab: string, mode: ClaudeMode): Promise<void> {
     const t = this.tab(proj, tab);
     if (t.type !== 'claude') throw new Error('not a Claude tab');
@@ -682,6 +789,7 @@ export class Manager {
       live: before === undefined ? (this.live.get(k) ?? '') : '',
       queued: this.queueView(k),
       commands: this.commands.get(k) ?? this.lastCommands,
+      models: this.models,
     };
   }
 
@@ -744,6 +852,11 @@ export class Manager {
         void this.store.putMeta('claudeCommands', list);
         this.broadcast({ type: 'claudeCommands', proj, tab, commands: list });
       },
+      models: (list) => {
+        this.models = list;
+        void this.store.putMeta('claudeModels', list);
+        this.broadcast({ type: 'claudeModels', proj, tab, models: list });
+      },
       started: ({ sessionId, model }) => {
         started = true;
         const cur = this.tabCache.get(k) ?? this.store.getTab(proj, tab);
@@ -778,6 +891,7 @@ export class Manager {
     }, {
       mcpServers: { [BROWSER_SERVER]: browserTools(() => this.browserFor(proj)) },
       allow: BROWSER_READ_ONLY,
+      model: t.wantModel,
     });
     this.agents.set(k, created);
     return created;

@@ -21,10 +21,11 @@ import { fileURLToPath } from 'node:url';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { Auth, readNewPassword } from './auth.js';
 import { BrowserHost } from './browser.js';
-import { serveFile } from './files.js';
+import { receiveUpload, serveFile } from './files.js';
 import { Manager, type Viewer } from './manager.js';
 import { isNearby, parseTrusted } from './net.js';
 import type { ClientMsg, ServerMsg } from './protocol.js';
+import { selfSigned } from './selfsign.js';
 import { detectShell } from './shell.js';
 import { LmdbStore } from './store.js';
 
@@ -44,10 +45,18 @@ const keyFile = arg('key', process.env.LIGHTSHELL_KEY ?? '');
 const httpsPort = Number(arg('https-port', process.env.LIGHTSHELL_HTTPS_PORT ?? '7443'));
 let trusted: ReturnType<typeof parseTrusted>;
 let tls: { cert: Buffer; key: Buffer } | undefined;
+/** Set when the certificate is one lightshell made itself. */
+let selfMade: { fingerprint: string; expires: string; made: boolean } | undefined;
+const wantHttps = flag('https') || process.env.LIGHTSHELL_HTTPS === '1';
 try {
   trusted = parseTrusted(arg('trust', process.env.LIGHTSHELL_TRUST ?? ''));
   if (!certFile !== !keyFile) throw new Error('--cert and --key must be given together');
   if (certFile) tls = { cert: readFileSync(certFile), key: readFileSync(keyFile) };
+  else if (wantHttps && !flag('set-password') && !flag('clear-password')) {
+    const made = selfSigned(join(dataDir, 'tls'), detectShell().path);
+    tls = made;
+    selfMade = made;
+  }
 } catch (err) {
   console.error(`lightshell: ${err instanceof Error ? err.message : String(err)}`);
   process.exit(2);
@@ -139,6 +148,7 @@ const allowed = (req: IncomingMessage, secure: boolean) => secure || isNearby(re
 const onRequest = (secure: boolean) => (req: IncomingMessage, res: ServerResponse) => {
   if (!allowed(req, secure)) res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' }).end(TOO_FAR);
   else if (req.url?.startsWith('/fs/')) serveFile(req, res);
+  else if (req.url === '/upload') receiveUpload(req, res, auth.token);
   else serveStatic(req, res);
 };
 const wss = new WebSocketServer({ noServer: true, maxPayload: 48 * 1024 * 1024 });
@@ -196,6 +206,8 @@ async function handle(ws: WebSocket, viewer: Viewer, m: ClientMsg): Promise<void
       return send(ws, manager.history(m.proj, m.tab, m.before, m.limit));
     case 'run':
       return manager.run(m.proj, m.tab, String(m.text ?? ''));
+    case 'complete':
+      return send(ws, { type: 'completed', proj: m.proj, tab: m.tab, id: Number(m.id), ...manager.complete(m.proj, m.tab, String(m.text ?? '').slice(0, 20_000), Number(m.pos)) });
     case 'input':
       return manager.input(m.proj, m.tab, String(m.data ?? ''));
     case 'interrupt':
@@ -214,6 +226,8 @@ async function handle(ws: WebSocket, viewer: Viewer, m: ClientMsg): Promise<void
       return manager.claudeInterrupt(m.proj, m.tab);
     case 'claudePermission':
       return manager.claudePermission(m.proj, m.tab, String(m.id), m.decision);
+    case 'claudeModel':
+      return manager.claudeModel(m.proj, m.tab, m.model === null ? null : String(m.model));
     case 'claudeMode':
       return manager.claudeMode(m.proj, m.tab, m.mode);
     case 'fsList':
@@ -226,6 +240,13 @@ async function handle(ws: WebSocket, viewer: Viewer, m: ClientMsg): Promise<void
         ws,
         await manager.fsWrite(m.proj, m.tab, String(m.path), String(m.text ?? ''), m.mtime === undefined ? undefined : Number(m.mtime)),
       );
+    case 'fsOp':
+      for (const out of await manager.fsOp(m.proj, m.tab, m.op, String(m.path), m.name === undefined ? undefined : String(m.name))) send(ws, out);
+      return;
+    case 'gitStatus':
+      return send(ws, await manager.gitStatus(m.proj, m.tab));
+    case 'gitDiff':
+      return send(ws, await manager.gitDiff(m.proj, m.tab, String(m.path)));
     case 'fsOpen':
       return send(ws, await manager.fsOpen(m.proj, m.tab, m.path === null ? null : String(m.path)));
     default:
@@ -326,10 +347,15 @@ http.listen(port, host, () => {
         : '  No password is set, so other computers need the access token above. Set one with --set-password.',
     );
     for (const a of https ? addresses : []) console.log(`  from anywhere (HTTPS):  https://${a}:${httpsPort}/`);
+    if (selfMade) {
+      console.log('  The HTTPS certificate was made by lightshell, so the browser warns on the first visit.');
+      console.log(`  Accept it only if the browser shows this SHA-256 fingerprint (valid until ${selfMade.expires}):`);
+      console.log(`    ${selfMade.fingerprint}`);
+    }
     console.log(
       https
         ? '  Plain HTTP is answered only on this network; from elsewhere use the HTTPS address or an SSH tunnel.'
-        : '  Plain HTTP is answered only on this network. From elsewhere use an SSH tunnel, or add HTTPS with --cert and --key.',
+        : '  Plain HTTP is answered only on this network. From elsewhere use an SSH tunnel, or add HTTPS with --https.',
     );
   }
   if (https) https.listen(httpsPort, host, () => process.send?.('ready'));

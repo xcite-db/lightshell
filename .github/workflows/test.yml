@@ -1,0 +1,31 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      # The runner's Chrome cannot use its sandbox as an unprivileged user on Ubuntu.
+      LIGHTSHELL_BROWSER_ARGS: ${{ matrix.os == 'ubuntu-latest' && '--no-sandbox' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      # The live Claude test (test:claude) needs a signed-in Claude Code and is not run here.
+      - run: npm test -w server

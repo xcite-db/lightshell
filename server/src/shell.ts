@@ -165,7 +165,7 @@ export class ShellSession extends EventEmitter<ShellEvents> {
       COLORTERM: 'truecolor',
       LIGHTSHELL: '1',
       __LS_CMDFILE: this.cmdFile,
-      // Block output has no pager keys; print everything instead.
+      // Long output reads better in a block than in a pager; run `less` yourself when you want one.
       PAGER: 'cat',
       GIT_PAGER: 'cat',
     });

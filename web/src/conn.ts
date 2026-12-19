@@ -3,6 +3,7 @@
 import { useSyncExternalStore } from 'react';
 import type {
   BrowserState,
+  ModelChoice,
   SlashCmd,
   FileInfo,
   ClaudeEvent,
@@ -24,6 +25,8 @@ export interface CmdView {
 export interface TabState {
   loaded: boolean;
   commands: CmdView[];
+  /** The command whose full-screen program has the pane, if any. */
+  screen?: number;
   more: boolean;
   loadingMore: boolean;
 }
@@ -39,6 +42,7 @@ export interface ClaudeTabState {
   queued: QueuedMsg[];
   /** Slash commands for the command menu. */
   commands: SlashCmd[];
+  models: ModelChoice[];
 }
 
 type FsListMsg = Extract<ServerMsg, { type: 'fsList' }>;
@@ -87,6 +91,9 @@ class Conn {
   files = new Map<string, FilesTabState>();
   browsers = new Map<string, BrowserTabState>();
   private frameListeners = new Map<string, (f: BrowserFrame) => void>();
+  /** Full-screen programs: what they drew before their pane was ready, and the pane once it is. */
+  private termBacklog = new Map<string, string>();
+  private termListeners = new Map<string, (data: string) => void>();
   /** The Files tab a clicked path was opened in; a new object each time. */
   revealed: { proj: string; tab: string } | null = null;
   private saves = 0;
@@ -202,7 +209,7 @@ class Conn {
     const k = tabKey(proj, tab);
     let t = this.claude.get(k);
     if (!t) {
-      t = { loaded: false, events: [], more: false, loadingMore: false, live: '', queued: [], commands: [] };
+      t = { loaded: false, events: [], more: false, loadingMore: false, live: '', queued: [], commands: [], models: [] };
       this.claude.set(k, t);
     }
     return t;
@@ -216,6 +223,114 @@ class Conn {
       this.browsers.set(k, t);
     }
     return t;
+  }
+
+  /** What a full-screen program draws goes straight to its terminal; earlier drawing is replayed first. */
+  onTerm(proj: string, tab: string, fn: (data: string) => void): () => void {
+    const k = tabKey(proj, tab);
+    const early = this.termBacklog.get(k);
+    if (early) fn(early);
+    this.termBacklog.delete(k);
+    this.termListeners.set(k, fn);
+    return () => {
+      if (this.termListeners.get(k) === fn) this.termListeners.delete(k);
+    };
+  }
+
+  /** The tab on screen, as proj#tab; set by the app. */
+  viewing = '';
+  /** Tabs where something finished or needs an answer while you were looking elsewhere. */
+  unread = new Set<string>();
+  notifyOn = localStorage.getItem('lightshell.notify') === '1';
+  private asked = new Set<string>();
+
+  /** Whether this browser can show desktop notifications here (it needs HTTPS or localhost). */
+  get canNotify(): boolean {
+    return typeof Notification !== 'undefined' && window.isSecureContext;
+  }
+
+  async setNotify(on: boolean): Promise<void> {
+    if (on && this.canNotify && Notification.permission !== 'granted') on = (await Notification.requestPermission()) === 'granted';
+    this.notifyOn = on && this.canNotify;
+    localStorage.setItem('lightshell.notify', this.notifyOn ? '1' : '0');
+    this.notify();
+  }
+
+  /** Marks the tab on screen; anything waiting in it counts as seen. */
+  view(k: string): void {
+    this.viewing = k;
+    if (!document.hidden && this.unread.delete(k)) this.notify();
+  }
+
+  /** Something in a tab deserves attention: mark it unless it is being looked at. */
+  private attention(proj: string, tab: string, title: string, body: string): void {
+    const k = tabKey(proj, tab);
+    if (k === this.viewing && !document.hidden && document.hasFocus()) return;
+    this.unread.add(k);
+    if (!this.notifyOn || !this.canNotify || Notification.permission !== 'granted') return;
+    const p = this.projects.find((x) => x.id === proj);
+    const name = p?.tabs.find((t) => t.id === tab)?.title;
+    try {
+      const n = new Notification(title, { body: [p?.name, name].filter(Boolean).join(' · ') + (body ? `\n${body}` : ''), tag: k });
+      n.onclick = () => {
+        window.focus();
+        this.revealed = null;
+        this.wanted = { proj, tab };
+        this.notify();
+        n.close();
+      };
+    } catch {
+      /* some browsers allow notifications only from a service worker */
+    }
+  }
+  /** A tab a notification asked to show; a new object each time. */
+  wanted: { proj: string; tab: string } | null = null;
+
+  /** Sends one file to a folder on the server. Resolves to an error message, or null when it worked. */
+  async upload(dir: string, file: File, overwrite = false): Promise<string | null> {
+    try {
+      const res = await fetch('/upload', {
+        method: 'PUT',
+        body: file,
+        headers: {
+          'x-lightshell-token': encodeURIComponent(this.token ?? ''),
+          'x-lightshell-dir': encodeURIComponent(dir),
+          'x-lightshell-name': encodeURIComponent(file.name),
+          ...(overwrite ? { 'x-lightshell-overwrite': '1' } : {}),
+        },
+      });
+      return res.ok ? null : (await res.text()) || `Upload failed (${res.status})`;
+    } catch {
+      return 'The upload did not reach the server.';
+    }
+  }
+
+  private taps = new Set<(m: ServerMsg) => void>();
+
+  /** Lets a pane read the server's messages itself, for answers that only it cares about. */
+  tap(fn: (m: ServerMsg) => void): () => void {
+    this.taps.add(fn);
+    return () => void this.taps.delete(fn);
+  }
+
+  private completions = new Map<number, (m: Extract<ServerMsg, { type: 'completed' }>) => void>();
+  private completionId = 0;
+
+  /** Asks the server to complete the word before `pos`; no answer within 3 s counts as nothing found. */
+  complete(proj: string, tab: string, text: string, pos: number): Promise<Extract<ServerMsg, { type: 'completed' }> | null> {
+    const id = ++this.completionId;
+    return new Promise((resolve) => {
+      const timer = window.setTimeout(() => {
+        this.completions.delete(id);
+        resolve(null);
+      }, 3000);
+      this.completions.set(id, (m) => {
+        clearTimeout(timer);
+        this.completions.delete(id);
+        resolve(m);
+      });
+      this.send({ type: 'complete', proj, tab, id, text, pos });
+    });
   }
 
   /** Pictures of a Browser tab's page go straight to its pane, without repainting the app. */
@@ -285,7 +400,11 @@ class Conn {
   }
 
   private onMessage(m: ServerMsg): void {
+    for (const fn of this.taps) fn(m);
     switch (m.type) {
+      case 'gitStatus':
+      case 'gitDiff':
+        return;
       case 'authOk':
         this.status = 'online';
         this.info = m.info;
@@ -318,6 +437,7 @@ class Conn {
         if (m.before === undefined) {
           t.commands = views;
           t.loaded = true;
+          t.screen = m.commands.find((c) => c.screen)?.seq;
         } else {
           t.commands = [...views, ...t.commands];
           t.loadingMore = false;
@@ -339,9 +459,34 @@ class Conn {
         this.notifySoon();
         return;
       }
+      case 'completed':
+        this.completions.get(m.id)?.(m);
+        return;
+      case 'term': {
+        const k = tabKey(m.proj, m.tab);
+        const t = this.tabs.get(k);
+        if (!t?.loaded) return;
+        if (m.open) this.termBacklog.set(k, '');
+        if (m.data) {
+          const fn = this.termListeners.get(k);
+          if (fn) fn(m.data);
+          else this.termBacklog.set(k, ((this.termBacklog.get(k) ?? '') + m.data).slice(-400_000));
+        }
+        const next = m.close ? undefined : m.open ? m.seq : t.screen;
+        if (next === t.screen) return;
+        t.screen = next;
+        if (m.close) this.termBacklog.delete(k);
+        break;
+      }
       case 'cmdEnd': {
         const t = this.tabs.get(tabKey(m.proj, m.tab));
-        if (!t?.loaded) return;
+        const took = (m.cmd.end ?? m.cmd.start) - m.cmd.start;
+        if (took >= 10_000) this.attention(m.proj, m.tab, m.cmd.exit === 0 ? 'Command finished' : 'Command failed', m.cmd.text.slice(0, 120));
+        if (!t?.loaded) {
+          if (took >= 10_000) break;
+          return;
+        }
+        if (t.screen === m.cmd.seq) t.screen = undefined;
         t.commands = t.commands.map((c) => (c.rec.seq === m.cmd.seq ? { ...c, rec: m.cmd } : c));
         break;
       }
@@ -352,6 +497,7 @@ class Conn {
           t.live = m.live;
           t.queued = m.queued;
           t.commands = m.commands;
+          t.models = m.models;
           t.loaded = true;
         } else {
           t.events = [...m.events, ...t.events];
@@ -360,18 +506,35 @@ class Conn {
         t.more = m.more;
         break;
       }
+      case 'claudeModels':
+        this.claudeTab(m.proj, m.tab).models = m.models;
+        break;
       case 'claudeCommands':
         this.claudeTab(m.proj, m.tab).commands = m.commands;
         break;
       case 'claudeEvent': {
         const t = this.claude.get(tabKey(m.proj, m.tab));
-        if (!t?.loaded) return;
+        if (!t?.loaded) {
+          // Not on screen yet, but its tab can still be marked.
+          const ev = m.event;
+          if (ev.k === 'result') this.attention(m.proj, m.tab, ev.ok ? 'Claude finished' : 'Claude stopped', '');
+          else if (ev.k === 'tool' && ev.perm === 'pending' && !this.asked.has(ev.id)) {
+            this.asked.add(ev.id);
+            this.attention(m.proj, m.tab, 'Claude is waiting for you', ev.permTitle ?? ev.name);
+          } else return;
+          break;
+        }
         const e = m.event;
         const at = t.events.findLastIndex((x) => x.seq === e.seq);
         if (at >= 0) t.events = t.events.map((x, i) => (i === at ? e : x));
         else t.events = [...t.events, e];
         // The finished text replaces what was streamed for it.
         if ((e.k === 'text' && !e.parent) || e.k === 'result' || e.k === 'error') t.live = '';
+        if (e.k === 'result') this.attention(m.proj, m.tab, e.ok ? 'Claude finished' : 'Claude stopped', '');
+        else if (e.k === 'tool' && e.perm === 'pending' && !this.asked.has(e.id)) {
+          this.asked.add(e.id);
+          this.attention(m.proj, m.tab, 'Claude is waiting for you', e.permTitle ?? e.name);
+        }
         break;
       }
       case 'fsList': {

@@ -1,7 +1,16 @@
 // Wire protocol and record shapes shared by the server and the web client.
 // Everything travels as JSON over a single WebSocket, so a relay can carry it later.
 
-export type TabType = 'shell' | 'claude' | 'files' | 'browser';
+export type TabType = 'shell' | 'claude' | 'files' | 'browser' | 'changes';
+
+/** A file git reports as changed. */
+export interface GitFile {
+  path: string;
+  /** M modified, A added, D deleted, R renamed, ? new (untracked), U conflict */
+  status: string;
+  /** For a rename, the old path. */
+  from?: string;
+}
 
 /** What a Browser tab's page is showing. */
 export interface BrowserState {
@@ -36,6 +45,13 @@ export interface FsEntry {
 
 /** Permission modes a Claude tab can be put in. */
 export type ClaudeMode = 'default' | 'acceptEdits' | 'plan' | 'auto';
+
+/** A model a Claude tab can be switched to. */
+export interface ModelChoice {
+  value: string;
+  name: string;
+  description?: string;
+}
 
 /** A slash command a Claude tab can run, as in `/compact`. */
 export interface SlashCmd {
@@ -73,6 +89,8 @@ export interface TabMeta {
   mode?: ClaudeMode;
   /** Claude tabs: model reported by the last session start. */
   model?: string;
+  /** Claude tabs: the model the user picked; unset means Claude Code's default. */
+  wantModel?: string;
 }
 
 export interface CommandRec {
@@ -91,6 +109,8 @@ export interface CommandRec {
 
 export interface CommandWithOutput extends CommandRec {
   output: string;
+  /** True while the command is showing a full-screen program (an editor, a pager). */
+  screen?: boolean;
   /** True when only the tail of the stored output was sent. */
   outputClipped?: boolean;
 }
@@ -175,6 +195,8 @@ export type ClientMsg =
   | { type: 'openTab'; proj: string; tab: string; before?: number; limit?: number }
   | { type: 'run'; proj: string; tab: string; text: string }
   | { type: 'input'; proj: string; tab: string; data: string }
+  /** Asks what the word before `pos` on a shell tab's command line could be completed to. */
+  | { type: 'complete'; proj: string; tab: string; id: number; text: string; pos: number }
   | { type: 'interrupt'; proj: string; tab: string }
   | { type: 'resize'; proj: string; tab: string; cols: number; rows: number }
   /** Sent while Claude is working, the message is queued and delivered when the turn ends. */
@@ -222,7 +244,13 @@ export type ClientMsg =
    */
   | { type: 'fsReveal'; proj: string; path: string; base?: string; from?: string; command?: string }
   /** Saves a text file. With `mtime`, only if the file still has that modification time. */
-  | { type: 'fsWrite'; proj: string; tab: string; path: string; text: string; mtime?: number };
+  | { type: 'fsWrite'; proj: string; tab: string; path: string; text: string; mtime?: number }
+  /** `model: null` goes back to Claude Code's default. */
+  | { type: 'claudeModel'; proj: string; tab: string; model: string | null }
+  /** Files tabs: `path` is the folder for mkdir and create, the item for rename and delete; `name` the new name. */
+  | { type: 'fsOp'; proj: string; tab: string; op: 'mkdir' | 'create' | 'rename' | 'delete'; path: string; name?: string }
+  | { type: 'gitStatus'; proj: string; tab: string }
+  | { type: 'gitDiff'; proj: string; tab: string; path: string };
 
 export type ServerMsg =
   /** `token` is sent after a password sign-in, for the browser to keep. */
@@ -242,6 +270,11 @@ export type ServerMsg =
   | { type: 'cmdStart'; proj: string; tab: string; cmd: CommandRec }
   | { type: 'output'; proj: string; tab: string; seq: number; data: string }
   | { type: 'cmdEnd'; proj: string; tab: string; cmd: CommandRec }
+  | { type: 'gitStatus'; proj: string; tab: string; root?: string; branch?: string; ahead?: number; behind?: number; files: GitFile[]; error?: string }
+  | { type: 'gitDiff'; proj: string; tab: string; path: string; diff: string; clipped: boolean; error?: string }
+  | { type: 'completed'; proj: string; tab: string; id: number; from: number; to: number; items: { insert: string; label: string; dir?: boolean }[] }
+  /** A full-screen program took over (`open`), drew something (`data`), or gave the screen back (`close`). Not stored. */
+  | { type: 'term'; proj: string; tab: string; seq: number; open?: boolean; data?: string; close?: boolean }
   | { type: 'tabCwd'; proj: string; tab: string; cwd: string }
   | {
       type: 'claudeHistory';
@@ -255,7 +288,10 @@ export type ServerMsg =
       queued: QueuedMsg[];
       /** Slash commands for the command menu; empty until a session has reported them. */
       commands: SlashCmd[];
+      /** Models for the model menu; empty until a session has reported them. */
+      models: ModelChoice[];
     }
+  | { type: 'claudeModels'; proj: string; tab: string; models: ModelChoice[] }
   | { type: 'claudeCommands'; proj: string; tab: string; commands: SlashCmd[] }
   | { type: 'claudeQueue'; proj: string; tab: string; queued: QueuedMsg[] }
   | { type: 'claudeImage'; proj: string; tab: string; seq: number; n: number; image: ImageData | null }

@@ -1,0 +1,27 @@
+# Runs lightshell for one user, starting at boot and restarting if it stops.
+#
+#   mkdir -p ~/.config/systemd/user
+#   cp contrib/lightshell.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now lightshell
+#   loginctl enable-linger "$USER"      # keep it running when you are logged out
+#
+# Edit the path below if lightshell is not in ~/lightshell, and the options to
+# taste. Set a password first:  node ~/lightshell/server/dist/index.js --set-password
+# The link with the access token is in:  journalctl --user -u lightshell
+
+[Unit]
+Description=lightshell development environment
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/env node %h/lightshell/server/dist/index.js --lan --https
+Restart=on-failure
+RestartSec=3
+# Shells started by lightshell keep running programs; give them time to stop.
+TimeoutStopSec=15
+KillMode=mixed
+
+[Install]
+WantedBy=default.target

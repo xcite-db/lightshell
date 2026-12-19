@@ -22,7 +22,7 @@ import {
   type SDKUserMessage,
   type SlashCommand,
 } from '@anthropic-ai/claude-agent-sdk';
-import type { ClaudeEventBody, ClaudeMode, ImageData, SlashCmd } from './protocol.js';
+import type { ClaudeEventBody, ClaudeMode, ImageData, ModelChoice, SlashCmd } from './protocol.js';
 
 /** The tool Claude uses to ask the user multiple-choice questions. */
 const QUESTION_TOOL = 'AskUserQuestion';
@@ -98,6 +98,8 @@ export interface ClaudeCallbacks {
   started(info: { sessionId: string; model: string }): void;
   /** The slash commands this session can run. */
   commands(list: SlashCmd[]): void;
+  /** The models this session can be switched to. */
+  models(list: ModelChoice[]): void;
   /** The current turn is over; the session is ready for the next message. */
   idle(): void;
   /** The process is gone. `error` is set when it did not end on request. */
@@ -157,7 +159,7 @@ export class ClaudeSession {
     mode: ClaudeMode,
     private cb: ClaudeCallbacks,
     /** Extra tools for this session, and the names among them that need no approval. */
-    extra: { mcpServers?: Record<string, McpServerConfig>; allow?: Set<string> } = {},
+    extra: { mcpServers?: Record<string, McpServerConfig>; allow?: Set<string>; model?: string } = {},
   ) {
     this.q = query({
       prompt: this.inbox,
@@ -165,6 +167,7 @@ export class ClaudeSession {
         cwd,
         resume,
         permissionMode: mode,
+        model: extra.model,
         includePartialMessages: true,
         pathToClaudeCodeExecutable: findClaude(),
         systemPrompt: { type: 'preset', preset: 'claude_code' },
@@ -254,6 +257,11 @@ export class ClaudeSession {
     return true;
   }
 
+  /** Switches model for the turns that follow; undefined goes back to the default. */
+  async setModel(model: string | undefined): Promise<void> {
+    if (!this.dead) await this.q.setModel(model);
+  }
+
   async setMode(mode: ClaudeMode): Promise<void> {
     if (!this.dead) await this.q.setPermissionMode(mode).catch(() => undefined);
   }
@@ -307,6 +315,10 @@ export class ClaudeSession {
           if (!this.askedCommands) {
             this.askedCommands = true;
             void this.q.supportedCommands().then((list) => this.reportCommands(list), () => undefined);
+            void this.q.supportedModels().then(
+              (list) => this.cb.models(list.map((x) => ({ value: x.value, name: x.displayName || x.value, description: x.description?.slice(0, 200) }))),
+              () => undefined,
+            );
           }
         } else if (m.subtype === 'commands_changed') this.reportCommands(m.commands);
         else if (m.subtype === 'local_command_output') {
