@@ -4,6 +4,7 @@ import { useSyncExternalStore } from 'react';
 import type {
   BrowserState,
   ModelChoice,
+  NetworkView,
   SlashCmd,
   FileInfo,
   ClaudeContext,
@@ -348,6 +349,14 @@ class Conn {
     }
   }
 
+  /** The networks other computers may connect on; null unless this browser is on the server's own computer. */
+  lan: { networks: NetworkView[]; port: number } | null = null;
+
+  /** Allows or blocks other computers on a network, or with null forgets it. */
+  setNetwork(id: string, allow: boolean | null): void {
+    this.send({ type: 'lanSet', id, allow });
+  }
+
   /** How the last password change went; null while none was asked for or one is under way. */
   passwordResult: { ok: boolean; error?: string; had: boolean } | null = null;
 
@@ -460,6 +469,7 @@ class Conn {
       case 'authOk':
         this.status = 'online';
         this.info = m.info;
+        this.lan = null;
         this.retry = 0;
         if (m.token) {
           this.token = m.token;
@@ -482,6 +492,9 @@ class Conn {
         localStorage.removeItem(TOKEN_KEY);
         this.token = null;
         this.typed = null;
+        break;
+      case 'lan':
+        this.lan = { networks: m.networks, port: m.port };
         break;
       case 'projects':
         this.projects = m.projects;

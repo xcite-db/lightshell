@@ -10,7 +10,8 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from 'react';
-import type { ProjectView, ServerMsg, TabType } from '../../server/src/protocol.ts';
+import qrcode from 'qrcode-generator';
+import type { NetworkView, ProjectView, ServerMsg, TabType } from '../../server/src/protocol.ts';
 import type { AnsiScreen, Style } from './ansi.ts';
 import { BrowserPane } from './Browser.tsx';
 import { ChangesPane } from './Changes.tsx';
@@ -566,6 +567,110 @@ function PasswordBox({ has, result }: { has: boolean; result: { ok: boolean; err
   );
 }
 
+// ---------- networks ----------
+
+/** A QR code for an address, to open it on a phone without typing. Always dark on white, which is what cameras expect. */
+function QrCode({ text }: { text: string }) {
+  const path = useMemo(() => {
+    const qr = qrcode(0, 'M');
+    qr.addData(text);
+    qr.make();
+    const n = qr.getModuleCount();
+    let d = '';
+    for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (qr.isDark(r, c)) d += `M${c + 4} ${r + 4}h1v1h-1z`;
+    return { d, size: n + 8 };
+  }, [text]);
+  return (
+    <svg className="qr" viewBox={`0 0 ${path.size} ${path.size}`} role="img" aria-label={`QR code for ${text}`} shapeRendering="crispEdges">
+      <rect width={path.size} height={path.size} fill="#fff" />
+      <path d={path.d} fill="#000" />
+    </svg>
+  );
+}
+
+/** Which networks other computers may connect on. Shown only on the server's own computer. */
+function NetworkBox({ networks, port, hasPassword }: { networks: NetworkView[]; port: number; hasPassword: boolean }) {
+  const [open, setOpen] = useState(false);
+  const [qr, setQr] = useState<string | null>(null);
+  const fresh = networks.filter((n) => n.here && n.state === 'new');
+  const serving = networks.filter((n) => n.serving);
+  const allow = (n: NetworkView) => {
+    const ok = confirm(
+      `Let other computers on “${n.name}” open lightshell?\n\n` +
+        'They sign in with your password. The connection is plain HTTP, so allow this only on a network you trust, such as the one at home. ' +
+        'lightshell remembers the network and asks again on any other.',
+    );
+    if (ok) conn.setNetwork(n.id, true);
+  };
+  const url = (host: string | undefined) => `http://${host}:${port}/`;
+  const status = (n: NetworkView) =>
+    n.serving
+      ? 'Other computers can open:'
+      : n.error
+        ? `Allowed, but not reachable: ${n.error}`
+        : n.state === 'blocked'
+          ? 'Blocked for other computers'
+          : n.state === 'new'
+            ? 'New here. Other computers cannot connect.'
+            : !n.here
+              ? 'Allowed. This computer is not on it now.'
+              : 'Allowed, but no password is set, so other computers cannot connect.';
+  const row = (n: NetworkView) => (
+    <div className={`network${n.state === 'new' && n.here ? ' fresh' : ''}`} key={n.id}>
+      <div className="name" title={n.subnet}>
+        {n.name}
+      </div>
+      <div className="muted">{status(n)}</div>
+      {n.serving && (
+        <>
+          {n.host && (
+            <div className="address" title="This computer's name on the network">
+              {url(n.host)}
+            </div>
+          )}
+          <div className="address" title={n.host ? 'The same, for devices that do not find the name' : undefined}>
+            {url(n.address)}
+          </div>
+          {qr === n.id && <QrCode text={url(n.address)} />}
+        </>
+      )}
+      <div className="row">
+        {n.serving && (
+          <button className="ghost small" aria-pressed={qr === n.id} title="Show a code to open the address with a phone's camera" onClick={() => setQr(qr === n.id ? null : n.id)}>
+            {qr === n.id ? 'Hide QR code' : 'QR code'}
+          </button>
+        )}
+        {n.state !== 'allowed' && n.here && (
+          <button className="primary small" disabled={!hasPassword} title={hasPassword ? undefined : 'Set a password first: other computers sign in with it'} onClick={() => allow(n)}>
+            Allow
+          </button>
+        )}
+        {n.state !== 'blocked' && n.here && (
+          <button className="ghost small" onClick={() => conn.setNetwork(n.id, false)}>
+            Block
+          </button>
+        )}
+        {n.state !== 'new' && (
+          <button className="ghost small" title="Forget what was decided; lightshell asks again the next time" onClick={() => conn.setNetwork(n.id, null)}>
+            Forget
+          </button>
+        )}
+      </div>
+    </div>
+  );
+  const shown = open ? networks : fresh;
+  return (
+    <div className="network-box">
+      <button className="link" onClick={() => setOpen(!open)} title="Which networks other computers may connect on" aria-expanded={open}>
+        {serving.length ? `Network: shared on ${serving.map((n) => n.name).join(', ')}` : 'Network: this computer only'}
+      </button>
+      {shown.map(row)}
+      {!hasPassword && shown.some((n) => n.here && n.state !== 'allowed') && <div className="muted">Set a password below before allowing a network.</div>}
+      {open && !networks.length && <div className="muted">This computer is not on a network lightshell can recognise.</div>}
+    </div>
+  );
+}
+
 // ---------- inline rename ----------
 
 function Editable({ value, onSave, className }: { value: string; onSave: (v: string) => void; className?: string }) {
@@ -894,6 +999,7 @@ export function App() {
             + New project
           </button>
         )}
+        {c.info && c.lan && <NetworkBox networks={c.lan.networks} port={c.lan.port} hasPassword={c.info.hasPassword} />}
         {c.info && <PasswordBox has={c.info.hasPassword} result={c.passwordResult} />}
         {c.canNotify && (
           <label className="notify" title="Show a desktop notification when Claude finishes or needs an answer, or a long command ends, while you are looking elsewhere">

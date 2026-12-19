@@ -1,12 +1,15 @@
 // lightshell server: serves the web client and speaks the WebSocket protocol.
 //
-//   node dist/index.js [--port 7433] [--host 127.0.0.1 | --lan] [--data <dir>]
+//   node dist/index.js [--port 7433] [--lan | --host <address>] [--data <dir>]
 //                      [--cert <file> --key <file> [--https-port 7443]] [--trust <networks>]
 //   node dist/index.js --set-password | --clear-password      (then exits)
+//   node dist/index.js --networks                             (npm run networks; then exits)
 //
-// The server binds to localhost unless told otherwise (--lan listens on every
-// network interface), and every WebSocket must present the access token or the
-// owner's password before it can do anything. Plain HTTP is answered only for
+// The server answers this computer, and other computers only on the networks
+// the owner allowed (lan.ts; --lan allows the ones it is on now). --host
+// replaces that with one fixed address to listen on. Every WebSocket must
+// present the access token or the owner's password before it can do
+// anything. Plain HTTP is answered only for
 // this computer and the networks it is directly on; from anywhere else the
 // connection has to arrive over HTTPS (or through an SSH tunnel, which arrives
 // as this computer).
@@ -14,6 +17,7 @@
 import { createReadStream, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
+import type { Socket } from 'node:net';
 import type { Duplex } from 'node:stream';
 import { homedir, networkInterfaces } from 'node:os';
 import { dirname, extname, join, normalize, resolve, sep } from 'node:path';
@@ -23,7 +27,9 @@ import { Auth, readNewPassword } from './auth.js';
 import { BrowserHost } from './browser.js';
 import { listDir, receiveUpload, serveFile } from './files.js';
 import { Manager, type Viewer } from './manager.js';
-import { isNearby, parseTrusted } from './net.js';
+import { askYesNo, identify, Lan, type Found } from './lan.js';
+import { isLoopback, isNearby, parseTrusted } from './net.js';
+import { CHANGE_HINT, networksMenu } from './networks.js';
 import type { ClientMsg, ServerMsg } from './protocol.js';
 import { selfSigned } from './selfsign.js';
 import { detectShell } from './shell.js';
@@ -38,7 +44,9 @@ function arg(name: string, fallback: string): string {
 
 const port = Number(arg('port', process.env.LIGHTSHELL_PORT ?? '7433'));
 const flag = (name: string) => process.argv.includes(`--${name}`);
-const host = flag('lan') ? '0.0.0.0' : arg('host', process.env.LIGHTSHELL_HOST ?? '127.0.0.1');
+const host = arg('host', process.env.LIGHTSHELL_HOST ?? '127.0.0.1');
+/** Listening for this computer only; other computers are then let in network by network. */
+const perNetwork = host === '127.0.0.1' || host === 'localhost' || host === '::1';
 const dataDir = resolve(arg('data', process.env.LIGHTSHELL_DATA ?? join(homedir(), '.lightshell', 'data')));
 const certFile = arg('cert', process.env.LIGHTSHELL_CERT ?? '');
 const keyFile = arg('key', process.env.LIGHTSHELL_KEY ?? '');
@@ -52,7 +60,7 @@ try {
   trusted = parseTrusted(arg('trust', process.env.LIGHTSHELL_TRUST ?? ''));
   if (!certFile !== !keyFile) throw new Error('--cert and --key must be given together');
   if (certFile) tls = { cert: readFileSync(certFile), key: readFileSync(keyFile) };
-  else if (wantHttps && !flag('set-password') && !flag('clear-password')) {
+  else if (wantHttps && !flag('set-password') && !flag('clear-password') && !flag('networks')) {
     const made = selfSigned(join(dataDir, 'tls'), detectShell().path);
     tls = made;
     selfMade = made;
@@ -82,7 +90,30 @@ if (flag('set-password') || flag('clear-password')) {
   process.exit(failed ? 1 : 0);
 }
 
+if (flag('networks')) {
+  const none = () => undefined;
+  const menu = new Lan({ store, hasPassword: () => false, identify, listen: async () => none, changed: none, log: none });
+  await menu.refresh();
+  await networksMenu(menu, auth.hasPassword);
+  menu.stop();
+  await store.close();
+  process.exit(0);
+}
+
+if (perNetwork && flag('lan') && !auth.hasPassword) {
+  console.log('--lan lets other computers sign in with a password, and none is set yet.');
+  try {
+    await auth.setPassword(await readNewPassword());
+  } catch (err) {
+    console.error(`lightshell: ${err instanceof Error ? err.message : String(err)}`);
+    await store.close();
+    process.exit(2);
+  }
+}
+
 const clients = new Set<WebSocket>();
+/** Browsers on this computer itself; only they see and change which networks are allowed. */
+const ownClients = new Set<WebSocket>();
 const send = (ws: WebSocket, msg: ServerMsg) => {
   if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(msg));
 };
@@ -165,6 +196,124 @@ const http = createServer(onRequest(false));
 http.on('upgrade', onUpgrade(false));
 const https = tls ? createHttpsServer(tls, onRequest(true)) : undefined;
 https?.on('upgrade', onUpgrade(true));
+
+/** Answers on one more address, until the returned function is called. */
+function listenOn(address: string): Promise<() => void> {
+  const servers = [createServer(onRequest(false)), ...(tls ? [createHttpsServer(tls, onRequest(true))] : [])];
+  const open = new Set<Socket>();
+  const close = () => {
+    for (const s of servers) s.close();
+    for (const s of open) s.destroy();
+  };
+  return new Promise((resolve, reject) => {
+    let left = servers.length;
+    servers.forEach((s, i) => {
+      s.on('upgrade', onUpgrade(i === 1));
+      s.on('connection', (socket) => {
+        open.add(socket);
+        socket.on('close', () => open.delete(socket));
+      });
+      s.on('error', (err) => {
+        close();
+        reject(err);
+      });
+      s.listen(i === 1 ? httpsPort : port, address, () => {
+        if (--left === 0) resolve(close);
+      });
+    });
+  });
+}
+
+let started = false;
+let stopping = false;
+
+const lan = perNetwork
+  ? new Lan({
+      store,
+      hasPassword: () => auth.hasPassword,
+      identify,
+      listen: async (n) => {
+        const close = await listenOn(n.address);
+        console.log(`  network "${n.name}": other computers can open http://${n.host ?? n.address}:${port}/`);
+        if (n.host) console.log(`      or, where that name is not found: http://${n.address}:${port}/`);
+        if (tls) console.log(`      and from anywhere, over HTTPS: https://${n.address}:${httpsPort}/`);
+        return () => {
+          close();
+          if (!stopping) console.log(`  network "${n.name}": closed to other computers`);
+        };
+      },
+      changed: () => {
+        for (const ws of ownClients) sendLan(ws);
+        noticeNetworks();
+      },
+      log: (line) => console.log(line),
+    })
+  : undefined;
+
+function sendLan(ws: WebSocket): void {
+  if (lan) send(ws, { type: 'lan', networks: lan.view(), port });
+}
+
+const interactive = !!process.stdin.isTTY && !!process.stdout.isTTY;
+/** The question on the terminal right now, if any. */
+let asking: { id: string; cancel: () => void; withdrawn: boolean } | undefined;
+/** Networks already asked about or pointed out since the server started. */
+const mentioned = new Set<string>();
+
+/** Brings up a network nobody has decided about: a question on a terminal, a hint otherwise. */
+function noticeNetworks(): void {
+  if (!lan || !started || stopping) return;
+  const fresh = lan.undecided();
+  if (asking) {
+    // Answered in the web app meanwhile, or the computer left that network.
+    if (!fresh.some((n) => n.id === asking!.id)) {
+      asking.withdrawn = true;
+      asking.cancel();
+    }
+    return;
+  }
+  for (const n of fresh) {
+    if (mentioned.has(n.id)) continue;
+    mentioned.add(n.id);
+    if (interactive) return void askAbout(n);
+    console.log(`  network "${n.name}" (${n.subnet}) is new, so other computers cannot connect on it.`);
+    console.log('  Allow it in the web app on this computer (Network, in the sidebar), or start with --lan.');
+  }
+}
+
+async function askAbout(n: Found): Promise<void> {
+  if (!lan) return;
+  console.log(`\nThis computer is on a network lightshell has not been used on: "${n.name}" (${n.subnet}).`);
+  const q = askYesNo('Let other computers on it connect? Asked once per network. [y/N] ');
+  const mine = (asking = { id: n.id, cancel: q.cancel, withdrawn: false });
+  try {
+    const yes = await q.answer;
+    if (yes === null) {
+      // Withdrawn by us: ask again if the network comes back undecided.
+      if (mine.withdrawn) mentioned.delete(n.id);
+    } else if (!yes) {
+      await lan.decide(n.id, false);
+      console.log(`Other computers cannot connect on it. ${CHANGE_HINT}`);
+    } else {
+      if (!auth.hasPassword) {
+        console.log('Other computers sign in with a password, and none is set yet.');
+        await auth.setPassword(await readNewPassword());
+        // The access token changed with it.
+        for (const ws of clients) ws.close(4401, 'sign in again');
+        console.log('The password is set. Browsers that were signed in have to sign in again.');
+        console.log(`  open:  http://localhost:${port}/#token=${auth.token}`);
+      }
+      await lan.decide(n.id, true);
+      console.log(CHANGE_HINT);
+    }
+  } catch (err) {
+    console.error(`Nothing was changed: ${err instanceof Error ? err.message : String(err)}.`);
+    console.log(CHANGE_HINT);
+  } finally {
+    asking = undefined;
+    noticeNetworks();
+  }
+}
 
 async function handle(ws: WebSocket, viewer: Viewer, m: ClientMsg): Promise<void> {
   switch (m.type) {
@@ -281,7 +430,14 @@ async function handle(ws: WebSocket, viewer: Viewer, m: ClientMsg): Promise<void
       send(ws, { type: 'passwordSet', ok: true, token: auth.token, hasPassword: auth.hasPassword });
       // The access token changed with it: every other browser has to sign in again.
       for (const other of clients) if (other !== ws) other.close(4401, 'sign in again');
+      // Networks are served only while a password is set.
+      void lan?.refresh();
       return;
+    }
+    case 'lanSet': {
+      if (!lan || !ownClients.has(ws)) throw new Error('Which networks are allowed can be changed only on the computer running lightshell.');
+      if (m.allow === true && !auth.hasPassword) throw new Error('Set a password first: other computers sign in with it.');
+      return lan.decide(String(m.id), m.allow === null ? null : !!m.allow);
     }
     case 'gitStatus':
       return send(ws, await manager.gitStatus(m.proj, m.tab));
@@ -294,7 +450,9 @@ async function handle(ws: WebSocket, viewer: Viewer, m: ClientMsg): Promise<void
   }
 }
 
-wss.on('connection', (ws) => {
+wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
+  // A proxy on this computer would make everyone look local; what it forwards does not count.
+  const own = isLoopback(req.socket.remoteAddress) && !req.headers['x-forwarded-for'] && !req.headers.forwarded;
   let authed = false;
   let checking = false;
   const viewer: Viewer = { send: (msg) => send(ws, msg), backlog: () => ws.bufferedAmount };
@@ -332,6 +490,10 @@ wss.on('connection', (ws) => {
             token: result.byPassword ? auth.token : undefined,
           });
           send(ws, { type: 'projects', projects: manager.projectsView() });
+          if (lan && own) {
+            ownClients.add(ws);
+            sendLan(ws);
+          }
         });
       return;
     }
@@ -343,16 +505,18 @@ wss.on('connection', (ws) => {
   ws.on('close', () => {
     clearTimeout(deadline);
     clients.delete(ws);
+    ownClients.delete(ws);
     manager.browserLeave(viewer);
   });
   ws.on('error', () => ws.close());
 });
 
-let stopping = false;
 async function stop(): Promise<void> {
   if (stopping) return;
   stopping = true;
+  asking?.cancel();
   for (const ws of clients) ws.close(1001, 'server stopping');
+  lan?.stop();
   http.close();
   https?.close();
   await manager.shutdown();
@@ -369,14 +533,54 @@ process.on('message', (m) => {
   if (m === 'stop') void stop();
 });
 
-http.listen(port, host, () => {
+const printCertificate = () => {
+  if (!selfMade) return;
+  console.log('  The HTTPS certificate was made by lightshell, so the browser warns on the first visit.');
+  console.log(`  Accept it only if the browser shows this SHA-256 fingerprint (valid until ${selfMade.expires}):`);
+  console.log(`    ${selfMade.fingerprint}`);
+};
+
+/** The first look at the networks, and what the terminal should know about them. */
+async function startLan(lan: Lan): Promise<void> {
+  await lan.refresh();
+  if (flag('lan')) {
+    const here = lan.view().filter((n) => n.here);
+    for (const n of here) if (n.state !== 'allowed') await lan.decide(n.id, true);
+    if (!here.length) {
+      console.log('  --lan: this computer is not on a network lightshell can recognise (it found no default gateway).');
+      console.log('  To listen on every network regardless, use --host 0.0.0.0.');
+    }
+  }
+  const here = lan.view().filter((n) => n.here);
+  for (const n of here) {
+    if (n.state === 'blocked') console.log(`  network "${n.name}": blocked, so other computers cannot connect on it`);
+    else if (n.state === 'allowed' && !auth.hasPassword) {
+      console.log(`  network "${n.name}" is allowed, but no password is set, so other computers cannot connect. Set one with --set-password.`);
+    }
+  }
+  if (here.some((n) => n.serving)) {
+    printCertificate();
+    console.log(
+      tls
+        ? '  Plain HTTP is answered only on this network; from elsewhere use the HTTPS address or an SSH tunnel.'
+        : '  Plain HTTP is answered only on this network. From elsewhere use an SSH tunnel, or add HTTPS with --https.',
+    );
+  }
+  console.log(`  ${CHANGE_HINT}`);
+  console.log('  (or Network, at the bottom of the sidebar in the web app on this computer)');
+  started = true;
+  lan.watch();
+  noticeNetworks();
+}
+
+http.listen(port, host, async () => {
   const everywhere = host === '0.0.0.0' || host === '::';
-  const local = host === '127.0.0.1' || host === 'localhost' || host === '::1';
   console.log(`lightshell ${VERSION}`);
   console.log(`  data:  ${dataDir}`);
   console.log(`  shell: ${shell.path}`);
   console.log(`  open:  http://${everywhere ? 'localhost' : host}:${port}/#token=${auth.token}`);
-  if (!local) {
+  if (lan) await startLan(lan).catch((err: unknown) => console.error(`  networks: ${err instanceof Error ? err.message : String(err)}`));
+  else {
     const addresses = everywhere
       ? Object.values(networkInterfaces())
           .flat()
@@ -390,11 +594,7 @@ http.listen(port, host, () => {
         : '  No password is set, so other computers need the access token above. Set one with --set-password.',
     );
     for (const a of https ? addresses : []) console.log(`  from anywhere (HTTPS):  https://${a}:${httpsPort}/`);
-    if (selfMade) {
-      console.log('  The HTTPS certificate was made by lightshell, so the browser warns on the first visit.');
-      console.log(`  Accept it only if the browser shows this SHA-256 fingerprint (valid until ${selfMade.expires}):`);
-      console.log(`    ${selfMade.fingerprint}`);
-    }
+    printCertificate();
     console.log(
       https
         ? '  Plain HTTP is answered only on this network; from elsewhere use the HTTPS address or an SSH tunnel.'

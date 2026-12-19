@@ -146,6 +146,12 @@ function askHidden(question: string): Promise<string> {
     (rl as unknown as { _writeToOutput: (s: string) => void })._writeToOutput = (s) => {
       if (!asked) process.stdout.write(s);
     };
+    // readline swallows Ctrl+C while it reads; hand it back to the process.
+    rl.on('SIGINT', () => {
+      rl.close();
+      process.stdout.write('\n');
+      process.kill(process.pid, 'SIGINT');
+    });
     rl.question(question, (answer) => {
       rl.close();
       process.stdout.write('\n');

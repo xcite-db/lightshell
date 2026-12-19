@@ -10,8 +10,10 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocket } from 'ws';
-import { findBrowser } from '../src/browser.js';
-import { isNearby, parseTrusted } from '../src/net.js';
+import { findBrowser, profileFor, snapOf } from '../src/browser.js';
+import { Lan, normalMac, parseProcArp, parseProcRoutes, subnetOf, type Found } from '../src/lan.js';
+import { isLoopback, isNearby, parseTrusted } from '../src/net.js';
+import type { Store } from '../src/store.js';
 import { selfSigned } from '../src/selfsign.js';
 import type { ClientMsg, CommandRec, ProjectView, ServerMsg } from '../src/protocol.js';
 
@@ -273,6 +275,84 @@ async function main(): Promise<void> {
   );
   check('a trusted network counts as nearby', near('100.101.102.104', '100.64.0.0/10') && near('10.0.0.5', '8.8.4.4, 10.0.0.0/8') && !near('8.8.8.8', '100.64.0.0/10'));
 
+  // ---- which networks other computers may connect on ----
+  check('only this computer itself counts as local', isLoopback('127.0.0.1') && isLoopback('::ffff:127.0.0.5') && isLoopback('::1') && !isLoopback('192.168.86.31') && !isLoopback(undefined));
+  const procRoute =
+    'Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n' +
+    'wlp5s0\t00000000\t0156A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n' +
+    'docker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n' +
+    'wlp5s0\t0056A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0\n';
+  const procArp =
+    'IP address       HW type     Flags       HW address            Mask     Device\n' +
+    '192.168.86.1     0x1         0x2         A4:11:22:33:44:55     *        wlp5s0\n' +
+    '192.168.86.9     0x1         0x0         00:00:00:00:00:00     *        wlp5s0\n';
+  const routes = parseProcRoutes(procRoute);
+  check(
+    'the default gateway and its hardware address are read',
+    routes.length === 1 && routes[0].dev === 'wlp5s0' && routes[0].gateway === '192.168.86.1' && parseProcArp(procArp, '192.168.86.1', 'wlp5s0') === 'a4:11:22:33:44:55' && parseProcArp(procArp, '192.168.86.9', 'wlp5s0') === undefined,
+    routes,
+  );
+  check('hardware addresses are compared in one form', normalMac('0:1C:b3:4:5:6') === '00:1c:b3:04:05:06' && normalMac('A4-11-22-33-44-55') === 'a4:11:22:33:44:55' && normalMac('(incomplete)') === undefined && subnetOf('192.168.86.31', '255.255.255.0') === '192.168.86.0/24');
+  {
+    const meta = new Map<string, unknown>();
+    const fake = { getMeta: (k: string) => meta.get(k), putMeta: async (k: string, v: unknown) => void meta.set(k, JSON.parse(JSON.stringify(v))) } as unknown as Store;
+    const home: Found = { id: 'gw:a4:11:22:33:44:55', name: 'Home', address: '192.168.86.31', subnet: '192.168.86.0/24' };
+    const cafe: Found = { id: 'gw:0e:00:00:00:00:01', name: 'Cafe', address: '192.168.86.31', subnet: '192.168.86.0/24' };
+    let here: Found[] = [home];
+    let password = false;
+    const listening: string[] = [];
+    const make = () =>
+      new Lan({
+        store: fake,
+        hasPassword: () => password,
+        identify: async () => ({ networks: here, pending: false }),
+        listen: async (n) => {
+          listening.push(n.name);
+          return () => void listening.splice(listening.indexOf(n.name), 1);
+        },
+        changed: () => undefined,
+        log: () => undefined,
+      });
+    const lan = make();
+    await lan.refresh();
+    check('a new network is not served and waits for a decision', !listening.length && lan.undecided().length === 1 && lan.view()[0].state === 'new');
+    await lan.decide(home.id, true);
+    check('an allowed network is not served without a password', !listening.length && lan.view()[0].state === 'allowed' && !lan.view()[0].serving);
+    password = true;
+    await lan.refresh();
+    check('an allowed network is served once a password is set', listening.join() === 'Home' && lan.view()[0].serving && !lan.undecided().length);
+    here = [cafe];
+    await lan.refresh();
+    const moved = lan.view();
+    check(
+      'moving to an unknown network with the same address stops serving',
+      !listening.length && moved[0].name === 'Cafe' && moved[0].state === 'new' && !moved[0].serving && moved[1].name === 'Home' && !moved[1].here,
+      moved,
+    );
+    await lan.decide(cafe.id, false);
+    check('a blocked network stays closed and is not asked about again', !listening.length && !lan.undecided().length && lan.view()[0].state === 'blocked');
+    here = [home];
+    await lan.refresh();
+    check('coming back to the allowed network serves it again', listening.join() === 'Home');
+    lan.stop();
+    const again = make();
+    await again.refresh();
+    check('decisions about networks survive a restart', listening.join() === 'Home' && again.view().some((n) => n.name === 'Cafe' && n.state === 'blocked'), again.view());
+    const other = make();
+    await other.refresh();
+    await other.decide(home.id, false);
+    await again.refresh();
+    check('a decision saved by another process is followed', !listening.length && again.view()[0].state === 'blocked');
+    other.stop();
+    await again.decide(home.id, true);
+    await again.decide(home.id, null);
+    check('a forgotten network is closed and new again', !listening.length && again.view()[0].state === 'new');
+    let refused = false;
+    await again.decide('gw:ff:ff:ff:ff:ff:ff', true).catch(() => (refused = true));
+    check('a network this computer is not on cannot be allowed', refused);
+    again.stop();
+  }
+
   // ---- restart, with HTTPS when a certificate can be made ----
   const certDir = mkdtempSync(join(tmpdir(), 'lightshell-cert-'));
   const cert = join(certDir, 'cert.pem');
@@ -326,6 +406,21 @@ async function main(): Promise<void> {
   const right = await signIn({ type: 'auth', password: 'correct horse battery' });
   check('the password signs in and returns the token', right.type === 'authOk' && right.token === server.token, right.type);
   check('the token also works in the sign-in box', (await signIn({ type: 'auth', password: server.token })).type === 'authOk');
+  const talk = async (headers: Record<string, string>, then?: ClientMsg) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers });
+    const got: ServerMsg[] = [];
+    ws.on('message', (raw) => got.push(JSON.parse(raw.toString()) as ServerMsg));
+    await new Promise((res) => ws.once('open', res));
+    ws.send(JSON.stringify({ type: 'auth', token: server.token }));
+    await new Promise((res) => setTimeout(res, 300));
+    if (then) ws.send(JSON.stringify(then));
+    await new Promise((res) => setTimeout(res, 300));
+    ws.close();
+    return got;
+  };
+  check("a browser on the server's own computer is told about the networks", (await talk({})).some((m) => m.type === 'lan' && Array.isArray(m.networks)));
+  const proxied = await talk({ 'x-forwarded-for': '203.0.113.9' }, { type: 'lanSet', id: 'gw:00:11:22:33:44:55', allow: true });
+  check('a browser from elsewhere is not, and cannot allow a network', !proxied.some((m) => m.type === 'lan') && proxied.some((m) => m.type === 'error' && /only on the computer/.test(m.message)), proxied.map((m) => m.type));
   const tries = await Promise.all([1, 2, 3, 4, 5].map((n) => signIn({ type: 'auth', password: `guess ${n}` })));
   check('wrong guesses are all refused', tries.every((t) => t.type === 'authFailed'));
   const locked = await signIn({ type: 'auth', password: 'correct horse battery' });
@@ -647,6 +742,20 @@ async function main(): Promise<void> {
   rmSync(filesDir, { recursive: true, force: true });
 
   // ---- Browser tab: a page on the server, streamed and driven ----
+  {
+    const bin = mkdtempSync(join(tmpdir(), 'lightshell-bin-'));
+    writeFileSync(join(bin, 'chromium-browser'), '#!/bin/sh\nexec /snap/bin/chromium "$@"\n');
+    writeFileSync(join(bin, 'google-chrome'), '#!/bin/bash\nexec -a "$0" /opt/google/chrome/chrome "$@"\n');
+    const data = join(bin, '.lightshell', 'data', 'browser-profile');
+    const snapped = profileFor(join(bin, 'chromium-browser'), data, '/home/someone');
+    check(
+      'a browser from a snap keeps its profile where the snap may write',
+      snapOf(join(bin, 'chromium-browser')) === 'chromium' && /^\/home\/someone\/snap\/chromium\/common\/lightshell\/[0-9a-f]{12}$/.test(snapped) && snapped !== profileFor(join(bin, 'chromium-browser'), data + '2', '/home/someone'),
+      snapped,
+    );
+    check('any other browser keeps it in the data folder', snapOf(join(bin, 'google-chrome')) === undefined && profileFor(join(bin, 'google-chrome'), data) === data && profileFor(join(bin, 'missing'), data) === data);
+    rmSync(bin, { recursive: true, force: true });
+  }
   if (!findBrowser()) console.log('skip the Browser tab checks: no Chrome, Chromium or Edge on this machine');
   else {
     type StateMsg = Extract<ServerMsg, { type: 'browserState' }>;

@@ -11,6 +11,7 @@
   "scripts": {
     "build": "npm run build -w web && npm run build -w server",
     "start": "node server/dist/index.js",
+    "networks": "node server/dist/index.js --networks",
     "dev:server": "npm run dev -w server",
     "dev:web": "npm run dev -w web",
     "test": "npm run test -w server"

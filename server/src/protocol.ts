@@ -263,6 +263,25 @@ export interface ServerInfo {
   hasPassword: boolean;
 }
 
+/** A network other computers could reach lightshell on: one this computer is on now, or one it remembers. */
+export interface NetworkView {
+  id: string;
+  name: string;
+  /** `new`: nobody has decided yet, so it is not served. */
+  state: 'allowed' | 'blocked' | 'new';
+  /** Whether this computer is on it right now. */
+  here: boolean;
+  subnet?: string;
+  /** This computer's address there. */
+  address?: string;
+  /** Its name there, such as `laptop.local`, when other computers can look it up. */
+  host?: string;
+  /** Whether other computers can connect there at this moment. */
+  serving: boolean;
+  /** Why it is allowed but not served. */
+  error?: string;
+}
+
 export type ClientMsg =
   /** The stored access token, or what the user typed in the sign-in box (password or token). */
   | { type: 'auth'; token?: string; password?: string }
@@ -352,7 +371,9 @@ export type ClientMsg =
   /** Lists the folders inside a folder, for picking a project directory. No path means the home folder. */
   | { type: 'dirList'; id: number; path?: string }
   /** Sets or changes the password, or removes it with `password: null`. `current` is needed when one is set. */
-  | { type: 'setPassword'; current?: string; password: string | null };
+  | { type: 'setPassword'; current?: string; password: string | null }
+  /** Allows or blocks other computers on a network, or with null forgets it. Only from the server's own computer. */
+  | { type: 'lanSet'; id: string; allow: boolean | null };
 
 export type ServerMsg =
   /** `token` is sent after a password sign-in, for the browser to keep. */
@@ -362,6 +383,8 @@ export type ServerMsg =
   | { type: 'dirListed'; id: number; path: string; parent: string | null; folders: { name: string; path: string }[]; truncated: boolean; error?: string }
   /** Answer to setPassword. On success `token` is the new access token, for this browser to keep. */
   | { type: 'passwordSet'; ok: boolean; error?: string; token?: string; hasPassword: boolean }
+  /** The networks and what is decided about each; sent only to browsers on the server's own computer. */
+  | { type: 'lan'; networks: NetworkView[]; port: number }
   | { type: 'projects'; projects: ProjectView[] }
   | {
       type: 'history';

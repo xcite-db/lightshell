@@ -36,18 +36,70 @@ Options (flags or environment variables):
 
 ### Using it from another computer
 
-By default only the computer running the server can connect. To reach it from
-elsewhere, set a password once and start the server with `--lan`:
+By default only the computer running the server can connect. Other computers
+are let in one network at a time: you allow a network once, and from then on
+the server listens there whenever this computer is on it. On a network you have
+not allowed, such as a café's, it does not listen at all.
+
+There are three ways to allow the network the computer is on:
+
+- **On the terminal.** Started in a terminal on a network it has not seen,
+  `npm start` asks whether other computers on it may connect. The answer is
+  remembered, yes or no, so each network is asked about once.
+- **In the web app**, on the computer running the server: **Network** at the
+  bottom of the sidebar lists the networks, with Allow, Block and Forget.
+- **With `--lan`**, for a server started without a terminal:
+
+  ```
+  npm start -- --lan
+  ```
+
+  It allows the networks the computer is on at that moment and remembers them.
+
+A wrong answer is easy to change. On the terminal:
+
+```
+npm run networks
+```
+
+lists the networks with what was decided about each, and lets you allow, block
+or forget one (forgetting makes lightshell ask again). It can be run while the
+server is running, which follows within a few seconds; blocking a network
+cuts the connections made over it. The Network box in the web app does the
+same. If someone you do not trust may have signed in while a network was open,
+change the password as well: that signs every other browser out.
+
+Other computers sign in with a password, so allowing a network needs one. The
+terminal question and `--lan` ask for it when none is set; you can also set it
+beforehand:
 
 ```
 npm start -- --set-password
-npm start -- --lan
 ```
 
-The server then listens on every network interface and prints the addresses to
-open. The sign-in box takes the password (or the access token); the browser
+The server prints the address to open for each network it serves, and the
+Network box in the sidebar shows it too. When the computer announces a name on
+the network (Bonjour, Avahi, Windows), the address uses it, such as
+`http://laptop.local:7433/`, which stays the same when the router hands out
+another number; the numeric address is shown next to it for devices that do
+not find the name. **QR code** in the Network box shows the numeric address as
+a code to open with a phone's camera.
+
+The sign-in box takes the password (or the access token); the browser
 remembers the sign-in, so you type it once per browser.
 
+- A network is recognised by the hardware address of its router, not by its
+  address range, so another network handing out the same `192.168.x.x`
+  addresses is still a new one. The server notices within a few seconds when
+  the computer moves, and stops listening until that network is allowed too.
+- Someone who knows your router's hardware address can imitate your network.
+  They still need the password; pick a good one.
+- Removing the password closes every network until one is set again.
+- Which networks are allowed can be changed only from the computer running
+  the server (an SSH tunnel counts).
+- `--host <address>` turns all of this off and listens on that one address
+  instead; `--host 0.0.0.0` is every network interface, allowed or not. Use it
+  when the computer has no router to recognise a network by.
 - `--set-password` asks twice without showing the text, stores only a salted
   hash, and exits. In scripts, put the password in `LIGHTSHELL_PASSWORD`.
   `--clear-password` removes it.
@@ -58,7 +110,7 @@ remembers the sign-in, so you type it once per browser.
   every browser out except the one it was changed from.
 - After 5 wrong passwords, password sign-in pauses for 30 seconds, doubling up
   to 15 minutes. The access token keeps working meanwhile.
-- `--lan` is short for `--host 0.0.0.0`. Your firewall may ask to allow it.
+- Your firewall may ask to allow the port.
 
 ### Plain HTTP stays on your network
 
@@ -278,6 +330,8 @@ page needs no approval; actions ask like any other tool.
   when the last one closes.
 - It keeps its own profile (cookies, sign-ins) in `browser-profile` inside the
   data folder, separate from your normal browser.
+  A Chromium installed as a snap (the usual one on Ubuntu) may not write to
+  hidden folders, so for it the profile is in `~/snap/chromium/common/lightshell`.
 - The tab reopens its last address after a restart.
 - Only `http` and `https` addresses are opened. Links that would open a new
   window open in the same tab. Downloads are refused, and page dialogs

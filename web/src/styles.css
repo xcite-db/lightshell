@@ -747,6 +747,17 @@ button.danger { background: var(--bad); color: #fff; border-radius: 5px; padding
 .password-closed + .notify, .password-form + .notify { margin-top: 0; }
 .password-closed + .foot, .password-form + .foot { margin-top: 0; }
 
+/* Networks other computers may connect on, in the sidebar */
+.network-box { margin-top: auto; padding: 6px 12px 0; font-size: 12px; display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+.network-box .muted { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.network-box .network { align-self: stretch; display: flex; flex-direction: column; gap: 3px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; }
+.network-box .network.fresh { border-color: var(--accent); }
+.network-box .network .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.network-box .row { display: flex; gap: 6px; flex-wrap: wrap; }
+.network-box .address { font-family: var(--mono, monospace); font-size: 11.5px; overflow-wrap: anywhere; user-select: all; }
+.network-box .qr { width: 100%; max-width: 180px; height: auto; border-radius: 4px; }
+.network-box + .password-closed, .network-box + .password-form { margin-top: 0; }
+
 /* Folder picker in the project form */
 .dir-row { display: flex; gap: 6px; }
 .dir-row input { flex: 1; min-width: 0; }

@@ -55,3 +55,10 @@ export function isNearby(remote: string | undefined, trusted?: BlockList, interf
   own.addAddress('::1', 'ipv6');
   return own.check(addr, fam);
 }
+
+/** Whether a connection comes from this computer itself, which includes an SSH tunnel. */
+export function isLoopback(remote: string | undefined): boolean {
+  if (!remote) return false;
+  const addr = plain(remote);
+  return addr === '::1' || (isIP(addr) === 4 && addr.startsWith('127.'));
+}
