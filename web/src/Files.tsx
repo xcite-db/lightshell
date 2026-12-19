@@ -1,0 +1,684 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import type { FsEntry, ProjectView } from '../../server/src/protocol.ts';
+import { conn, useConn, type FileInfo, type FilesTabState } from './conn.ts';
+import { PathContext } from './paths.tsx';
+import { Markdown } from './markdown.tsx';
+import { Splitter, useStoredWidth } from './Splitter.tsx';
+
+type TabView = ProjectView['tabs'][number];
+
+/** How much of a text file is fetched for its preview. */
+const TEXT_PREVIEW_BYTES = 512 * 1024;
+const HIDDEN_KEY = 'lightshell.files.hidden';
+const SORT_KEY = 'lightshell.files.sort';
+const WRAP_KEY = 'lightshell.files.wrap';
+const LIST_WIDTH = 340;
+/** The Modified column appears once the list is at least this wide. */
+const DATE_COLUMN_FROM = 430;
+
+function size(n: number): string {
+  if (n < 1024) return `${n} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let v = n / 1024;
+  let u = 0;
+  while (v >= 1024 && u < units.length - 1) {
+    v /= 1024;
+    u++;
+  }
+  return `${v < 10 ? v.toFixed(1) : Math.round(v)} ${units[u]}`;
+}
+
+function when(ms: number): string {
+  return ms ? new Date(ms).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '';
+}
+
+/** A compact date for the list: the time for today, otherwise the day. */
+function shortWhen(ms: number): string {
+  if (!ms) return '';
+  const d = new Date(ms);
+  const now = new Date();
+  if (d.toDateString() === now.toDateString()) return d.toLocaleTimeString(undefined, { timeStyle: 'short' });
+  return d.toLocaleDateString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    year: d.getFullYear() === now.getFullYear() ? undefined : 'numeric',
+  });
+}
+
+// ---------- icons ----------
+
+type IconKind = 'folder' | 'image' | 'media' | 'doc' | 'code' | 'file';
+
+const ICON_BY_EXT: Record<string, IconKind> = {};
+for (const [kind, exts] of Object.entries({
+  image: 'png jpg jpeg gif webp avif bmp ico svg',
+  media: 'mp4 m4v webm mov ogv mkv mp3 wav ogg oga opus m4a aac flac',
+  doc: 'md markdown txt pdf html htm log rtf',
+  code: 'ts tsx js jsx mjs cjs json css scss py rs go c h cpp hpp java kt rb php sh bash ps1 yml yaml toml xml sql lua swift cs',
+})) {
+  for (const ext of exts.split(' ')) ICON_BY_EXT[ext] = kind as IconKind;
+}
+
+function iconOf(e: FsEntry): IconKind {
+  if (e.dir) return 'folder';
+  const dot = e.name.lastIndexOf('.');
+  return (dot > 0 && ICON_BY_EXT[e.name.slice(dot + 1).toLowerCase()]) || 'file';
+}
+
+const ICON_PATHS: Record<IconKind, ReactNode> = {
+  folder: <path d="M1.5 3.5h4l1.5 1.5h7.5v8h-13z" />,
+  file: <path d="M3.5 1.5h6l3 3v10h-9zM9.5 1.5v3h3" />,
+  doc: <path d="M3.5 1.5h6l3 3v10h-9zM9.5 1.5v3h3M5.5 8h5M5.5 10.5h5" />,
+  code: <path d="M3.5 1.5h6l3 3v10h-9zM9.5 1.5v3h3M7 8l-1.5 1.5L7 11M9 8l1.5 1.5L9 11" />,
+  image: <path d="M1.5 2.5h13v11h-13zM1.5 11l3.5-3.5 3 3 2-2 4.5 4M10.5 5.5h.01" />,
+  media: <path d="M1.5 2.5h13v11h-13zM6.5 5.5v5l4-2.5z" />,
+};
+
+function Icon({ kind }: { kind: IconKind }) {
+  return (
+    <svg className={`icon ${kind}`} viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+      {ICON_PATHS[kind]}
+    </svg>
+  );
+}
+
+// ---------- preview ----------
+
+/** The start of a file as text. */
+function useText(file: FileInfo, wanted: boolean): { text?: string; error?: string } {
+  const [state, setState] = useState<{ text?: string; error?: string }>({});
+  useEffect(() => {
+    setState({});
+    if (!wanted) return;
+    const stop = new AbortController();
+    fetch(file.url, {
+      signal: stop.signal,
+      headers: file.size > TEXT_PREVIEW_BYTES ? { Range: `bytes=0-${TEXT_PREVIEW_BYTES - 1}` } : undefined,
+    })
+      .then((r) => (r.ok ? r.text() : Promise.reject(new Error(`the server answered ${r.status}`))))
+      .then((text) => setState({ text }))
+      .catch((err: Error) => {
+        if (err.name !== 'AbortError') setState({ error: err.message });
+      });
+    return () => stop.abort();
+  }, [file.url, file.mtime, file.size, wanted]);
+  return state;
+}
+
+/** Text being edited. Kept outside the component so it survives switching tabs and files. */
+interface Draft {
+  text: string;
+  /** The file's modification time when editing began, to notice changes made elsewhere. */
+  mtime: number;
+  /** The file used Windows line endings; they are put back on save. */
+  crlf: boolean;
+  /** The file began with a byte-order mark; it is put back on save. */
+  bom: boolean;
+  changed: boolean;
+}
+const editing = new Map<string, Draft>();
+/** Larger files are not opened in the editor. */
+const EDIT_MAX_BYTES = 2 * 1024 * 1024;
+
+/** Reads a whole file for editing; fails for files that are not UTF-8 text. */
+async function loadForEdit(file: FileInfo): Promise<Draft> {
+  if (file.size > EDIT_MAX_BYTES) throw new Error(`it is larger than ${size(EDIT_MAX_BYTES)}`);
+  const r = await fetch(file.url, { cache: 'no-store' });
+  if (!r.ok) throw new Error(`the server answered ${r.status}`);
+  const bytes = new Uint8Array(await r.arrayBuffer());
+  let text: string;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    throw new Error('it is not UTF-8 text');
+  }
+  const bom = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+  return { text: text.replace(/\r\n/g, '\n'), mtime: file.mtime, crlf: text.includes('\r\n'), bom, changed: false };
+}
+
+interface PreviewProps {
+  file: FileInfo;
+  proj: string;
+  tab: string;
+  saved: FilesTabState['saved'];
+  onClose: () => void;
+}
+
+function Preview({ file, proj, tab, saved, onClose }: PreviewProps) {
+  const [draft, setDraftState] = useState<Draft | undefined>(() => editing.get(file.path));
+  const [saving, setSaving] = useState(false);
+  const [problem, setProblem] = useState<{ conflict: boolean; text: string } | null>(null);
+  const seenSave = useRef(saved?.n);
+  const editable = file.kind === 'text' || file.kind === 'markdown' || file.kind === 'html';
+
+  const setDraft = (d: Draft | undefined) => {
+    if (d) editing.set(file.path, d);
+    else editing.delete(file.path);
+    setDraftState(d);
+  };
+  const startEdit = () => {
+    loadForEdit(file).then(setDraft, (err: Error) => conn.fail(`Cannot edit ${file.name}: ${err.message}.`));
+  };
+  const save = (overwrite = false) => {
+    if (!draft || saving) return;
+    setSaving(true);
+    setProblem(null);
+    const body = draft.crlf ? draft.text.replace(/\n/g, '\r\n') : draft.text;
+    conn.send({
+      type: 'fsWrite',
+      proj,
+      tab,
+      path: file.path,
+      text: (draft.bom ? '\uFEFF' : '') + body,
+      mtime: overwrite ? undefined : draft.mtime,
+    });
+  };
+  const discard = () => {
+    if (draft?.changed && !window.confirm(`Discard your changes to ${file.name}?`)) return;
+    setProblem(null);
+    setDraft(undefined);
+  };
+
+  // The server's answer to a save.
+  useEffect(() => {
+    if (!saved || saved.n === seenSave.current || saved.path !== file.path) return;
+    seenSave.current = saved.n;
+    setSaving(false);
+    if (saved.ok) setDraft(undefined);
+    else if (saved.conflict) setProblem({ conflict: true, text: 'This file changed on disk after you opened it.' });
+    else setProblem({ conflict: false, text: `Could not save: ${saved.error ?? 'unknown error'}` });
+  }, [saved]);
+
+  const onEditKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      save();
+    } else if (e.key === 'Tab' && !e.shiftKey && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
+      const el = e.currentTarget;
+      el.setRangeText('\t', el.selectionStart, el.selectionEnd, 'end');
+      setDraft({ ...draft!, text: el.value, changed: true });
+    }
+  };
+
+  const canRender = file.kind === 'markdown' || file.kind === 'html';
+  const [source, setSource] = useState(false);
+  const [wrap, setWrap] = useState(() => localStorage.getItem(WRAP_KEY) === '1');
+  const [copied, setCopied] = useState(false);
+  const [dims, setDims] = useState('');
+  const asText = file.kind === 'text' || file.kind === 'markdown' || (file.kind === 'html' && source);
+  const { text, error } = useText(file, asText && !draft);
+  const clipped = asText && file.size > TEXT_PREVIEW_BYTES;
+  const showsSource = asText && !(file.kind === 'markdown' && !source);
+
+  // Links inside a Markdown file open relative to that file's folder.
+  const openPath = useCallback(
+    (path: string) =>
+      conn.send({ type: 'fsReveal', proj, path, base: file.path.replace(/[\\/][^\\/]*$/, '') || '/', from: tab }),
+    [proj, tab, file.path],
+  );
+
+  const copyPath = () => {
+    void navigator.clipboard?.writeText(file.path).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    });
+  };
+
+  let body: ReactNode;
+  if (draft) {
+    body = (
+      <div className="editor">
+        <textarea
+          autoFocus
+          className={wrap ? 'wrap' : ''}
+          value={draft.text}
+          spellCheck={false}
+          aria-label={`Contents of ${file.name}`}
+          onChange={(e) => setDraft({ ...draft, text: e.target.value, changed: true })}
+          onKeyDown={onEditKey}
+        />
+        {file.kind === 'markdown' && (
+          <div className="editor-preview msg assistant doc" aria-label="Rendered preview">
+            <Markdown text={draft.text} />
+          </div>
+        )}
+      </div>
+    );
+  } else if (file.kind === 'image') {
+    body = (
+      <img
+        className="fit"
+        src={file.url}
+        alt={file.name}
+        onLoad={(e) => setDims(`${e.currentTarget.naturalWidth} × ${e.currentTarget.naturalHeight}`)}
+      />
+    );
+  } else if (file.kind === 'video') body = <video className="fit" src={file.url} controls />;
+  else if (file.kind === 'audio') body = <audio src={file.url} controls />;
+  else if (file.kind === 'html' && !source) {
+    // No sandbox attribute: the server sends `Content-Security-Policy: sandbox` with every file,
+    // which isolates the page however it is opened, and some embedded browsers refuse to load
+    // frames that carry the attribute.
+    body = <iframe className="page" src={file.url} title={file.name} />;
+  } else if (file.kind === 'binary') {
+    body = (
+      <div className="hint center-hint">
+        There is no preview for this kind of file.{' '}
+        <a href={file.url} target="_blank" rel="noreferrer">
+          Open it in a new tab
+        </a>
+        .
+      </div>
+    );
+  } else if (error) {
+    body = (
+      <div className="msg error" role="alert">
+        Could not load the file: {error}
+      </div>
+    );
+  } else if (text === undefined) body = <div className="hint">Loading…</div>;
+  else if (text === '') body = <div className="hint center-hint">This file is empty.</div>;
+  else if (file.kind === 'markdown' && !source) {
+    body = (
+      <div className="msg assistant doc">
+        <Markdown text={text} />
+      </div>
+    );
+  } else body = <pre className={`source${wrap ? ' wrap' : ''}`}>{text}</pre>;
+
+  const media = file.kind === 'image' || file.kind === 'video' || file.kind === 'audio';
+  return (
+    <div className="preview">
+      <div className="preview-head">
+        <span className="preview-name" title={file.path}>
+          {file.name}
+        </span>
+        <span className="meta">
+          {size(file.size)}
+          {dims && ` · ${dims}`} · {when(file.mtime)}
+        </span>
+        <span className="grow" />
+        {draft && (
+          <>
+            {draft.changed && <span className="unsaved">Unsaved changes</span>}
+            <button className="primary small" disabled={!draft.changed || saving} onClick={() => save()} title="Save (Ctrl+S)">
+              {saving ? 'Saving…' : 'Save'}
+            </button>
+            <button className="ghost bordered small" onClick={discard}>
+              {draft.changed ? 'Discard' : 'Done'}
+            </button>
+          </>
+        )}
+        {editable && !draft && (
+          <button className="ghost bordered small" onClick={startEdit}>
+            Edit
+          </button>
+        )}
+        {(showsSource || draft) && (
+          <button
+            className="ghost bordered small"
+            aria-pressed={wrap}
+            onClick={() => {
+              setWrap(!wrap);
+              localStorage.setItem(WRAP_KEY, wrap ? '0' : '1');
+            }}
+          >
+            {wrap ? 'No wrap' : 'Wrap lines'}
+          </button>
+        )}
+        {canRender && !draft && (
+          <button className="ghost bordered small" onClick={() => setSource(!source)}>
+            {source ? 'Show rendered' : 'Show source'}
+          </button>
+        )}
+        <button className="ghost bordered small" onClick={copyPath} title={file.path}>
+          {copied ? 'Copied' : 'Copy path'}
+        </button>
+        <a className="small" href={file.url} target="_blank" rel="noreferrer">
+          Open in new tab
+        </a>
+        <button className="ghost small close" onClick={onClose} aria-label="Close preview" title="Close preview">
+          ×
+        </button>
+      </div>
+      {problem && (
+        <div className="preview-note problem" role="alert">
+          {problem.text}
+          {problem.conflict && (
+            <>
+              <button className="ghost bordered small" onClick={() => save(true)}>
+                Overwrite it
+              </button>
+              <button className="ghost bordered small" onClick={() => setProblem(null)}>
+                Keep editing
+              </button>
+            </>
+          )}
+        </div>
+      )}
+      {clipped && !draft && text !== undefined && (
+        <div className="preview-note">Showing the first {size(TEXT_PREVIEW_BYTES)} of this file.</div>
+      )}
+      <div
+        className={`preview-body${media && !draft ? ' media' : ''}${draft || (file.kind === 'html' && !source) ? ' framed' : ''}`}
+      >
+        <PathContext.Provider value={openPath}>{body}</PathContext.Provider>
+      </div>
+    </div>
+  );
+}
+
+// ---------- folder path ----------
+
+interface Crumb {
+  label: string;
+  path: string;
+}
+
+/** The folders leading to `path`, each with the path that opens it. */
+function crumbsOf(path: string): Crumb[] {
+  const windows = /^[A-Za-z]:/.test(path) || path === '';
+  if (windows) {
+    const out: Crumb[] = [{ label: 'Drives', path: '' }];
+    const parts = path.split('\\').filter(Boolean);
+    let at = '';
+    parts.forEach((p, i) => {
+      at = i === 0 ? `${p}\\` : `${at}${at.endsWith('\\') ? '' : '\\'}${p}`;
+      out.push({ label: p, path: at });
+    });
+    return out;
+  }
+  const out: Crumb[] = [{ label: '/', path: '/' }];
+  let at = '';
+  for (const p of path.split('/').filter(Boolean)) {
+    at += `/${p}`;
+    out.push({ label: p, path: at });
+  }
+  return out;
+}
+
+type SortBy = 'name' | 'size' | 'mtime';
+interface Sort {
+  by: SortBy;
+  desc: boolean;
+}
+
+function loadSort(): Sort {
+  try {
+    const s = JSON.parse(localStorage.getItem(SORT_KEY) ?? '') as Sort;
+    if (s.by === 'name' || s.by === 'size' || s.by === 'mtime') return { by: s.by, desc: !!s.desc };
+  } catch {
+    /* nothing saved */
+  }
+  return { by: 'name', desc: false };
+}
+
+export function FilesPane({ proj, tab, root }: { proj: string; tab: TabView; root: string }) {
+  const c = useConn();
+  const st = c.filesTab(proj, tab.id);
+  const [showHidden, setShowHidden] = useState(() => localStorage.getItem(HIDDEN_KEY) === '1');
+  const [sort, setSort] = useState<Sort>(loadSort);
+  const [filter, setFilter] = useState('');
+  const [typed, setTyped] = useState<string | null>(null);
+  const [width, setWidth] = useStoredWidth('lightshell.files.width', LIST_WIDTH);
+  const entriesEl = useRef<HTMLDivElement>(null);
+  const crumbsEl = useRef<HTMLDivElement>(null);
+  /** Set when a folder was opened from the keyboard, so focus lands in the new listing. */
+  const refocus = useRef(false);
+  const needList = !st.list && c.status === 'online';
+
+  useEffect(() => {
+    if (!needList) return;
+    conn.send({ type: 'fsList', proj, tab: tab.id });
+    if (tab.file) conn.send({ type: 'fsOpen', proj, tab: tab.id, path: tab.file });
+  }, [needList, proj, tab.id]);
+
+  const list = st.list;
+  const here = list?.path ?? tab.cwd;
+
+  useEffect(() => {
+    setFilter('');
+    // Keep the end of a long path, the part that matters, in view.
+    if (crumbsEl.current) crumbsEl.current.scrollLeft = crumbsEl.current.scrollWidth;
+    if (refocus.current) {
+      refocus.current = false;
+      entriesEl.current?.querySelector<HTMLElement>('.entry')?.focus();
+    }
+  }, [here]);
+
+  const go = (path: string) => {
+    setTyped(null);
+    conn.send({ type: 'fsList', proj, tab: tab.id, path });
+  };
+  const openFile = (path: string | null) => conn.send({ type: 'fsOpen', proj, tab: tab.id, path });
+
+  const shown = useMemo(() => {
+    const needle = filter.trim().toLowerCase();
+    const rows = (list?.entries ?? []).filter(
+      (e) => (showHidden || !e.name.startsWith('.')) && (!needle || e.name.toLowerCase().includes(needle)),
+    );
+    const dir = sort.desc ? -1 : 1;
+    return rows.sort((a, b) => {
+      if (a.dir !== b.dir) return a.dir ? -1 : 1; // folders stay on top
+      const byName = a.name.localeCompare(b.name, undefined, { numeric: true });
+      if (sort.by === 'size' && !a.dir) return (a.size - b.size) * dir || byName;
+      if (sort.by === 'mtime') return (a.mtime - b.mtime) * dir || byName;
+      return byName * dir;
+    });
+  }, [list, showHidden, filter, sort]);
+
+  const total = list?.entries.length ?? 0;
+  const hiddenCount = (list?.entries ?? []).filter((e) => e.name.startsWith('.')).length;
+
+  const sortBy = (by: SortBy) => {
+    const next = { by, desc: sort.by === by ? !sort.desc : by !== 'name' };
+    setSort(next);
+    localStorage.setItem(SORT_KEY, JSON.stringify(next));
+  };
+  const arrow = (by: SortBy) => (sort.by === by ? (sort.desc ? ' ↓' : ' ↑') : '');
+
+  const onListKey = (e: KeyboardEvent<HTMLDivElement>) => {
+    const rows = [...(entriesEl.current?.querySelectorAll<HTMLElement>('.entry') ?? [])];
+    const at = rows.indexOf(document.activeElement as HTMLElement);
+    let to = -1;
+    if (e.key === 'ArrowDown') to = Math.min(rows.length - 1, at + 1);
+    else if (e.key === 'ArrowUp') to = Math.max(0, at - 1);
+    else if (e.key === 'Home') to = 0;
+    else if (e.key === 'End') to = rows.length - 1;
+    else if ((e.key === 'Backspace' || e.key === 'ArrowLeft') && list && list.parent !== null) {
+      e.preventDefault();
+      refocus.current = true;
+      go(list.parent);
+      return;
+    } else return;
+    e.preventDefault();
+    rows[to]?.focus();
+  };
+
+  const crumbs = crumbsOf(here);
+  const wide = width >= DATE_COLUMN_FROM;
+
+  return (
+    <div className="files">
+      <div className={`files-list${wide ? ' wide' : ''}`} style={{ width }}>
+        <div className="pathbar">
+          <button
+            className="ghost bordered small"
+            disabled={!list || list.parent === null}
+            onClick={() => list && list.parent !== null && go(list.parent)}
+            title="Go to the folder above (Backspace)"
+          >
+            Up
+          </button>
+          <button className="ghost bordered small" onClick={() => go(root)} title={`Go to the project folder: ${root}`}>
+            Project
+          </button>
+          <button className="ghost bordered small" onClick={() => go(here)} title="Read the folder again">
+            Refresh
+          </button>
+          <span className="grow" />
+          <button
+            className="ghost bordered small"
+            onClick={() => setTyped(typed === null ? here : null)}
+            aria-pressed={typed !== null}
+            title="Type or paste a folder path"
+          >
+            {typed === null ? 'Edit path' : 'Cancel'}
+          </button>
+        </div>
+        {typed === null ? (
+          <div className="crumbs" ref={crumbsEl} aria-label="Folder path">
+            {crumbs.map((cr, i) => (
+              <span key={cr.path} className="crumb-wrap">
+                {i > 0 && (
+                  <span className="crumb-sep" aria-hidden="true">
+                    ›
+                  </span>
+                )}
+                <button
+                  className={`crumb${i === crumbs.length - 1 ? ' last' : ''}`}
+                  onClick={() => go(cr.path)}
+                  title={cr.path || 'All drives'}
+                >
+                  {cr.label}
+                </button>
+              </span>
+            ))}
+          </div>
+        ) : (
+          <form
+            className="path-edit"
+            onSubmit={(e) => {
+              e.preventDefault();
+              go(typed);
+            }}
+          >
+            <input
+              autoFocus
+              value={typed}
+              aria-label="Folder path on the server"
+              placeholder="Folder path on the server"
+              spellCheck={false}
+              onChange={(e) => setTyped(e.target.value)}
+              onFocus={(e) => e.target.select()}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') setTyped(null);
+              }}
+            />
+            <button className="primary small">Go</button>
+          </form>
+        )}
+        <div className="filter">
+          <input
+            type="search"
+            value={filter}
+            placeholder="Filter this folder"
+            aria-label="Filter this folder by name"
+            onChange={(e) => setFilter(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') setFilter('');
+              else if (e.key === 'ArrowDown' || e.key === 'Enter') {
+                e.preventDefault();
+                entriesEl.current?.querySelector<HTMLElement>('.entry')?.focus();
+              }
+            }}
+          />
+        </div>
+        {list?.error && (
+          <div className="msg error" role="alert">
+            Could not open {list.error}
+          </div>
+        )}
+        <div className="cols">
+          <button className="col-name" onClick={() => sortBy('name')} title="Sort by name">
+            Name{arrow('name')}
+          </button>
+          <button className="col-size" onClick={() => sortBy('size')} title="Sort by size">
+            Size{arrow('size')}
+          </button>
+          <button className="col-date" onClick={() => sortBy('mtime')} title="Sort by date modified">
+            Modified{arrow('mtime')}
+          </button>
+        </div>
+        <div className="entries" role="list" ref={entriesEl} onKeyDown={onListKey}>
+          {!list && <div className="hint">Loading…</div>}
+          {list && shown.length === 0 && (
+            <div className="hint">
+              {filter.trim()
+                ? `Nothing here matches “${filter.trim()}”.`
+                : total
+                  ? 'Only hidden files here. Turn on “Show hidden files” below to see them.'
+                  : 'This folder is empty.'}
+            </div>
+          )}
+          {shown.map((e) => (
+            <button
+              key={e.path}
+              role="listitem"
+              className={`entry${e.dir ? ' dir' : ''}${st.file?.path === e.path ? ' current' : ''}`}
+              onClick={() => (e.dir ? go(e.path) : openFile(e.path))}
+              onKeyDown={(ev) => {
+                if (e.dir && (ev.key === 'Enter' || ev.key === 'ArrowRight')) refocus.current = true;
+                if (e.dir && ev.key === 'ArrowRight') {
+                  ev.preventDefault();
+                  go(e.path);
+                }
+              }}
+              title={`${e.path}${e.mtime ? `\nModified ${when(e.mtime)}` : ''}`}
+            >
+              <Icon kind={iconOf(e)} />
+              <span className="entry-name">{e.name}</span>
+              <span className="entry-size">{e.dir ? '' : size(e.size)}</span>
+              <span className="entry-date">{shortWhen(e.mtime)}</span>
+            </button>
+          ))}
+          {list?.truncated && <div className="hint">This folder has more entries than can be shown.</div>}
+        </div>
+        <div className="files-foot">
+          <span>
+            {filter.trim() ? `${shown.length} of ${total}` : shown.length} {total === 1 ? 'item' : 'items'}
+          </span>
+          <span className="grow" />
+          <label>
+            <input
+              type="checkbox"
+              checked={showHidden}
+              onChange={(e) => {
+                setShowHidden(e.target.checked);
+                localStorage.setItem(HIDDEN_KEY, e.target.checked ? '1' : '0');
+              }}
+            />
+            Show hidden files{hiddenCount > 0 ? ` (${hiddenCount})` : ''}
+          </label>
+        </div>
+      </div>
+      <Splitter
+        width={width}
+        onChange={setWidth}
+        min={220}
+        keepRight={260}
+        initial={LIST_WIDTH}
+        label="Resize the file list"
+      />
+      <div className="files-preview">
+        {st.fileError && (
+          <div className="msg error" role="alert">
+            Could not open the file: {st.fileError}
+          </div>
+        )}
+        {st.file ? (
+          <Preview key={st.file.path} file={st.file} proj={proj} tab={tab.id} saved={st.saved} onClose={() => openFile(null)} />
+        ) : (
+          !st.fileError && (
+            <div className="hint center-hint">
+              Choose a file to preview it.
+              <br />
+              Arrow keys move through the list, Enter opens, Backspace goes up a folder.
+            </div>
+          )
+        )}
+      </div>
+    </div>
+  );
+}

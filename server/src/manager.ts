@@ -1,0 +1,660 @@
+// Ties storage and shell sessions together: projects, tabs, running commands.
+
+import { randomBytes } from 'node:crypto';
+import { existsSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { ClaudeSession } from './claude.js';
+import { dirname, resolve } from 'node:path';
+import { describeFile, listDir, resolvePath, writeText } from './files.js';
+import type {
+  ClaudeEvent,
+  ClaudeEventBody,
+  ClaudeMode,
+  CommandRec,
+  CommandWithOutput,
+  ImageData,
+  ProjectMeta,
+  ProjectView,
+  ServerMsg,
+  TabMeta,
+  TabType,
+} from './protocol.js';
+import { ShellSession, type ShellSpec } from './shell.js';
+import type { Store } from './store.js';
+
+/** Stored output per command stops here; the command itself keeps running. */
+const OUTPUT_CAP = 8 * 1024 * 1024;
+/** Output is written to storage in chunks of at most this size... */
+const CHUNK_CHARS = 16 * 1024;
+/** ...or after this long, whichever comes first. */
+const CHUNK_MS = 100;
+/** How much of one command's output is sent when a tab's history is loaded. */
+const HISTORY_OUTPUT_CHARS = 200_000;
+const HISTORY_PAGE = 50;
+const EVENT_PAGE = 300;
+const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+const MAX_IMAGES = 8;
+/** base64 characters; the API refuses larger images. */
+const MAX_IMAGE_CHARS = 5 * 1024 * 1024;
+
+interface Queued {
+  id: number;
+  text: string;
+  images: ImageData[];
+}
+
+interface Running {
+  rec: CommandRec;
+  chunk: number;
+  pending: string;
+  stored: number;
+  timer: NodeJS.Timeout | undefined;
+}
+
+const newId = () => randomBytes(5).toString('hex');
+const key = (proj: string, tab: string) => `${proj}#${tab}`;
+
+export class Manager {
+  private sessions = new Map<string, ShellSession>();
+  private running = new Map<string, Running>();
+  /** Tab records as last written; storage commits lag a few milliseconds behind. */
+  private tabCache = new Map<string, TabMeta>();
+  private agents = new Map<string, ClaudeSession>();
+  /** Claude tabs: text of the reply being written, per tab. */
+  private live = new Map<string, string>();
+  /** Claude tabs: stored tool events of the running session, by tool-call id. */
+  private tools = new Map<string, Map<string, ClaudeEvent>>();
+  /** Claude tabs: messages sent while a turn was running, delivered when it ends. */
+  private queue = new Map<string, Queued[]>();
+  private queueId = 0;
+  private stopping = false;
+
+  constructor(
+    private store: Store,
+    private shell: ShellSpec,
+    private broadcast: (msg: ServerMsg) => void,
+  ) {
+    this.recover();
+  }
+
+  /** Commands left open by a crash or reboot are closed as interrupted. */
+  private recover(): void {
+    for (const p of this.store.listProjects()) {
+      for (const t of this.store.listTabs(p.id)) {
+        const last = this.store.getCommand(p.id, t.id, t.nextSeq - 1);
+        if (last && last.end === undefined) {
+          void this.store.putCommand(p.id, t.id, {
+            ...last,
+            end: Date.now(),
+            exit: null,
+            interrupted: true,
+          });
+        }
+      }
+    }
+  }
+
+  projectsView(): ProjectView[] {
+    return this.store
+      .listProjects()
+      .sort((a, b) => a.created - b.created)
+      .map((p) => {
+        const tabs = new Map(
+          this.store.listTabs(p.id).map((t) => [t.id, this.tabCache.get(key(p.id, t.id)) ?? t]),
+        );
+        const ordered: TabMeta[] = [];
+        for (const id of p.tabOrder) {
+          const t = tabs.get(id);
+          if (t) {
+            ordered.push(t);
+            tabs.delete(id);
+          }
+        }
+        ordered.push(...tabs.values());
+        return {
+          ...p,
+          tabs: ordered.map((t) => ({ ...t, busy: this.isBusy(key(p.id, t.id)) })),
+        };
+      });
+  }
+
+  private announce(): void {
+    this.broadcast({ type: 'projects', projects: this.projectsView() });
+  }
+
+  async createProject(name: string, root?: string): Promise<void> {
+    name = name.trim();
+    if (!name) throw new Error('project name is empty');
+    const dir = root?.trim() || homedir();
+    if (!existsSync(dir) || !statSync(dir).isDirectory()) {
+      throw new Error(`not a directory on the server: ${dir}`);
+    }
+    const p: ProjectMeta = { id: newId(), name, root: dir, tabOrder: [], created: Date.now() };
+    await this.store.putProject(p);
+    await this.createTab(p.id);
+  }
+
+  async renameProject(proj: string, name: string): Promise<void> {
+    const p = this.project(proj);
+    name = name.trim();
+    if (!name) throw new Error('project name is empty');
+    await this.store.putProject({ ...p, name });
+    this.announce();
+  }
+
+  async deleteProject(proj: string): Promise<void> {
+    this.project(proj);
+    for (const t of this.store.listTabs(proj)) this.dropSession(proj, t.id);
+    await this.store.deleteProject(proj);
+    this.announce();
+  }
+
+  async createTab(proj: string, title?: string, kind: TabType = 'shell'): Promise<TabMeta> {
+    if (kind !== 'shell' && kind !== 'claude' && kind !== 'files') throw new Error('unknown tab type');
+    const p = this.project(proj);
+    const count = this.store.listTabs(proj).filter((x) => x.type === kind).length;
+    const t: TabMeta = {
+      id: newId(),
+      proj,
+      type: kind,
+      title: title?.trim() || `${kind} ${count + 1}`,
+      cwd: p.root,
+      nextSeq: 1,
+      created: Date.now(),
+    };
+    await this.saveTab(t);
+    await this.store.putProject({ ...p, tabOrder: [...p.tabOrder, t.id] });
+    this.announce();
+    return t;
+  }
+
+  async renameTab(proj: string, tab: string, title: string): Promise<void> {
+    const t = this.tab(proj, tab);
+    title = title.trim();
+    if (!title) throw new Error('tab title is empty');
+    await this.saveTab({ ...t, title });
+    this.announce();
+  }
+
+  async closeTab(proj: string, tab: string): Promise<void> {
+    const p = this.project(proj);
+    this.tab(proj, tab);
+    this.dropSession(proj, tab);
+    await this.store.deleteTab(proj, tab);
+    await this.store.putProject({ ...p, tabOrder: p.tabOrder.filter((id) => id !== tab) });
+    this.announce();
+  }
+
+  /** History page for a tab; also warms up its shell. */
+  history(proj: string, tab: string, before?: number, limit?: number): ServerMsg {
+    const type = this.tab(proj, tab).type;
+    if (type === 'claude') return this.claudeHistory(proj, tab, before, limit);
+    if (type !== 'shell') throw new Error('this tab has no history');
+    if (before === undefined) this.session(proj, tab);
+    const n = Math.max(1, Math.min(200, limit ?? HISTORY_PAGE));
+    const recs = this.store.listCommands(proj, tab, before ?? Infinity, n);
+    const run = this.running.get(key(proj, tab));
+    const commands: CommandWithOutput[] = recs.map((rec) => {
+      const { text, clipped } = this.store.readOutput(proj, tab, rec.seq, HISTORY_OUTPUT_CHARS);
+      const live = run && run.rec.seq === rec.seq;
+      return {
+        ...(live ? run.rec : rec),
+        output: live ? text + run.pending : text,
+        outputClipped: clipped || undefined,
+      };
+    });
+    return {
+      type: 'history',
+      proj,
+      tab,
+      commands,
+      more: commands.length > 0 && commands[0].seq > 1,
+      before,
+    };
+  }
+
+  async run(proj: string, tab: string, text: string): Promise<void> {
+    const t = this.tab(proj, tab);
+    if (t.type !== 'shell') throw new Error('not a shell tab');
+    if (!text.trim()) return;
+    const k = key(proj, tab);
+    if (this.running.has(k)) throw new Error('a command is already running in this tab');
+    const s = this.session(proj, tab);
+    const rec: CommandRec = { seq: t.nextSeq, text, cwd: s.cwd, start: Date.now() };
+    this.running.set(k, { rec, chunk: 0, pending: '', stored: 0, timer: undefined });
+    await this.saveTab({ ...t, nextSeq: t.nextSeq + 1 });
+    await this.store.putCommand(proj, tab, rec);
+    this.broadcast({ type: 'cmdStart', proj, tab, cmd: rec });
+    this.announce();
+    try {
+      s.run(text);
+    } catch (err) {
+      this.finish(proj, tab, { exit: null, cwd: s.cwd });
+      throw err;
+    }
+  }
+
+  input(proj: string, tab: string, data: string): void {
+    this.sessions.get(key(proj, tab))?.write(data);
+  }
+
+  interrupt(proj: string, tab: string): void {
+    this.sessions.get(key(proj, tab))?.interrupt();
+  }
+
+  resize(proj: string, tab: string, cols: number, rows: number): void {
+    this.sessions.get(key(proj, tab))?.resize(cols, rows);
+  }
+
+  /** Closes open commands and stops every shell; used on server shutdown. */
+  async shutdown(): Promise<void> {
+    this.stopping = true;
+    for (const k of [...this.running.keys()]) {
+      const [proj, tab] = k.split('#');
+      this.finish(proj, tab, { exit: null, cwd: this.sessions.get(k)?.cwd ?? '' }, true);
+    }
+    for (const s of this.sessions.values()) {
+      s.removeAllListeners();
+      s.kill();
+    }
+    this.sessions.clear();
+    for (const a of this.agents.values()) a.close();
+    this.agents.clear();
+    await this.store.flush();
+  }
+
+  private project(proj: string): ProjectMeta {
+    const p = this.store.getProject(proj);
+    if (!p) throw new Error('no such project');
+    return p;
+  }
+
+  private tab(proj: string, tab: string): TabMeta {
+    const t = this.tabCache.get(key(proj, tab)) ?? this.store.getTab(proj, tab);
+    if (!t) throw new Error('no such tab');
+    return t;
+  }
+
+  private saveTab(t: TabMeta): Promise<void> {
+    this.tabCache.set(key(t.proj, t.id), t);
+    return this.store.putTab(t);
+  }
+
+  private session(proj: string, tab: string): ShellSession {
+    const k = key(proj, tab);
+    let s = this.sessions.get(k);
+    if (s?.alive) return s;
+    const t = this.tab(proj, tab);
+    if (t.type !== 'shell') throw new Error('not a shell tab');
+    s = new ShellSession(this.shell, k.replace('#', '-'), t.cwd);
+    this.sessions.set(k, s);
+    s.on('output', (data) => this.onOutput(proj, tab, data));
+    s.on('end', (result) => this.finish(proj, tab, result));
+    s.on('cwd', (cwd) => {
+      const cur = this.tabCache.get(k) ?? this.store.getTab(proj, tab);
+      if (!cur) return;
+      void this.saveTab({ ...cur, cwd });
+      this.broadcast({ type: 'tabCwd', proj, tab, cwd });
+    });
+    s.on('exit', () => {
+      if (this.sessions.get(k) === s) this.sessions.delete(k);
+    });
+    return s;
+  }
+
+  private dropSession(proj: string, tab: string): void {
+    const k = key(proj, tab);
+    const run = this.running.get(k);
+    if (run?.timer) clearTimeout(run.timer);
+    this.running.delete(k);
+    this.tabCache.delete(k);
+    this.queue.delete(k);
+    this.agents.get(k)?.close();
+    this.agents.delete(k);
+    this.live.delete(k);
+    this.tools.delete(k);
+    const s = this.sessions.get(k);
+    if (s) {
+      s.removeAllListeners();
+      s.kill();
+      this.sessions.delete(k);
+    }
+  }
+
+  private onOutput(proj: string, tab: string, data: string): void {
+    const run = this.running.get(key(proj, tab));
+    if (!run) return;
+    this.broadcast({ type: 'output', proj, tab, seq: run.rec.seq, data });
+    if (run.stored + run.pending.length >= OUTPUT_CAP) {
+      run.rec.truncated = true;
+      return;
+    }
+    run.pending += data;
+    if (run.pending.length >= CHUNK_CHARS) this.flushChunk(proj, tab, run);
+    else run.timer ??= setTimeout(() => this.flushChunk(proj, tab, run), CHUNK_MS);
+  }
+
+  private flushChunk(proj: string, tab: string, run: Running): void {
+    if (run.timer) clearTimeout(run.timer);
+    run.timer = undefined;
+    if (!run.pending) return;
+    this.store.appendOutput(proj, tab, run.rec.seq, run.chunk++, run.pending);
+    run.stored += run.pending.length;
+    run.pending = '';
+  }
+
+  private finish(
+    proj: string,
+    tab: string,
+    result: { exit: number | null; cwd: string },
+    interrupted = false,
+  ): void {
+    const k = key(proj, tab);
+    const run = this.running.get(k);
+    if (!run) return;
+    this.flushChunk(proj, tab, run);
+    this.running.delete(k);
+    const rec: CommandRec = {
+      ...run.rec,
+      end: Date.now(),
+      exit: result.exit,
+      outBytes: run.stored,
+    };
+    if (interrupted || result.exit === null) rec.interrupted = true;
+    void this.store.putCommand(proj, tab, rec);
+    this.broadcast({ type: 'cmdEnd', proj, tab, cmd: rec });
+    this.announce();
+  }
+
+  private isBusy(k: string): boolean {
+    return this.running.has(k) || !!this.agents.get(k)?.busy;
+  }
+
+  // ---------- Files tabs ----------
+
+  async fsList(proj: string, tab: string, path?: string): Promise<ServerMsg> {
+    const t = this.tab(proj, tab);
+    if (t.type !== 'files') throw new Error('not a Files tab');
+    const want = path ?? t.cwd;
+    try {
+      const list = await listDir(want);
+      if (list.path !== t.cwd) {
+        const cur = this.tab(proj, tab);
+        await this.saveTab({ ...cur, cwd: list.path });
+        this.announce();
+      }
+      return { type: 'fsList', proj, tab, ...list };
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      return { type: 'fsList', proj, tab, path: want, parent: null, entries: [], truncated: false, error };
+    }
+  }
+
+  async fsOpen(proj: string, tab: string, path: string | null): Promise<ServerMsg> {
+    const t = this.tab(proj, tab);
+    if (t.type !== 'files') throw new Error('not a Files tab');
+    let file = null;
+    let error: string | undefined;
+    if (path !== null) {
+      try {
+        file = await describeFile(String(path));
+      } catch (err) {
+        error = err instanceof Error ? err.message : String(err);
+      }
+    }
+    if ((file?.path ?? undefined) !== t.file) {
+      const cur = this.tab(proj, tab);
+      await this.saveTab({ ...cur, file: file?.path });
+      this.announce();
+    }
+    return { type: 'fsFile', proj, tab, file, error };
+  }
+
+  /** Shows a path in the project's Files tab, creating the tab when there is none. */
+  async fsReveal(proj: string, path: string, base?: string, from?: string, command?: string): Promise<ServerMsg[]> {
+    const p = this.project(proj);
+    const fromTab = from ? (this.tabCache.get(key(proj, from)) ?? this.store.getTab(proj, from)) : undefined;
+    const bases = [base ?? '', fromTab?.cwd ?? '', p.root].filter(Boolean);
+    // Words of the command that may name the folder its output is about.
+    const words = (command ?? '').slice(0, 2000).split(/\s+/).filter((w) => w && !w.startsWith('-')).slice(1, 9);
+    const named = words.flatMap((w) => bases.slice(0, 2).map((b) => resolve(b, w.replace(/^["']|["']$/g, ''))));
+    const found = await resolvePath(path, [...bases, ...named]);
+    const tabs = new Map(this.store.listTabs(proj).map((t) => [t.id, t]));
+    const existing = p.tabOrder.map((id) => tabs.get(id)).find((t) => t?.type === 'files');
+    const tab = (existing ?? (await this.createTab(proj, undefined, 'files'))).id;
+    const out: ServerMsg[] = [await this.fsList(proj, tab, found.dir ? found.path : dirname(found.path))];
+    if (!found.dir) out.push(await this.fsOpen(proj, tab, found.path));
+    out.push({ type: 'fsRevealed', proj, tab });
+    return out;
+  }
+
+  async fsWrite(proj: string, tab: string, path: string, text: string, mtime?: number): Promise<ServerMsg> {
+    if (this.tab(proj, tab).type !== 'files') throw new Error('not a Files tab');
+    try {
+      const outcome = await writeText(path, text, mtime);
+      if (outcome === 'conflict') return { type: 'fsSaved', proj, tab, path, file: null, conflict: true };
+      return { type: 'fsSaved', proj, tab, path, file: await describeFile(path) };
+    } catch (err) {
+      return { type: 'fsSaved', proj, tab, path, file: null, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  // ---------- Claude tabs ----------
+
+  async claudeSend(proj: string, tab: string, text: string, images: ImageData[] = []): Promise<void> {
+    if (this.tab(proj, tab).type !== 'claude') throw new Error('not a Claude tab');
+    if (!Array.isArray(images)) throw new Error('images must be a list');
+    if (images.length > MAX_IMAGES) throw new Error(`at most ${MAX_IMAGES} images per message`);
+    images = images.map((i) => ({ mime: String(i?.mime), data: String(i?.data ?? '') }));
+    for (const i of images) {
+      if (!IMAGE_TYPES.has(i.mime)) throw new Error(`unsupported image type: ${i.mime}`);
+      if (!i.data || i.data.length > MAX_IMAGE_CHARS) throw new Error('an image is empty or larger than 5 MB');
+    }
+    if (!text.trim() && !images.length) return;
+    const k = key(proj, tab);
+    const a = this.agent(proj, tab);
+    if (a.busy || this.queue.get(k)?.length) {
+      this.queue.set(k, [...(this.queue.get(k) ?? []), { id: ++this.queueId, text, images }]);
+      this.announceQueue(proj, tab);
+      if (!a.busy) this.drain(proj, tab);
+      return;
+    }
+    this.deliver(proj, tab, a, text, images);
+  }
+
+  claudeUnqueue(proj: string, tab: string, id: number): void {
+    const k = key(proj, tab);
+    const q = this.queue.get(k);
+    if (!q?.some((m) => m.id === id)) return;
+    this.queue.set(k, q.filter((m) => m.id !== id));
+    this.announceQueue(proj, tab);
+  }
+
+  claudeAnswer(proj: string, tab: string, id: string, answers: Record<string, string>): void {
+    if (!answers || typeof answers !== 'object' || Array.isArray(answers)) throw new Error('answers must be an object');
+    const clean: Record<string, string> = {};
+    for (const [q, a] of Object.entries(answers)) clean[q] = String(a).slice(0, 4000);
+    if (!this.agents.get(key(proj, tab))?.answer(id, clean)) {
+      throw new Error('this question is no longer waiting for an answer');
+    }
+  }
+
+  claudeImage(proj: string, tab: string, seq: number, n: number): ServerMsg {
+    this.tab(proj, tab);
+    return { type: 'claudeImage', proj, tab, seq, n, image: this.store.getImage(proj, tab, seq, n) ?? null };
+  }
+
+  private deliver(proj: string, tab: string, a: ClaudeSession, text: string, images: ImageData[]): void {
+    const e = this.addEvent(proj, tab, {
+      k: 'user',
+      text,
+      images: images.length
+        ? images.map((i) => ({ mime: i.mime, bytes: Math.floor((i.data.length * 3) / 4) }))
+        : undefined,
+    });
+    if (e) images.forEach((img, n) => this.store.putImage(proj, tab, e.seq, n, img));
+    a.send(text, images);
+    this.announce();
+  }
+
+  private queueView(k: string) {
+    return (this.queue.get(k) ?? []).map((m) => ({ id: m.id, text: m.text, images: m.images.length }));
+  }
+
+  private announceQueue(proj: string, tab: string): void {
+    this.broadcast({ type: 'claudeQueue', proj, tab, queued: this.queueView(key(proj, tab)) });
+  }
+
+  /** Sends the next queued message once Claude is free. */
+  private drain(proj: string, tab: string): void {
+    // Deferred: the session that just went idle may be about to close itself.
+    setTimeout(() => {
+      const k = key(proj, tab);
+      const q = this.queue.get(k);
+      if (this.stopping || !q?.length) return;
+      try {
+        const a = this.agent(proj, tab);
+        if (a.busy) return;
+        const [next, ...rest] = q;
+        this.queue.set(k, rest);
+        this.announceQueue(proj, tab);
+        this.deliver(proj, tab, a, next.text, next.images);
+      } catch {
+        this.queue.delete(k); // the tab is gone
+      }
+    }, 0);
+  }
+
+  async claudeInterrupt(proj: string, tab: string): Promise<void> {
+    await this.agents.get(key(proj, tab))?.interrupt();
+  }
+
+  claudePermission(proj: string, tab: string, id: string, decision: 'allow' | 'always' | 'deny'): void {
+    if (decision !== 'allow' && decision !== 'always' && decision !== 'deny') throw new Error('unknown decision');
+    if (!this.agents.get(key(proj, tab))?.decide(id, decision)) {
+      throw new Error('this approval request is no longer waiting');
+    }
+  }
+
+  async claudeMode(proj: string, tab: string, mode: ClaudeMode): Promise<void> {
+    const t = this.tab(proj, tab);
+    if (t.type !== 'claude') throw new Error('not a Claude tab');
+    if (mode !== 'default' && mode !== 'acceptEdits' && mode !== 'plan') throw new Error('unknown mode');
+    await this.saveTab({ ...t, mode });
+    await this.agents.get(key(proj, tab))?.setMode(mode);
+    this.announce();
+  }
+
+  private claudeHistory(proj: string, tab: string, before?: number, limit?: number): ServerMsg {
+    const k = key(proj, tab);
+    const n = Math.max(1, Math.min(1000, limit ?? EVENT_PAGE));
+    const current = this.agents.get(k)?.alive ? this.tools.get(k) : undefined;
+    const events = this.store.listEvents(proj, tab, before ?? Infinity, n).map((e): ClaudeEvent => {
+      if (e.k !== 'tool') return e;
+      // The in-memory copy can be newer than what storage has committed.
+      const fresh = current?.get(e.id);
+      if (fresh) return fresh;
+      // An approval request from a session that no longer exists.
+      return e.perm === 'pending' ? { ...e, perm: 'expired' } : e;
+    });
+    return {
+      type: 'claudeHistory',
+      proj,
+      tab,
+      events,
+      more: events.length > 0 && events[0].seq > 1,
+      before,
+      live: before === undefined ? (this.live.get(k) ?? '') : '',
+      queued: this.queueView(k),
+    };
+  }
+
+  private addEvent(proj: string, tab: string, body: ClaudeEventBody): ClaudeEvent | undefined {
+    const t = this.tabCache.get(key(proj, tab)) ?? this.store.getTab(proj, tab);
+    if (!t) return undefined;
+    const e = { ...body, seq: t.nextSeq, ts: Date.now() } as ClaudeEvent;
+    void this.saveTab({ ...t, nextSeq: t.nextSeq + 1 });
+    this.store.putEvent(proj, tab, e);
+    this.broadcast({ type: 'claudeEvent', proj, tab, event: e });
+    return e;
+  }
+
+  private agent(proj: string, tab: string): ClaudeSession {
+    const k = key(proj, tab);
+    const existing = this.agents.get(k);
+    if (existing?.alive) return existing;
+    const t = this.tab(proj, tab);
+    const tools = new Map<string, ClaudeEvent>();
+    this.tools.set(k, tools);
+    let started = false;
+
+    const patchTool = (id: string, patch: Partial<Extract<ClaudeEventBody, { k: 'tool' }>>) => {
+      const e = tools.get(id);
+      if (!e || e.k !== 'tool') return;
+      const next: ClaudeEvent = { ...e, ...patch };
+      tools.set(id, next);
+      this.store.putEvent(proj, tab, next);
+      this.broadcast({ type: 'claudeEvent', proj, tab, event: next });
+    };
+
+    const cwd = existsSync(t.cwd) && statSync(t.cwd).isDirectory() ? t.cwd : homedir();
+    const created: ClaudeSession = new ClaudeSession(cwd, t.sessionId, t.mode ?? 'default', {
+      event: (body) => {
+        if (body.k === 'tool') {
+          if (tools.has(body.id)) return; // already created from its approval request
+          const e = this.addEvent(proj, tab, body);
+          if (e) tools.set(body.id, e);
+          return;
+        }
+        if (body.k === 'text' && !body.parent) this.live.delete(k);
+        this.addEvent(proj, tab, body);
+      },
+      delta: (text) => {
+        this.live.set(k, (this.live.get(k) ?? '') + text);
+        this.broadcast({ type: 'claudeDelta', proj, tab, text });
+      },
+      toolResult: (id, result, isError) => patchTool(id, { result, isError: isError || undefined }),
+      permission: (ask) => {
+        if (!tools.has(ask.id)) {
+          const e = this.addEvent(proj, tab, { k: 'tool', id: ask.id, name: ask.tool, input: ask.input });
+          if (e) tools.set(ask.id, e);
+        }
+        patchTool(ask.id, { perm: 'pending', permTitle: ask.title, permAlways: ask.always });
+      },
+      permissionDone: (id, decision, answers) => patchTool(id, { perm: decision, ...(answers ? { answers } : {}) }),
+      started: ({ sessionId, model }) => {
+        started = true;
+        const cur = this.tabCache.get(k) ?? this.store.getTab(proj, tab);
+        if (!cur || (cur.sessionId === sessionId && cur.model === model)) return;
+        void this.saveTab({ ...cur, sessionId, model });
+        this.announce();
+      },
+      idle: () => {
+        this.live.delete(k);
+        this.announce();
+        this.drain(proj, tab);
+      },
+      closed: (error) => {
+        if (this.agents.get(k) === created) this.agents.delete(k);
+        this.live.delete(k);
+        const cur = this.tabCache.get(k) ?? this.store.getTab(proj, tab);
+        // A session that only ever failed to sign in holds nothing worth resuming.
+        if (created.authFailed && !t.sessionId && cur?.sessionId) void this.saveTab({ ...cur, sessionId: undefined });
+        if (error && cur) {
+          if (!started && cur.sessionId) {
+            // The saved session could not be resumed (for example it was made on another machine).
+            void this.saveTab({ ...cur, sessionId: undefined });
+            this.addEvent(proj, tab, {
+              k: 'error',
+              text: `${error}\nThe earlier session could not be resumed; your next message starts a new one.`,
+            });
+          } else this.addEvent(proj, tab, { k: 'error', text: error });
+        }
+        this.announce();
+        this.drain(proj, tab);
+      },
+    });
+    this.agents.set(k, created);
+    return created;
+  }
+}

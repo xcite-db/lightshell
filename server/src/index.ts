@@ -1,0 +1,313 @@
+// lightshell server: serves the web client and speaks the WebSocket protocol.
+//
+//   node dist/index.js [--port 7433] [--host 127.0.0.1 | --lan] [--data <dir>]
+//                      [--cert <file> --key <file> [--https-port 7443]] [--trust <networks>]
+//   node dist/index.js --set-password | --clear-password      (then exits)
+//
+// The server binds to localhost unless told otherwise (--lan listens on every
+// network interface), and every WebSocket must present the access token or the
+// owner's password before it can do anything. Plain HTTP is answered only for
+// this computer and the networks it is directly on; from anywhere else the
+// connection has to arrive over HTTPS (or through an SSH tunnel, which arrives
+// as this computer).
+
+import { createReadStream, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
+import type { Duplex } from 'node:stream';
+import { homedir, networkInterfaces } from 'node:os';
+import { dirname, extname, join, normalize, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { WebSocketServer, type WebSocket } from 'ws';
+import { Auth, readNewPassword } from './auth.js';
+import { serveFile } from './files.js';
+import { Manager } from './manager.js';
+import { isNearby, parseTrusted } from './net.js';
+import type { ClientMsg, ServerMsg } from './protocol.js';
+import { detectShell } from './shell.js';
+import { LmdbStore } from './store.js';
+
+const VERSION = '0.1.0';
+
+function arg(name: string, fallback: string): string {
+  const i = process.argv.indexOf(`--${name}`);
+  return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : fallback;
+}
+
+const port = Number(arg('port', process.env.LIGHTSHELL_PORT ?? '7433'));
+const flag = (name: string) => process.argv.includes(`--${name}`);
+const host = flag('lan') ? '0.0.0.0' : arg('host', process.env.LIGHTSHELL_HOST ?? '127.0.0.1');
+const dataDir = resolve(arg('data', process.env.LIGHTSHELL_DATA ?? join(homedir(), '.lightshell', 'data')));
+const certFile = arg('cert', process.env.LIGHTSHELL_CERT ?? '');
+const keyFile = arg('key', process.env.LIGHTSHELL_KEY ?? '');
+const httpsPort = Number(arg('https-port', process.env.LIGHTSHELL_HTTPS_PORT ?? '7443'));
+let trusted: ReturnType<typeof parseTrusted>;
+let tls: { cert: Buffer; key: Buffer } | undefined;
+try {
+  trusted = parseTrusted(arg('trust', process.env.LIGHTSHELL_TRUST ?? ''));
+  if (!certFile !== !keyFile) throw new Error('--cert and --key must be given together');
+  if (certFile) tls = { cert: readFileSync(certFile), key: readFileSync(keyFile) };
+} catch (err) {
+  console.error(`lightshell: ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(2);
+}
+const webDir = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'web', 'dist');
+
+mkdirSync(dataDir, { recursive: true });
+const store = new LmdbStore(dataDir);
+
+const auth = await Auth.open(store);
+
+if (flag('set-password') || flag('clear-password')) {
+  let failed = false;
+  try {
+    await auth.setPassword(flag('clear-password') ? null : await readNewPassword());
+    console.log(flag('clear-password') ? 'The password is removed.' : 'The password is set.');
+    console.log('Browsers that were signed in have to sign in again. Restart the server if it is running.');
+  } catch (err) {
+    failed = true;
+    console.error(`Nothing was changed: ${err instanceof Error ? err.message : String(err)}.`);
+  }
+  await store.close();
+  process.exit(failed ? 1 : 0);
+}
+
+const clients = new Set<WebSocket>();
+const send = (ws: WebSocket, msg: ServerMsg) => {
+  if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(msg));
+};
+const broadcast = (msg: ServerMsg) => {
+  const text = JSON.stringify(msg);
+  for (const ws of clients) if (ws.readyState === ws.OPEN) ws.send(text);
+};
+
+const shell = detectShell();
+const manager = new Manager(store, shell, broadcast);
+
+const MIME: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.json': 'application/json',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+};
+
+function serveStatic(req: IncomingMessage, res: ServerResponse): void {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.writeHead(405).end();
+    return;
+  }
+  let path: string;
+  try {
+    path = decodeURIComponent(new URL(req.url ?? '/', 'http://x').pathname);
+  } catch {
+    res.writeHead(400).end();
+    return;
+  }
+  if (path === '/') path = '/index.html';
+  const file = normalize(join(webDir, path));
+  if (!file.startsWith(webDir + sep) || !existsSync(file) || !statSync(file).isFile()) {
+    if (!existsSync(join(webDir, 'index.html'))) {
+      res.writeHead(503, { 'content-type': 'text/plain' });
+      res.end('The web client is not built yet. Run: npm run build\n');
+      return;
+    }
+    res.writeHead(404, { 'content-type': 'text/plain' }).end('Not found\n');
+    return;
+  }
+  res.writeHead(200, {
+    'content-type': MIME[extname(file)] ?? 'application/octet-stream',
+    'cache-control': path.startsWith('/assets/') ? 'public, max-age=31536000, immutable' : 'no-cache',
+    'x-content-type-options': 'nosniff',
+  });
+  if (req.method === 'HEAD') res.end();
+  else createReadStream(file).pipe(res);
+}
+
+const TOO_FAR =
+  'lightshell answers plain HTTP only on its own network.\n' +
+  'From elsewhere, use its HTTPS address, or an SSH tunnel:\n' +
+  `  ssh -L ${port}:localhost:${port} you@this-server   then open http://localhost:${port}/\n`;
+
+/** Plain HTTP is for nearby clients only; HTTPS is for anyone. */
+const allowed = (req: IncomingMessage, secure: boolean) => secure || isNearby(req.socket.remoteAddress, trusted);
+
+const onRequest = (secure: boolean) => (req: IncomingMessage, res: ServerResponse) => {
+  if (!allowed(req, secure)) res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' }).end(TOO_FAR);
+  else if (req.url?.startsWith('/fs/')) serveFile(req, res);
+  else serveStatic(req, res);
+};
+const wss = new WebSocketServer({ noServer: true, maxPayload: 48 * 1024 * 1024 });
+const onUpgrade = (secure: boolean) => (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+  const path = (req.url ?? '').split('?')[0];
+  if (path !== '/ws' || !allowed(req, secure)) {
+    socket.end(`HTTP/1.1 ${path === '/ws' ? '403 Forbidden' : '404 Not Found'}\r\nConnection: close\r\n\r\n`);
+    return;
+  }
+  wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+};
+
+const http = createServer(onRequest(false));
+http.on('upgrade', onUpgrade(false));
+const https = tls ? createHttpsServer(tls, onRequest(true)) : undefined;
+https?.on('upgrade', onUpgrade(true));
+
+async function handle(ws: WebSocket, m: ClientMsg): Promise<void> {
+  switch (m.type) {
+    case 'createProject':
+      return manager.createProject(String(m.name ?? ''), m.root);
+    case 'renameProject':
+      return manager.renameProject(m.proj, String(m.name ?? ''));
+    case 'deleteProject':
+      return manager.deleteProject(m.proj);
+    case 'createTab':
+      await manager.createTab(m.proj, m.title, m.kind);
+      return;
+    case 'renameTab':
+      return manager.renameTab(m.proj, m.tab, String(m.title ?? ''));
+    case 'closeTab':
+      return manager.closeTab(m.proj, m.tab);
+    case 'openTab':
+      return send(ws, manager.history(m.proj, m.tab, m.before, m.limit));
+    case 'run':
+      return manager.run(m.proj, m.tab, String(m.text ?? ''));
+    case 'input':
+      return manager.input(m.proj, m.tab, String(m.data ?? ''));
+    case 'interrupt':
+      return manager.interrupt(m.proj, m.tab);
+    case 'resize':
+      return manager.resize(m.proj, m.tab, Number(m.cols), Number(m.rows));
+    case 'claudeSend':
+      return manager.claudeSend(m.proj, m.tab, String(m.text ?? ''), m.images ?? []);
+    case 'claudeUnqueue':
+      return manager.claudeUnqueue(m.proj, m.tab, Number(m.id));
+    case 'claudeAnswer':
+      return manager.claudeAnswer(m.proj, m.tab, String(m.id), m.answers);
+    case 'claudeImage':
+      return send(ws, manager.claudeImage(m.proj, m.tab, Number(m.seq), Number(m.n)));
+    case 'claudeInterrupt':
+      return manager.claudeInterrupt(m.proj, m.tab);
+    case 'claudePermission':
+      return manager.claudePermission(m.proj, m.tab, String(m.id), m.decision);
+    case 'claudeMode':
+      return manager.claudeMode(m.proj, m.tab, m.mode);
+    case 'fsList':
+      return send(ws, await manager.fsList(m.proj, m.tab, m.path === undefined ? undefined : String(m.path)));
+    case 'fsReveal':
+      for (const out of await manager.fsReveal(m.proj, String(m.path ?? ''), m.base, m.from, m.command)) send(ws, out);
+      return;
+    case 'fsWrite':
+      return send(
+        ws,
+        await manager.fsWrite(m.proj, m.tab, String(m.path), String(m.text ?? ''), m.mtime === undefined ? undefined : Number(m.mtime)),
+      );
+    case 'fsOpen':
+      return send(ws, await manager.fsOpen(m.proj, m.tab, m.path === null ? null : String(m.path)));
+    default:
+      throw new Error('unknown message type');
+  }
+}
+
+wss.on('connection', (ws) => {
+  let authed = false;
+  let checking = false;
+  const deadline = setTimeout(() => {
+    if (!authed) ws.close(4401, 'auth timeout');
+  }, 10_000);
+
+  ws.on('message', (raw) => {
+    let m: ClientMsg;
+    try {
+      m = JSON.parse(raw.toString());
+    } catch {
+      return send(ws, { type: 'error', message: 'malformed message' });
+    }
+    if (!authed) {
+      if (checking) return;
+      checking = true;
+      void auth
+        .check(m.type === 'auth' ? m : {})
+        .catch((): { ok: false; message: string } => ({ ok: false, message: 'Sign-in failed on the server.' }))
+        .then((result) => {
+          checking = false;
+          if (!result.ok) {
+            send(ws, { type: 'authFailed', message: result.message });
+            ws.close(4401, 'not signed in');
+            return;
+          }
+          authed = true;
+          clearTimeout(deadline);
+          clients.add(ws);
+          send(ws, {
+            type: 'authOk',
+            info: { platform: process.platform, home: homedir(), shell: shell.path, version: VERSION },
+            // Lets the browser stay signed in without keeping the password.
+            token: result.byPassword ? auth.token : undefined,
+          });
+          send(ws, { type: 'projects', projects: manager.projectsView() });
+        });
+      return;
+    }
+    handle(ws, m).catch((err: unknown) => {
+      send(ws, { type: 'error', message: err instanceof Error ? err.message : String(err) });
+    });
+  });
+
+  ws.on('close', () => {
+    clearTimeout(deadline);
+    clients.delete(ws);
+  });
+  ws.on('error', () => ws.close());
+});
+
+let stopping = false;
+async function stop(): Promise<void> {
+  if (stopping) return;
+  stopping = true;
+  for (const ws of clients) ws.close(1001, 'server stopping');
+  http.close();
+  https?.close();
+  await manager.shutdown();
+  await store.close();
+  process.exit(0);
+}
+process.on('SIGINT', () => void stop());
+process.on('SIGTERM', () => void stop());
+// Lets a parent process (the smoke test) ask for a clean stop on any platform.
+process.on('message', (m) => {
+  if (m === 'stop') void stop();
+});
+
+http.listen(port, host, () => {
+  const everywhere = host === '0.0.0.0' || host === '::';
+  const local = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+  console.log(`lightshell ${VERSION}`);
+  console.log(`  data:  ${dataDir}`);
+  console.log(`  shell: ${shell.path}`);
+  console.log(`  open:  http://${everywhere ? 'localhost' : host}:${port}/#token=${auth.token}`);
+  if (!local) {
+    const addresses = everywhere
+      ? Object.values(networkInterfaces())
+          .flat()
+          .filter((a) => a && !a.internal && a.family === 'IPv4')
+          .map((a) => a!.address)
+      : [host];
+    for (const a of addresses) console.log(`  from another computer:  http://${a}:${port}/`);
+    console.log(
+      auth.hasPassword
+        ? '  Sign in there with your password.'
+        : '  No password is set, so other computers need the access token above. Set one with --set-password.',
+    );
+    for (const a of https ? addresses : []) console.log(`  from anywhere (HTTPS):  https://${a}:${httpsPort}/`);
+    console.log(
+      https
+        ? '  Plain HTTP is answered only on this network; from elsewhere use the HTTPS address or an SSH tunnel.'
+        : '  Plain HTTP is answered only on this network. From elsewhere use an SSH tunnel, or add HTTPS with --cert and --key.',
+    );
+  }
+  if (https) https.listen(httpsPort, host, () => process.send?.('ready'));
+  else process.send?.('ready');
+});

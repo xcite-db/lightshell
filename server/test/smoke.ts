@@ -1,0 +1,462 @@
+// End-to-end smoke test: starts a real server on a temporary data directory,
+// drives it over WebSocket, restarts it and checks that everything is still there.
+//
+//   npm test
+
+import { execFileSync, fork, type ChildProcess } from 'node:child_process';
+import { get as httpsGet } from 'node:https';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { WebSocket } from 'ws';
+import { isNearby, parseTrusted } from '../src/net.js';
+import type { ClientMsg, CommandRec, ProjectView, ServerMsg } from '../src/protocol.js';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const dataDir = mkdtempSync(join(tmpdir(), 'lightshell-test-'));
+const port = 17433 + Math.floor(Math.random() * 500);
+const isPowerShell = /powershell|pwsh/i.test(process.env.LIGHTSHELL_SHELL ?? '');
+
+let failures = 0;
+function check(name: string, ok: boolean, detail?: unknown): void {
+  console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}${ok || detail === undefined ? '' : `\n     ${JSON.stringify(detail)}`}`);
+  if (!ok) failures++;
+}
+
+interface Server {
+  proc: ChildProcess;
+  token: string;
+}
+
+function startServer(extra: string[] = []): Promise<Server> {
+  return new Promise((resolve, reject) => {
+    const proc = fork(join(here, '..', 'src', 'index.ts'), ['--port', String(port), '--data', dataDir, ...extra], {
+      execArgv: ['--import', 'tsx'],
+      stdio: ['ignore', 'pipe', 'inherit', 'ipc'],
+    });
+    let out = '';
+    proc.stdout!.on('data', (d) => (out += d));
+    proc.on('message', (m) => {
+      if (m !== 'ready') return;
+      // stdout may trail the IPC message slightly.
+      setTimeout(() => {
+        const token = /#token=(\S+)/.exec(out)?.[1];
+        if (token) resolve({ proc, token });
+        else reject(new Error(`no token in server output:\n${out}`));
+      }, 100);
+    });
+    proc.on('error', reject);
+    proc.on('exit', (code) => reject(new Error(`server exited early (${code})`)));
+  });
+}
+
+function stopServer(s: Server): Promise<void> {
+  return new Promise((resolve) => {
+    s.proc.removeAllListeners('exit');
+    s.proc.on('exit', () => resolve());
+    s.proc.send('stop');
+  });
+}
+
+class Client {
+  projects: ProjectView[] = [];
+  private ws!: WebSocket;
+  private waiters: { test: (m: ServerMsg) => boolean; resolve: (m: ServerMsg) => void }[] = [];
+  /** Live output keyed by sequence number, for the tab named in watch. */
+  output = new Map<number, string>();
+  watch = '';
+
+  async connect(token: string): Promise<void> {
+    this.ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    await new Promise((res, rej) => {
+      this.ws.once('open', res);
+      this.ws.once('error', rej);
+    });
+    this.ws.on('message', (raw) => {
+      const m = JSON.parse(raw.toString()) as ServerMsg;
+      if (m.type === 'projects') this.projects = m.projects;
+      if (m.type === 'output' && m.tab === this.watch) this.output.set(m.seq, (this.output.get(m.seq) ?? '') + m.data);
+      if (m.type === 'error') console.log(`     server error: ${m.message}`);
+      this.waiters = this.waiters.filter((w) => {
+        if (!w.test(m)) return true;
+        w.resolve(m);
+        return false;
+      });
+    });
+    this.send({ type: 'auth', token });
+    await this.wait((m) => m.type === 'projects');
+  }
+
+  send(m: ClientMsg): void {
+    this.ws.send(JSON.stringify(m));
+  }
+
+  wait<T extends ServerMsg = ServerMsg>(test: (m: ServerMsg) => boolean, ms = 30_000): Promise<T> {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('timed out waiting for a server message')), ms);
+      this.waiters.push({
+        test,
+        resolve: (m) => {
+          clearTimeout(timer);
+          resolve(m as T);
+        },
+      });
+    });
+  }
+
+  async run(proj: string, tab: string, text: string): Promise<{ cmd: CommandRec; out: string }> {
+    const done = this.wait<Extract<ServerMsg, { type: 'cmdEnd' }>>(
+      (m) => m.type === 'cmdEnd' && m.tab === tab,
+    );
+    // The server announces the project list right after every command end.
+    const settled = this.wait((m) => m.type === 'projects');
+    if (this.watch !== tab) {
+      this.watch = tab;
+      this.output.clear();
+    }
+    this.send({ type: 'run', proj, tab, text });
+    const { cmd } = await done;
+    await settled.then(() => this.wait((m) => m.type === 'projects', 2000)).catch(() => undefined);
+    return { cmd, out: clean(this.output.get(cmd.seq) ?? '') };
+  }
+
+  close(): void {
+    this.ws.close();
+  }
+}
+
+/** Strips terminal escape sequences and normalises line ends. */
+function clean(s: string): string {
+  return s
+    .replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, '')
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\r/g, '')
+    .trim();
+}
+
+async function main(): Promise<void> {
+  let server = await startServer();
+  let c = new Client();
+
+  // A wrong token is rejected.
+  const bad = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+  await new Promise((res) => bad.once('open', res));
+  const closed = new Promise<number>((res) => bad.once('close', (code) => res(code)));
+  bad.send(JSON.stringify({ type: 'auth', token: 'wrong' }));
+  check('wrong token is refused', (await closed) === 4401);
+
+  await c.connect(server.token);
+  check('starts with no projects', c.projects.length === 0);
+
+  c.send({ type: 'createProject', name: 'demo', root: dataDir });
+  await c.wait((m) => m.type === 'projects' && m.projects.length === 1 && m.projects[0].tabs.length === 1);
+  const proj = c.projects[0].id;
+  const tab1 = c.projects[0].tabs[0].id;
+  check('project created with one tab', c.projects[0].name === 'demo');
+
+  c.send({ type: 'openTab', proj, tab: tab1 });
+  await c.wait((m) => m.type === 'history');
+  c.watch = tab1;
+
+  const echo = await c.run(proj, tab1, 'echo hello-lightshell');
+  check('echo output', echo.out === 'hello-lightshell', echo.out);
+  check('echo exit code 0', echo.cmd.exit === 0, echo.cmd);
+
+  if (isPowerShell) {
+    const v = await c.run(proj, tab1, '$lsvar = "kept"');
+    check('assignment prints nothing', v.out === '', v.out);
+    const v2 = await c.run(proj, tab1, 'Write-Output "v=$lsvar"');
+    check('variables persist between commands', v2.out === 'v=kept', v2.out);
+    const fail = await c.run(proj, tab1, 'cmd /c exit 3');
+    check('exit code is captured', fail.cmd.exit === 3, fail.cmd);
+    const multi = await c.run(proj, tab1, 'foreach ($i in 1..3) {\n  Write-Output "n$i"\n}');
+    check('multi-line command', multi.out === 'n1\nn2\nn3', multi.out);
+  } else {
+    const v = await c.run(proj, tab1, 'export LSVAR=kept; lsfn() { echo "fn:$1"; }; alias lsal="echo aliased"');
+    check('export prints nothing', v.out === '', v.out);
+    const v2 = await c.run(proj, tab1, 'echo "v=$LSVAR"; lsfn x');
+    check('variables and functions persist', v2.out === 'v=kept\nfn:x', v2.out);
+    const al = await c.run(proj, tab1, 'lsal');
+    check('aliases work', al.out === 'aliased', al.out);
+    const fail = await c.run(proj, tab1, '(exit 3)');
+    check('exit code is captured', fail.cmd.exit === 3, fail.cmd);
+    const prev = await c.run(proj, tab1, 'echo "prev=$?"');
+    check('$? of the previous command is visible', prev.out === 'prev=3', prev.out);
+    const multi = await c.run(proj, tab1, 'for i in 1 2 3; do\n  echo "n$i"\ndone');
+    check('multi-line command', multi.out === 'n1\nn2\nn3', multi.out);
+    const syn = await c.run(proj, tab1, 'if then fi (');
+    check('syntax error is reported, shell survives', /syntax error/.test(syn.out) && syn.cmd.exit !== 0, syn);
+    const tty = await c.run(proj, tab1, '[ -t 1 ] && echo tty || echo notty');
+    check('stdout is a terminal', tty.out === 'tty', tty.out);
+    const color = await c.run(proj, tab1, "printf '\\033[31mred\\033[0m\\n'");
+    check('colours pass through', (c.output.get(color.cmd.seq) ?? '').includes('\x1b[31m'), c.output.get(color.cmd.seq));
+  }
+
+  // Keyboard input reaches a running command.
+  const readCmd = isPowerShell ? '$l = Read-Host; Write-Output "got:$l"' : 'read l; echo "got:$l"';
+  const started = c.wait((m) => m.type === 'cmdStart');
+  const readDone = c.wait<Extract<ServerMsg, { type: 'cmdEnd' }>>((m) => m.type === 'cmdEnd');
+  c.send({ type: 'run', proj, tab: tab1, text: readCmd });
+  await started;
+  await new Promise((r) => setTimeout(r, 800));
+  c.send({ type: 'input', proj, tab: tab1, data: 'typed\r' });
+  const readEnd = await readDone;
+  check('stdin reaches the command', clean(c.output.get(readEnd.cmd.seq) ?? '').includes('got:typed'), c.output.get(readEnd.cmd.seq));
+
+  // Ctrl+C stops a running command.
+  const sleepStart = c.wait((m) => m.type === 'cmdStart');
+  const sleepDone = c.wait<Extract<ServerMsg, { type: 'cmdEnd' }>>((m) => m.type === 'cmdEnd');
+  c.send({ type: 'run', proj, tab: tab1, text: isPowerShell ? 'Start-Sleep 60' : 'sleep 60' });
+  await sleepStart;
+  await new Promise((r) => setTimeout(r, 800));
+  const t0 = Date.now();
+  c.send({ type: 'interrupt', proj, tab: tab1 });
+  await sleepDone;
+  check('interrupt stops the command', Date.now() - t0 < 5000);
+
+  // cd is remembered.
+  const sub = isPowerShell ? 'New-Item -ItemType Directory sub | Out-Null; Set-Location sub' : 'mkdir sub && cd sub';
+  await c.run(proj, tab1, sub);
+  const cwdNow = c.projects[0].tabs[0].cwd;
+  check('cwd follows cd', /sub$/.test(cwdNow), cwdNow);
+
+  // A second tab is independent.
+  c.send({ type: 'createTab', proj, title: 'second' });
+  await c.wait((m) => m.type === 'projects' && m.projects[0].tabs.length === 2);
+  const tab2 = c.projects[0].tabs[1].id;
+  const other = await c.run(proj, tab2, isPowerShell ? 'Write-Output "v=$lsvar"' : 'echo "v=$LSVAR"');
+  check('tabs have separate shells', other.out === 'v=', other.out);
+
+  // A command still running when the server stops.
+  const longStart = c.wait((m) => m.type === 'cmdStart');
+  c.send({ type: 'run', proj, tab: tab2, text: isPowerShell ? 'Write-Output before; Start-Sleep 60' : 'echo before; sleep 60' });
+  await longStart;
+  await new Promise((r) => setTimeout(r, 1000));
+
+  c.close();
+  await stopServer(server);
+
+  // ---- a password is set while the server is down ----
+  const setPassword = (password: string) =>
+    new Promise<number | null>((res) => {
+      const p = fork(join(here, '..', 'src', 'index.ts'), ['--data', dataDir, '--set-password'], {
+        execArgv: ['--import', 'tsx'],
+        stdio: 'ignore',
+        env: { ...process.env, LIGHTSHELL_PASSWORD: password },
+      });
+      p.on('exit', res);
+    });
+  check('a short password is refused', (await setPassword('short')) === 1);
+  check('a password can be set', (await setPassword('correct horse battery')) === 0);
+  const oldToken = server.token;
+
+  // ---- which clients may use plain HTTP ----
+  const nics = {
+    lo: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', mac: '', internal: true, cidr: '127.0.0.1/8' }],
+    eth0: [
+      { address: '192.168.86.26', netmask: '255.255.255.0', family: 'IPv4', mac: '', internal: false, cidr: '192.168.86.26/24' },
+      { address: 'fe80::1', netmask: 'ffff:ffff:ffff:ffff::', family: 'IPv6', mac: '', internal: false, cidr: 'fe80::1/64', scopeid: 2 },
+    ],
+    vpn: [{ address: '100.101.102.103', netmask: '255.255.255.255', family: 'IPv4', mac: '', internal: false, cidr: '100.101.102.103/32' }],
+  } as Parameters<typeof isNearby>[2];
+  const near = (a: string, trust = '') => isNearby(a, parseTrusted(trust), nics);
+  check(
+    'this computer and its own network count as nearby',
+    near('127.0.0.1') && near('::1') && near('::ffff:127.0.0.1') && near('192.168.86.77') && near('::ffff:192.168.86.77') && near('fe80::abcd%eth0') && near('100.101.102.103'),
+  );
+  check(
+    'other networks do not, private ranges included',
+    !near('8.8.8.8') && !near('192.168.87.5') && !near('10.0.0.5') && !near('100.101.102.104') && !near('2001:db8::1') && !near(''),
+  );
+  check('a trusted network counts as nearby', near('100.101.102.104', '100.64.0.0/10') && near('10.0.0.5', '8.8.4.4, 10.0.0.0/8') && !near('8.8.8.8', '100.64.0.0/10'));
+
+  // ---- restart, with HTTPS when a certificate can be made ----
+  const certDir = mkdtempSync(join(tmpdir(), 'lightshell-cert-'));
+  const cert = join(certDir, 'cert.pem');
+  const certKey = join(certDir, 'key.pem');
+  let haveCert = true;
+  try {
+    execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=localhost', '-keyout', certKey, '-out', cert], {
+      stdio: 'ignore',
+      env: { ...process.env, MSYS_NO_PATHCONV: '1' },
+    });
+  } catch {
+    haveCert = false;
+    console.log('skip the HTTPS checks: openssl is not available to make a test certificate');
+  }
+  server = await startServer(haveCert ? ['--cert', cert, '--key', certKey, '--https-port', String(port + 1)] : []);
+  if (haveCert) {
+    const page = await new Promise<number>((res, rej) => {
+      httpsGet({ host: '127.0.0.1', port: port + 1, path: '/', rejectUnauthorized: false }, (r) => {
+        r.resume();
+        res(r.statusCode ?? 0);
+      }).on('error', rej);
+    });
+    const secure = new WebSocket(`wss://127.0.0.1:${port + 1}/ws`, { rejectUnauthorized: false });
+    await new Promise((res, rej) => {
+      secure.once('open', res);
+      secure.once('error', rej);
+    });
+    const hello = new Promise<ServerMsg>((res) => secure.once('message', (raw) => res(JSON.parse(raw.toString()) as ServerMsg)));
+    secure.send(JSON.stringify({ type: 'auth', token: server.token }));
+    check('HTTPS serves the client and accepts sign-in', page === 200 && (await hello).type === 'authOk', page);
+    secure.close();
+  }
+  rmSync(certDir, { recursive: true, force: true });
+  const signIn = async (m: ClientMsg) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    await new Promise((res) => ws.once('open', res));
+    const answer = new Promise<ServerMsg>((res) => ws.once('message', (raw) => res(JSON.parse(raw.toString()) as ServerMsg)));
+    ws.send(JSON.stringify(m));
+    const got = await answer;
+    ws.close();
+    return got;
+  };
+  check('setting a password replaces the access token', server.token !== oldToken && (await signIn({ type: 'auth', token: oldToken })).type === 'authFailed');
+  const wrong = await signIn({ type: 'auth', password: 'not the password' });
+  check('a wrong password is refused', wrong.type === 'authFailed' && /Wrong password/.test(wrong.message ?? ''), wrong);
+  const right = await signIn({ type: 'auth', password: 'correct horse battery' });
+  check('the password signs in and returns the token', right.type === 'authOk' && right.token === server.token, right.type);
+  check('the token also works in the sign-in box', (await signIn({ type: 'auth', password: server.token })).type === 'authOk');
+  const tries = await Promise.all([1, 2, 3, 4, 5].map((n) => signIn({ type: 'auth', password: `guess ${n}` })));
+  check('wrong guesses are all refused', tries.every((t) => t.type === 'authFailed'));
+  const locked = await signIn({ type: 'auth', password: 'correct horse battery' });
+  check('repeated wrong passwords pause password sign-in', locked.type === 'authFailed' && /Too many/.test(locked.message ?? ''), locked);
+  c = new Client();
+  await c.connect(server.token);
+  check('the token still signs in during the pause', c.projects.length === 1);
+  check('project and tabs survive a restart', c.projects.length === 1 && c.projects[0].tabs.length === 2, c.projects);
+  check('tab order and titles survive', c.projects[0].tabs[1]?.title === 'second');
+  check('cwd survives', /sub$/.test(c.projects[0].tabs[0].cwd), c.projects[0].tabs[0].cwd);
+
+  const hist = c.wait<Extract<ServerMsg, { type: 'history' }>>((m) => m.type === 'history' && m.tab === tab1);
+  c.send({ type: 'openTab', proj, tab: tab1 });
+  const h = await hist;
+  check('history survives', h.commands[0]?.text === 'echo hello-lightshell' && clean(h.commands[0].output) === 'hello-lightshell', h.commands[0]);
+  check('history has every command', h.commands.length === c.projects[0].tabs[0].nextSeq - 1, h.commands.length);
+
+  const hist2 = c.wait<Extract<ServerMsg, { type: 'history' }>>((m) => m.type === 'history' && m.tab === tab2);
+  c.send({ type: 'openTab', proj, tab: tab2 });
+  const h2 = await hist2;
+  const cut = h2.commands.at(-1);
+  check('interrupted command is marked, output kept', cut?.interrupted === true && clean(cut.output).includes('before'), cut);
+
+  const pwd = await c.run(proj, tab1, isPowerShell ? '(Get-Location).Path' : 'pwd');
+  check('respawned shell starts in the saved directory', /sub$/.test(pwd.out), pwd.out);
+
+  const page = c.wait<Extract<ServerMsg, { type: 'history' }>>((m) => m.type === 'history' && m.before === 3);
+  c.send({ type: 'openTab', proj, tab: tab1, before: 3, limit: 10 });
+  const older = await page;
+  check('paging returns older commands', older.commands.map((x) => x.seq).join() === '1,2', older.commands.map((x) => x.seq));
+
+  // ---- Files tab: listing, preview description, file bytes over HTTP ----
+  const filesDir = mkdtempSync(join(tmpdir(), 'lightshell-files-'));
+  mkdirSync(join(filesDir, 'inner'));
+  writeFileSync(join(filesDir, 'b.txt'), 'hello file browser');
+  writeFileSync(join(filesDir, 'a.md'), '# title');
+  writeFileSync(join(filesDir, 'blob.dat'), Buffer.from([0, 1, 2, 3]));
+  c.send({ type: 'createTab', proj, kind: 'files' });
+  await c.wait((m) => m.type === 'projects' && m.projects[0].tabs.length === 3);
+  const ftab = c.projects[0].tabs[2].id;
+  type ListMsg = Extract<ServerMsg, { type: 'fsList' }>;
+  type FileMsg = Extract<ServerMsg, { type: 'fsFile' }>;
+  let listed = c.wait<ListMsg>((m) => m.type === 'fsList');
+  c.send({ type: 'fsList', proj, tab: ftab, path: filesDir });
+  const list = await listed;
+  check('folder listed, folders first', list.entries.map((e) => e.name).join() === 'inner,a.md,b.txt,blob.dat', list);
+  check('listing has sizes and a parent', list.entries[2].size === 18 && !!list.parent, list);
+  await c.wait((m) => m.type === 'projects' && m.projects[0].tabs[2].cwd === list.path, 3000).catch(() => undefined);
+  check('tab remembers its folder', c.projects[0].tabs[2].cwd === list.path, c.projects[0].tabs[2]);
+
+  listed = c.wait<ListMsg>((m) => m.type === 'fsList');
+  c.send({ type: 'fsList', proj, tab: ftab, path: join(filesDir, 'missing') });
+  check('missing folder reports an error', !!(await listed).error);
+
+  const describe = async (name: string) => {
+    const got = c.wait<FileMsg>((m) => m.type === 'fsFile');
+    c.send({ type: 'fsOpen', proj, tab: ftab, path: join(filesDir, name) });
+    return (await got).file;
+  };
+  const md = await describe('a.md');
+  const bin = await describe('blob.dat');
+  const txt = await describe('b.txt');
+  check('file kinds detected', md?.kind === 'markdown' && bin?.kind === 'binary' && txt?.kind === 'text', [md, bin, txt]);
+  const base = `http://127.0.0.1:${port}`;
+  const whole = await fetch(base + txt!.url);
+  check('file served over HTTP', whole.status === 200 && (await whole.text()) === 'hello file browser');
+  check('served files are sandboxed', /sandbox/.test(whole.headers.get('content-security-policy') ?? ''));
+  const part = await fetch(base + txt!.url, { headers: { Range: 'bytes=6-9' } });
+  check('range requests work', part.status === 206 && (await part.text()) === 'file', part.status);
+  const ticketBase = base + txt!.url.slice(0, txt!.url.lastIndexOf('/'));
+  const outside = await fetch(`${ticketBase}/..%2f..%2fb.txt`);
+  const guessed = await fetch(`${base}/fs/not-a-ticket/b.txt`);
+  check('paths outside the folder and unknown tickets are refused', outside.status === 404 && guessed.status === 404, [outside.status, guessed.status]);
+
+  // ---- Files tab: saving text ----
+  type SavedMsg = Extract<ServerMsg, { type: 'fsSaved' }>;
+  const save = async (text: string, mtime?: number) => {
+    const got = c.wait<SavedMsg>((m) => m.type === 'fsSaved');
+    c.send({ type: 'fsWrite', proj, tab: ftab, path: join(filesDir, 'b.txt'), text, mtime });
+    return got;
+  };
+  const saved = await save('edited\r\ntext', txt!.mtime);
+  check('text file saved', saved.file?.size === 12 && readFileSync(join(filesDir, 'b.txt'), 'utf8') === 'edited\r\ntext', saved);
+  const stale = await save('lost', txt!.mtime - 5000);
+  check('a file changed on disk is not overwritten', !!stale.conflict && !stale.file && readFileSync(join(filesDir, 'b.txt'), 'utf8').startsWith('edited'), stale);
+  const forced = await save('forced');
+  check('saving without a version check overwrites', !!forced.file && readFileSync(join(filesDir, 'b.txt'), 'utf8') === 'forced', forced);
+
+  // ---- Opening a path that appeared in another tab ----
+  type RevealedMsg = Extract<ServerMsg, { type: 'fsRevealed' }>;
+  writeFileSync(join(filesDir, 'inner', 'deep.txt'), 'deep');
+  const reveal = async (path: string, extra: { base?: string; command?: string; folder?: boolean } = {}) => {
+    const file = extra.folder ? undefined : c.wait<FileMsg>((m) => m.type === 'fsFile');
+    const folder = c.wait<ListMsg>((m) => m.type === 'fsList');
+    const done = c.wait<RevealedMsg>((m) => m.type === 'fsRevealed');
+    c.send({ type: 'fsReveal', proj, path, base: extra.base, command: extra.command });
+    return { folder: await folder, tab: (await done).tab, file };
+  };
+  let shown = await reveal('"a.md:3:1",', { base: filesDir });
+  check('a relative path with a line number opens the file', (await shown.file)?.file?.name === 'a.md' && shown.tab === ftab, shown);
+  shown = await reveal(join(filesDir, 'inner'), { folder: true });
+  check('a folder path opens the folder', shown.folder.path === join(filesDir, 'inner') && shown.folder.entries.length === 1, shown.folder);
+  shown = await reveal('deep.txt', { base: filesDir, command: 'ls -la inner' });
+  check('a name printed by a command is found in the folder the command names', (await shown.file)?.file?.name === 'deep.txt', shown);
+  const refused = c.wait<Extract<ServerMsg, { type: 'error' }>>((m) => m.type === 'error');
+  c.send({ type: 'fsReveal', proj, path: 'nothing-here.txt', base: filesDir });
+  check('a path that does not exist is reported', /No file or folder/.test((await refused).message));
+
+  c.send({ type: 'closeTab', proj, tab: ftab });
+  await c.wait((m) => m.type === 'projects' && m.projects[0].tabs.length === 2);
+  shown = await reveal(join(filesDir, 'a.md'));
+  const made = c.projects[0].tabs[2];
+  check('a Files tab is made when there is none', made?.type === 'files' && made.id === shown.tab, c.projects[0].tabs);
+  c.send({ type: 'closeTab', proj, tab: shown.tab });
+  await c.wait((m) => m.type === 'projects' && m.projects[0].tabs.length === 2);
+  rmSync(filesDir, { recursive: true, force: true });
+
+  c.send({ type: 'closeTab', proj, tab: tab2 });
+  await c.wait((m) => m.type === 'projects' && m.projects[0].tabs.length === 1);
+  c.send({ type: 'deleteProject', proj });
+  await c.wait((m) => m.type === 'projects' && m.projects.length === 0);
+  check('tab and project can be deleted', c.projects.length === 0);
+
+  c.close();
+  await stopServer(server);
+}
+
+main()
+  .catch((err) => {
+    console.error(err);
+    failures++;
+  })
+  .finally(() => {
+    try {
+      rmSync(dataDir, { recursive: true, force: true });
+    } catch {
+      /* the database files may still be mapped on Windows */
+    }
+    console.log(failures ? `\n${failures} check(s) failed` : '\nall checks passed');
+    process.exit(failures ? 1 : 0);
+  });

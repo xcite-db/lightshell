@@ -1,0 +1,250 @@
+// Wire protocol and record shapes shared by the server and the web client.
+// Everything travels as JSON over a single WebSocket, so a relay can carry it later.
+
+export type TabType = 'shell' | 'claude' | 'files';
+
+/** How a file is previewed in a Files tab. */
+export type FileKind = 'image' | 'video' | 'audio' | 'markdown' | 'html' | 'text' | 'binary';
+
+export interface FileInfo {
+  path: string;
+  name: string;
+  size: number;
+  mtime: number;
+  kind: FileKind;
+  /** Where the file's bytes can be fetched from this server. */
+  url: string;
+}
+
+export interface FsEntry {
+  name: string;
+  /** Absolute path on the server. */
+  path: string;
+  dir: boolean;
+  size: number;
+  mtime: number;
+}
+
+/** Permission modes a Claude tab can be put in. */
+export type ClaudeMode = 'default' | 'acceptEdits' | 'plan';
+
+export interface ProjectMeta {
+  id: string;
+  name: string;
+  /** Directory new tabs of this project start in. */
+  root: string;
+  tabOrder: string[];
+  created: number;
+}
+
+export interface TabMeta {
+  id: string;
+  proj: string;
+  type: TabType;
+  title: string;
+  /** Last known working directory; restored when the shell is respawned. Files tabs: the folder shown. */
+  cwd: string;
+  /** Files tabs: the file being previewed. */
+  file?: string;
+  nextSeq: number;
+  created: number;
+  /** Claude tabs: the agent session to resume, once one exists. */
+  sessionId?: string;
+  /** Claude tabs: permission mode. */
+  mode?: ClaudeMode;
+  /** Claude tabs: model reported by the last session start. */
+  model?: string;
+}
+
+export interface CommandRec {
+  seq: number;
+  text: string;
+  cwd: string;
+  start: number;
+  end?: number;
+  /** null when the command did not finish normally (server stopped, shell died). */
+  exit?: number | null;
+  interrupted?: boolean;
+  /** Bytes of output stored; storage stops at the per-command cap. */
+  outBytes?: number;
+  truncated?: boolean;
+}
+
+export interface CommandWithOutput extends CommandRec {
+  output: string;
+  /** True when only the tail of the stored output was sent. */
+  outputClipped?: boolean;
+}
+
+/** An image attached to a message, as sent by the client. */
+export interface ImageData {
+  /** image/png, image/jpeg, image/gif or image/webp */
+  mime: string;
+  /** base64 */
+  data: string;
+}
+
+/** A message waiting for Claude to finish the current turn. */
+export interface QueuedMsg {
+  id: number;
+  text: string;
+  /** Number of attached images. */
+  images: number;
+}
+
+/** One stored entry of a Claude tab's conversation. */
+export type ClaudeEventBody =
+  | {
+      k: 'user';
+      text: string;
+      /** Attached images; their data is fetched separately with claudeImage. */
+      images?: { mime: string; bytes: number }[];
+    }
+  | { k: 'text'; text: string; parent?: string }
+  | { k: 'thinking'; text: string; parent?: string }
+  | {
+      k: 'tool';
+      id: string;
+      name: string;
+      input: unknown;
+      /** Set when the tool belongs to a subagent: the id of the tool call that started it. */
+      parent?: string;
+      result?: string;
+      isError?: boolean;
+      /** Approval state, when this call needed the user's approval. */
+      perm?: 'pending' | 'allow' | 'always' | 'deny' | 'expired';
+      permTitle?: string;
+      permAlways?: boolean;
+      /** AskUserQuestion: the user's answer to each question, keyed by question text. */
+      answers?: Record<string, string>;
+    }
+  | {
+      k: 'result';
+      ok: boolean;
+      subtype: string;
+      ms: number;
+      cost: number;
+      turns: number;
+      errors?: string[];
+    }
+  | { k: 'error'; text: string };
+
+export type ClaudeEvent = ClaudeEventBody & { seq: number; ts: number };
+
+export interface ProjectView extends ProjectMeta {
+  tabs: (TabMeta & { busy: boolean })[];
+}
+
+export interface ServerInfo {
+  platform: string;
+  home: string;
+  shell: string;
+  version: string;
+}
+
+export type ClientMsg =
+  /** The stored access token, or what the user typed in the sign-in box (password or token). */
+  | { type: 'auth'; token?: string; password?: string }
+  | { type: 'createProject'; name: string; root?: string }
+  | { type: 'renameProject'; proj: string; name: string }
+  | { type: 'deleteProject'; proj: string }
+  | { type: 'createTab'; proj: string; title?: string; kind?: TabType }
+  | { type: 'renameTab'; proj: string; tab: string; title: string }
+  | { type: 'closeTab'; proj: string; tab: string }
+  | { type: 'openTab'; proj: string; tab: string; before?: number; limit?: number }
+  | { type: 'run'; proj: string; tab: string; text: string }
+  | { type: 'input'; proj: string; tab: string; data: string }
+  | { type: 'interrupt'; proj: string; tab: string }
+  | { type: 'resize'; proj: string; tab: string; cols: number; rows: number }
+  /** Sent while Claude is working, the message is queued and delivered when the turn ends. */
+  | { type: 'claudeSend'; proj: string; tab: string; text: string; images?: ImageData[] }
+  | { type: 'claudeUnqueue'; proj: string; tab: string; id: number }
+  /** Answers to an AskUserQuestion call, keyed by question text. */
+  | { type: 'claudeAnswer'; proj: string; tab: string; id: string; answers: Record<string, string> }
+  /** Asks for the data of image n of the user message with this seq. */
+  | { type: 'claudeImage'; proj: string; tab: string; seq: number; n: number }
+  | { type: 'claudeInterrupt'; proj: string; tab: string }
+  | { type: 'claudePermission'; proj: string; tab: string; id: string; decision: 'allow' | 'always' | 'deny' }
+  | { type: 'claudeMode'; proj: string; tab: string; mode: ClaudeMode }
+  /** Lists a folder in a Files tab and makes it the tab's folder; without a path, the tab's current one. */
+  | { type: 'fsList'; proj: string; tab: string; path?: string }
+  /** Describes a file for preview and remembers it on the tab; null closes the preview. */
+  | { type: 'fsOpen'; proj: string; tab: string; path: string | null }
+  /**
+   * Shows a path that appeared in a shell or Claude tab in the project's Files tab (made if there is
+   * none). A relative path is tried against `base`, then the folder of tab `from`, then the project root,
+   * then the folders named in `command` (so the names `ls some/dir` prints can be opened).
+   */
+  | { type: 'fsReveal'; proj: string; path: string; base?: string; from?: string; command?: string }
+  /** Saves a text file. With `mtime`, only if the file still has that modification time. */
+  | { type: 'fsWrite'; proj: string; tab: string; path: string; text: string; mtime?: number };
+
+export type ServerMsg =
+  /** `token` is sent after a password sign-in, for the browser to keep. */
+  | { type: 'authOk'; info: ServerInfo; token?: string }
+  | { type: 'authFailed'; message?: string }
+  | { type: 'projects'; projects: ProjectView[] }
+  | {
+      type: 'history';
+      proj: string;
+      tab: string;
+      commands: CommandWithOutput[];
+      /** True when older commands exist before the first one returned. */
+      more: boolean;
+      /** Set when this answers a request for an older page. */
+      before?: number;
+    }
+  | { type: 'cmdStart'; proj: string; tab: string; cmd: CommandRec }
+  | { type: 'output'; proj: string; tab: string; seq: number; data: string }
+  | { type: 'cmdEnd'; proj: string; tab: string; cmd: CommandRec }
+  | { type: 'tabCwd'; proj: string; tab: string; cwd: string }
+  | {
+      type: 'claudeHistory';
+      proj: string;
+      tab: string;
+      events: ClaudeEvent[];
+      more: boolean;
+      before?: number;
+      /** Text of the reply being written right now, not yet stored as an event. */
+      live: string;
+      queued: QueuedMsg[];
+    }
+  | { type: 'claudeQueue'; proj: string; tab: string; queued: QueuedMsg[] }
+  | { type: 'claudeImage'; proj: string; tab: string; seq: number; n: number; image: ImageData | null }
+  /** A new event, or a changed one (same seq) such as a tool call that got its result. */
+  | { type: 'claudeEvent'; proj: string; tab: string; event: ClaudeEvent }
+  | { type: 'claudeDelta'; proj: string; tab: string; text: string }
+  | {
+      type: 'fsList';
+      proj: string;
+      tab: string;
+      path: string;
+      /** Folder above this one; null at the top. On Windows '' lists the drives. */
+      parent: string | null;
+      entries: FsEntry[];
+      /** True when the folder has more entries than were sent. */
+      truncated: boolean;
+      error?: string;
+    }
+  | {
+      type: 'fsFile';
+      proj: string;
+      tab: string;
+      /** null when the preview was closed. */
+      file: FileInfo | null;
+      error?: string;
+    }
+  /** Answers fsReveal: the Files tab that now shows the path. */
+  | { type: 'fsRevealed'; proj: string; tab: string }
+  | {
+      type: 'fsSaved';
+      proj: string;
+      tab: string;
+      path: string;
+      /** The file after saving; null when it was not saved. */
+      file: FileInfo | null;
+      /** True when the file changed on disk since it was opened, so nothing was written. */
+      conflict?: boolean;
+      error?: string;
+    }
+  | { type: 'error'; message: string };

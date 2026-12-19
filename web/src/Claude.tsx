@@ -1,0 +1,596 @@
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
+import type { ClaudeEvent, ClaudeMode, ProjectView } from '../../server/src/protocol.ts';
+import { conn, useConn, type ClaudeTabState } from './conn.ts';
+import { Markdown } from './markdown.tsx';
+import { PathContext } from './paths.tsx';
+
+type TabView = ProjectView['tabs'][number];
+type ToolEvent = Extract<ClaudeEvent, { k: 'tool' }>;
+
+const MODES: { value: ClaudeMode; label: string; hint: string }[] = [
+  { value: 'default', label: 'Ask first', hint: 'Claude asks before it edits files or runs commands' },
+  { value: 'acceptEdits', label: 'Accept edits', hint: 'File edits are applied without asking; commands still ask' },
+  { value: 'plan', label: 'Plan only', hint: 'Claude investigates and proposes a plan without changing anything' },
+];
+
+const str = (v: unknown): string => (typeof v === 'string' ? v : '');
+
+// ---------- image attachments ----------
+
+interface Attachment {
+  mime: string;
+  /** base64 */
+  data: string;
+  /** Object URL for the preview. */
+  url: string;
+  name: string;
+}
+
+const SENDABLE = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+const MAX_IMAGES = 8;
+/** Larger files, and other formats, are redrawn as a JPEG no bigger than MAX_SIDE. */
+const MAX_DIRECT_BYTES = 3_500_000;
+const MAX_SIDE = 2000;
+
+function toBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).split(',')[1] ?? '');
+    r.onerror = () => reject(r.error);
+    r.readAsDataURL(blob);
+  });
+}
+
+async function prepareImage(file: File): Promise<Attachment> {
+  let blob: Blob = file;
+  if (!SENDABLE.has(file.type) || file.size > MAX_DIRECT_BYTES) {
+    const bmp = await createImageBitmap(file);
+    const scale = Math.min(1, MAX_SIDE / Math.max(bmp.width, bmp.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(bmp.width * scale));
+    canvas.height = Math.max(1, Math.round(bmp.height * scale));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('this browser cannot convert the image');
+    ctx.fillStyle = '#fff'; // JPEG has no transparency
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+    bmp.close();
+    blob = await new Promise<Blob>((resolve, reject) =>
+      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('could not convert the image'))), 'image/jpeg', 0.9),
+    );
+  }
+  return { mime: blob.type, data: await toBase64(blob), url: URL.createObjectURL(blob), name: file.name };
+}
+
+/** One image of a stored message; its data is fetched from the server the first time it is shown. */
+function Thumb({ proj, tab, seq, n }: { proj: string; tab: string; seq: number; n: number }) {
+  const url = useConn().image(proj, tab, seq, n);
+  if (url === null) return <span className="thumb missing">image unavailable</span>;
+  if (!url) return <span className="thumb loading" aria-label="Loading image" />;
+  return (
+    <a href={url} target="_blank" rel="noreferrer" title="Open full size">
+      <img className="thumb" src={url} alt={`Attached image ${n + 1}`} />
+    </a>
+  );
+}
+
+// ---------- questions Claude asks ----------
+
+interface Question {
+  question: string;
+  header: string;
+  multi: boolean;
+  options: { label: string; description: string }[];
+}
+
+function questionsOf(e: ToolEvent): Question[] {
+  const raw = (e.input as { questions?: unknown } | null)?.questions;
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((q) => q && typeof q.question === 'string')
+    .map((q) => ({
+      question: q.question as string,
+      header: str(q.header),
+      multi: !!q.multiSelect,
+      options: (Array.isArray(q.options) ? q.options : [])
+        .filter((o: unknown) => o && typeof (o as { label?: unknown }).label === 'string')
+        .map((o: { label: string; description?: unknown }) => ({ label: o.label, description: str(o.description) })),
+    }));
+}
+
+const Questions = memo(function Questions({ e, proj, tab }: { e: ToolEvent; proj: string; tab: string }) {
+  const qs = questionsOf(e);
+  const asking = e.perm === 'pending';
+  const [picked, setPicked] = useState<Record<number, string[]>>({});
+  const [other, setOther] = useState<Record<number, string>>({});
+
+  const answerOf = (i: number) => [...(picked[i] ?? []), ...(other[i]?.trim() ? [other[i].trim()] : [])].join(', ');
+  const ready = qs.length > 0 && qs.every((_, i) => answerOf(i));
+
+  const toggle = (i: number, label: string, multi: boolean) => {
+    setPicked((p) => {
+      const cur = p[i] ?? [];
+      return { ...p, [i]: multi ? (cur.includes(label) ? cur.filter((x) => x !== label) : [...cur, label]) : [label] };
+    });
+    if (!multi) setOther((o) => ({ ...o, [i]: '' }));
+  };
+  const typeOther = (i: number, v: string, multi: boolean) => {
+    setOther((o) => ({ ...o, [i]: v }));
+    if (!multi && v.trim()) setPicked((p) => ({ ...p, [i]: [] }));
+  };
+  const submit = () => {
+    const answers: Record<string, string> = {};
+    qs.forEach((q, i) => (answers[q.question] = answerOf(i)));
+    conn.send({ type: 'claudeAnswer', proj, tab, id: e.id, answers });
+  };
+  const skip = () => conn.send({ type: 'claudePermission', proj, tab, id: e.id, decision: 'deny' });
+
+  return (
+    <div className={`tool questions${asking ? ' asking' : ''}${e.parent ? ' nested' : ''}`}>
+      <div className="q-title">{asking ? 'Claude needs your answer' : 'Claude asked'}</div>
+      {qs.map((q, i) => (
+        <fieldset key={i} className="q">
+          <legend>
+            {q.header && <span className="badge">{q.header}</span>}
+            {q.question}
+          </legend>
+          {asking ? (
+            <>
+              {q.multi && <div className="q-note">Choose any that apply.</div>}
+              {q.options.map((o) => (
+                <label key={o.label} className="q-opt">
+                  <input
+                    type={q.multi ? 'checkbox' : 'radio'}
+                    name={`${e.id}-${i}`}
+                    checked={(picked[i] ?? []).includes(o.label)}
+                    onChange={() => toggle(i, o.label, q.multi)}
+                  />
+                  <span>
+                    <span className="q-label">{o.label}</span>
+                    {o.description && <span className="q-desc">{o.description}</span>}
+                  </span>
+                </label>
+              ))}
+              <input
+                className="q-other"
+                type="text"
+                value={other[i] ?? ''}
+                placeholder={q.multi ? 'Something else (optional)' : 'Or type your own answer'}
+                aria-label={`Your own answer to: ${q.question}`}
+                onChange={(ev) => typeOther(i, ev.target.value, q.multi)}
+                onKeyDown={(ev) => {
+                  if (ev.key === 'Enter' && ready) submit();
+                }}
+              />
+            </>
+          ) : (
+            <div className="q-answer">
+              {e.answers?.[q.question] ||
+                (e.perm === 'deny' ? 'Skipped' : e.perm === 'expired' ? 'Not answered' : 'No answer recorded')}
+            </div>
+          )}
+        </fieldset>
+      ))}
+      {asking && (
+        <div className="ask" role="group" aria-label="Answer needed">
+          <span className="ask-text">{ready ? '' : 'Answer each question to continue.'}</span>
+          <button className="primary" disabled={!ready} onClick={submit}>
+            Send answers
+          </button>
+          <button className="ghost bordered" onClick={skip} title="Tell Claude you would rather not answer">
+            Skip
+          </button>
+        </div>
+      )}
+    </div>
+  );
+});
+
+/** The one line that best says what a tool call does. */
+function summary(e: ToolEvent): string {
+  const i = (e.input ?? {}) as Record<string, unknown>;
+  return (
+    str(i.command) ||
+    str(i.file_path) ||
+    str(i.notebook_path) ||
+    str(i.pattern) ||
+    str(i.url) ||
+    str(i.query) ||
+    str(i.description) ||
+    str(i.prompt).slice(0, 120) ||
+    ''
+  );
+}
+
+function ToolInput({ e }: { e: ToolEvent }) {
+  const i = (e.input ?? {}) as Record<string, unknown>;
+  if (e.name === 'Edit' && typeof i.old_string === 'string' && typeof i.new_string === 'string') {
+    return (
+      <div className="diff">
+        <pre className="del">{i.old_string}</pre>
+        <pre className="add">{i.new_string}</pre>
+      </div>
+    );
+  }
+  if (e.name === 'Write' && typeof i.content === 'string') return <pre className="add">{i.content}</pre>;
+  if (e.name === 'Bash' && typeof i.command === 'string') return <pre>{i.command}</pre>;
+  return <pre>{JSON.stringify(e.input, null, 2)}</pre>;
+}
+
+const Tool = memo(function Tool({ e, proj, tab }: { e: ToolEvent; proj: string; tab: string }) {
+  const asking = e.perm === 'pending';
+  const [open, setOpen] = useState(false);
+  const shown = open || asking;
+  const openPath = useContext(PathContext);
+  const i = (e.input ?? {}) as Record<string, unknown>;
+  const filePath = str(i.file_path) || str(i.notebook_path);
+  const decide = (decision: 'allow' | 'always' | 'deny') =>
+    conn.send({ type: 'claudePermission', proj, tab, id: e.id, decision });
+  const state = asking
+    ? 'asking'
+    : e.perm === 'deny' || e.perm === 'expired'
+      ? 'refused'
+      : e.isError
+        ? 'failed'
+        : e.result === undefined
+          ? 'running'
+          : 'done';
+  return (
+    <div className={`tool ${state}${e.parent ? ' nested' : ''}`}>
+      <div className="tool-row">
+      <button className="tool-head" onClick={() => setOpen(!open)} aria-expanded={shown}>
+        <span className="caret" aria-hidden="true">
+          {shown ? '▾' : '▸'}
+        </span>
+        <span className="tool-name">{e.name}</span>
+        <span className="tool-sum">{summary(e)}</span>
+        {state === 'running' && <span className="spinner" />}
+        {state === 'failed' && <span className="badge bad">failed</span>}
+        {e.perm === 'deny' && <span className="badge warn">denied</span>}
+        {e.perm === 'expired' && <span className="badge warn">not answered</span>}
+      </button>
+      {filePath && openPath && (
+        <button className="link tool-open" onClick={() => openPath(filePath)} title={`Open ${filePath} in Files`}>
+          Open file
+        </button>
+      )}
+      </div>
+      {shown && (
+        <div className="tool-body">
+          <ToolInput e={e} />
+          {e.result !== undefined && e.result !== '' && (
+            <pre className={`tool-result${e.isError ? ' err' : ''}`}>{e.result}</pre>
+          )}
+        </div>
+      )}
+      {asking && (
+        <div className="ask" role="group" aria-label="Approval needed">
+          <span className="ask-text">{e.permTitle || `Claude wants to use ${e.name}`}</span>
+          <button className="primary" onClick={() => decide('allow')}>
+            Allow
+          </button>
+          {e.permAlways && (
+            <button className="ghost bordered" onClick={() => decide('always')} title="Allow, and stop asking for calls like this one">
+              Always allow
+            </button>
+          )}
+          <button className="ghost bordered" onClick={() => decide('deny')}>
+            Deny
+          </button>
+        </div>
+      )}
+    </div>
+  );
+});
+
+function seconds(ms: number): string {
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)} s`;
+  return `${Math.floor(ms / 60_000)} m ${Math.round((ms % 60_000) / 1000)} s`;
+}
+
+const Entry = memo(function Entry({ e, proj, tab }: { e: ClaudeEvent; proj: string; tab: string }) {
+  switch (e.k) {
+    case 'user':
+      return (
+        <div className="msg user">
+          <div className="who">You</div>
+          {e.text && <div className="plain">{e.text}</div>}
+          {e.images && (
+            <div className="thumbs">
+              {e.images.map((_, n) => (
+                <Thumb key={n} proj={proj} tab={tab} seq={e.seq} n={n} />
+              ))}
+            </div>
+          )}
+        </div>
+      );
+    case 'text':
+      return (
+        <div className={`msg assistant${e.parent ? ' nested' : ''}`}>
+          <Markdown text={e.text} />
+        </div>
+      );
+    case 'thinking':
+      return (
+        <details className={`thinking${e.parent ? ' nested' : ''}`}>
+          <summary>Thinking</summary>
+          <div className="plain">{e.text}</div>
+        </details>
+      );
+    case 'tool':
+      if (e.name === 'AskUserQuestion') return <Questions e={e} proj={proj} tab={tab} />;
+      return <Tool e={e} proj={proj} tab={tab} />;
+    case 'result':
+      return (
+        <div className={`turn-end${e.ok ? '' : ' bad'}`} title={`Notional API cost $${e.cost.toFixed(4)}`}>
+          {e.ok ? 'Done' : e.subtype === 'success' ? 'Stopped with an error' : e.subtype.replaceAll('_', ' ')}
+          {' · '}
+          {seconds(e.ms)}
+          {e.errors?.length ? ` · ${e.errors.join('; ')}` : ''}
+        </div>
+      );
+    case 'error':
+      return (
+        <div className="msg error" role="alert">
+          {e.text}
+        </div>
+      );
+  }
+});
+
+const drafts = new Map<string, string>();
+const draftImages = new Map<string, Attachment[]>();
+
+export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; state: ClaudeTabState }) {
+  const draftKey = `${proj}#${tab.id}`;
+  const [text, setText] = useState(() => drafts.get(draftKey) ?? '');
+  const scroller = useRef<HTMLDivElement>(null);
+  const input = useRef<HTMLTextAreaElement>(null);
+  const stick = useRef(true);
+  const lastHeight = useRef(0);
+  const firstSeq = useRef<number | undefined>(undefined);
+  const busy = tab.busy;
+
+  const [atts, setAtts] = useState<Attachment[]>(() => draftImages.get(draftKey) ?? []);
+  const picker = useRef<HTMLInputElement>(null);
+
+  const change = (v: string) => {
+    setText(v);
+    drafts.set(draftKey, v);
+  };
+  const changeAtts = (next: Attachment[]) => {
+    setAtts(next);
+    draftImages.set(draftKey, next);
+  };
+
+  const addFiles = async (files: Iterable<File>) => {
+    const images = [...files].filter((f) => f.type.startsWith('image/'));
+    if (!images.length) return;
+    const room = MAX_IMAGES - (draftImages.get(draftKey)?.length ?? 0);
+    if (images.length > room) conn.fail(`A message can carry at most ${MAX_IMAGES} images.`);
+    const added: Attachment[] = [];
+    for (const f of images.slice(0, Math.max(0, room))) {
+      try {
+        added.push(await prepareImage(f));
+      } catch {
+        conn.fail(`Could not read ${f.name || 'the image'} as an image.`);
+      }
+    }
+    if (added.length) changeAtts([...(draftImages.get(draftKey) ?? []), ...added]);
+  };
+  const removeAtt = (i: number) => {
+    URL.revokeObjectURL(atts[i].url);
+    changeAtts(atts.filter((_, n) => n !== i));
+  };
+
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!el) return;
+    const first = state.events[0]?.seq;
+    if (stick.current) el.scrollTop = el.scrollHeight;
+    else if (firstSeq.current !== undefined && first !== undefined && first < firstSeq.current) {
+      el.scrollTop += el.scrollHeight - lastHeight.current;
+    }
+    lastHeight.current = el.scrollHeight;
+    firstSeq.current = first;
+  });
+
+  useEffect(() => {
+    input.current?.focus();
+  }, [tab.id]);
+
+  useLayoutEffect(() => {
+    const el = input.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 240)}px`;
+  }, [text]);
+
+  const send = () => {
+    if (!text.trim() && !atts.length) return;
+    if (conn.status !== 'online') return conn.fail('Not connected to the server; your message was kept.');
+    conn.send({
+      type: 'claudeSend',
+      proj,
+      tab: tab.id,
+      text,
+      images: atts.length ? atts.map(({ mime, data }) => ({ mime, data })) : undefined,
+    });
+    for (const a of atts) URL.revokeObjectURL(a.url);
+    changeAtts([]);
+    change('');
+    stick.current = true;
+  };
+  const stop = () => conn.send({ type: 'claudeInterrupt', proj, tab: tab.id });
+
+  const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      send();
+    } else if (e.key === 'Escape' && busy) {
+      e.preventDefault();
+      stop();
+    }
+  };
+
+  const mode = tab.mode ?? 'default';
+  const openPath = useCallback(
+    (path: string) => conn.send({ type: 'fsReveal', proj, path, base: tab.cwd, from: tab.id }),
+    [proj, tab.id, tab.cwd],
+  );
+
+  return (
+    <div className="terminal claude">
+      <div
+        className="scroll"
+        ref={scroller}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+        }}
+      >
+        <div className="chat">
+          {!state.loaded && <div className="hint">Loading conversation…</div>}
+          {state.loaded && state.more && (
+            <button className="link older" disabled={state.loadingMore} onClick={() => conn.loadOlderEvents(proj, tab.id)}>
+              {state.loadingMore ? 'Loading…' : 'Load earlier messages'}
+            </button>
+          )}
+          {state.loaded && state.events.length === 0 && (
+            <div className="hint">
+              Ask Claude to work on this project. It runs on the server, in <code>{tab.cwd}</code>, with the Claude Code
+              setup of that machine.
+            </div>
+          )}
+          <PathContext.Provider value={openPath}>
+            {state.events.map((e) => (
+              <Entry key={e.seq} e={e} proj={proj} tab={tab.id} />
+            ))}
+          </PathContext.Provider>
+          {state.live && (
+            <div className="msg assistant live">
+              <Markdown text={state.live} />
+            </div>
+          )}
+          {busy && !state.live && (
+            <div className="working">
+              <span className="spinner" /> Claude is working…
+            </div>
+          )}
+          {state.queued.map((m) => (
+            <div key={m.id} className="msg user queued">
+              <div className="who">
+                Queued · sent when Claude finishes
+                <button
+                  className="x"
+                  aria-label="Remove queued message"
+                  title="Remove"
+                  onClick={() => conn.send({ type: 'claudeUnqueue', proj, tab: tab.id, id: m.id })}
+                >
+                  ×
+                </button>
+              </div>
+              {m.text && <div className="plain">{m.text}</div>}
+              {m.images > 0 && <div className="q-note">{m.images === 1 ? '1 image' : `${m.images} images`}</div>}
+            </div>
+          ))}
+        </div>
+      </div>
+      <div
+        className={`prompt${busy ? ' busy' : ''}`}
+        onDragOver={(e) => {
+          if (e.dataTransfer.types.includes('Files')) e.preventDefault();
+        }}
+        onDrop={(e) => {
+          if (!e.dataTransfer.files.length) return;
+          e.preventDefault();
+          void addFiles(e.dataTransfer.files);
+        }}
+      >
+        <div className="chat">
+          {atts.length > 0 && (
+            <div className="thumbs draft">
+              {atts.map((a, i) => (
+                <span key={a.url} className="att">
+                  <img className="thumb" src={a.url} alt={a.name || `Image ${i + 1}`} />
+                  <button className="x" aria-label={`Remove ${a.name || `image ${i + 1}`}`} onClick={() => removeAtt(i)}>
+                    ×
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+          <div className="row">
+            <span className="sigil" aria-hidden="true">
+              ›
+            </span>
+            <textarea
+              ref={input}
+              rows={1}
+              value={text}
+              aria-label="Message to Claude"
+              placeholder={busy ? 'Queue a message for when Claude finishes · Esc stops it' : 'Message Claude'}
+              onChange={(e) => change(e.target.value)}
+              onKeyDown={onKey}
+              onPaste={(e) => {
+                const files = [...e.clipboardData.files].filter((f) => f.type.startsWith('image/'));
+                if (!files.length) return;
+                e.preventDefault();
+                void addFiles(files);
+              }}
+            />
+            <input
+              ref={picker}
+              type="file"
+              accept="image/*"
+              multiple
+              hidden
+              onChange={(e) => {
+                if (e.target.files) void addFiles(e.target.files);
+                e.target.value = '';
+              }}
+            />
+            <button
+              className="ghost bordered attach"
+              onClick={() => picker.current?.click()}
+              title="Attach images. You can also paste or drop them here."
+            >
+              Image
+            </button>
+            {busy && (
+              <button className="stop" onClick={stop}>
+                Stop
+              </button>
+            )}
+            <button
+              className="primary send"
+              onClick={send}
+              disabled={!text.trim() && !atts.length}
+              title={busy ? 'Sent when Claude finishes the current turn' : undefined}
+            >
+              {busy ? 'Queue' : 'Send'}
+            </button>
+          </div>
+          <div className="controls">
+            <label>
+              Mode
+              <select
+                value={mode}
+                title={MODES.find((m) => m.value === mode)?.hint}
+                onChange={(e) => conn.send({ type: 'claudeMode', proj, tab: tab.id, mode: e.target.value as ClaudeMode })}
+              >
+                {MODES.map((m) => (
+                  <option key={m.value} value={m.value} title={m.hint}>
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {tab.model && <span className="model">{tab.model}</span>}
+            {tab.sessionId && <span title={`Session ${tab.sessionId}`}>resumable</span>}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

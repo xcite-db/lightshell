@@ -1,0 +1,713 @@
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type FormEvent,
+  type KeyboardEvent,
+} from 'react';
+import type { ProjectView } from '../../server/src/protocol.ts';
+import type { AnsiScreen, Style } from './ansi.ts';
+import { ClaudePane } from './Claude.tsx';
+import { FilesPane } from './Files.tsx';
+import { PathContext, PathText } from './paths.tsx';
+import { Splitter, useStoredWidth } from './Splitter.tsx';
+import { conn, useConn, type CmdView, type TabState } from './conn.ts';
+
+type TabView = ProjectView['tabs'][number];
+
+// ---------- small helpers ----------
+
+const SEL_KEY = 'lightshell.selection';
+
+interface Selection {
+  proj?: string;
+  tabs: Record<string, string>;
+}
+
+function loadSelection(): Selection {
+  try {
+    const s = JSON.parse(localStorage.getItem(SEL_KEY) ?? '') as Selection;
+    return { proj: s.proj, tabs: s.tabs ?? {} };
+  } catch {
+    return { tabs: {} };
+  }
+}
+
+function shortPath(path: string, home: string | undefined): string {
+  if (home && (path === home || path.startsWith(home + '/') || path.startsWith(home + '\\'))) {
+    return '~' + path.slice(home.length);
+  }
+  return path;
+}
+
+function duration(ms: number): string {
+  if (ms < 1000) return `${ms} ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(ms < 10_000 ? 2 : 1)} s`;
+  const m = Math.floor(ms / 60_000);
+  const s = Math.round((ms % 60_000) / 1000);
+  if (m < 60) return `${m} m ${s} s`;
+  return `${Math.floor(m / 60)} h ${m % 60} m`;
+}
+
+function clock(ts: number): string {
+  const d = new Date(ts);
+  const today = new Date().toDateString() === d.toDateString();
+  const time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  return today ? time : `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })} ${time}`;
+}
+
+function css(style: Style | null): CSSProperties | undefined {
+  if (!style) return undefined;
+  const out: CSSProperties = {};
+  const fg = style.inv ? (style.bg ?? 'var(--bg)') : style.fg;
+  const bg = style.inv ? (style.fg ?? 'var(--fg)') : style.bg;
+  if (fg) out.color = fg;
+  if (bg) out.background = bg;
+  if (style.b) out.fontWeight = 650;
+  if (style.d) out.opacity = 0.6;
+  if (style.i) out.fontStyle = 'italic';
+  if (style.u) out.textDecoration = 'underline';
+  return out;
+}
+
+// ---------- output ----------
+
+const VISIBLE_LINES = 2000;
+
+function Output({ screen, clipped, truncated }: { screen: AnsiScreen; clipped: boolean; truncated: boolean; tick: number }) {
+  const [all, setAll] = useState(false);
+  const lines = screen.lines;
+  let end = lines.length;
+  while (end > 0 && lines[end - 1].c.length === 0) end--;
+  if (end === 0 && !clipped) return null;
+  const start = all ? 0 : Math.max(0, end - VISIBLE_LINES);
+  const rows = [];
+  for (let i = start; i < end; i++) {
+    const segs = lines[i].segments();
+    rows.push(
+      <div className="ln" key={i}>
+        {segs.map((s, k) => (
+          <span key={k} style={css(s.style)}>
+            <PathText text={s.text} />
+          </span>
+        ))}
+      </div>,
+    );
+  }
+  return (
+    <div className="output">
+      {(clipped || screen.dropped > 0) && (
+        <div className="note">Earlier output is not shown.</div>
+      )}
+      {start > 0 && (
+        <button className="link" onClick={() => setAll(true)}>
+          Show {start.toLocaleString()} earlier lines
+        </button>
+      )}
+      {rows}
+      {truncated && <div className="note">Output passed the storage limit; the rest was not saved.</div>}
+    </div>
+  );
+}
+
+const Block = memo(function Block({
+  cmd,
+  home,
+  tick,
+  onReuse,
+  onStop,
+  onOpenPath,
+}: {
+  /** Opens a path from the output in the Files tab; relative paths start at the command's folder. */
+  onOpenPath: (path: string, base: string, command: string) => void;
+  cmd: CmdView;
+  home: string | undefined;
+  /** Changes while the command is running so new output is painted. */
+  tick: number;
+  onReuse: (text: string) => void;
+  onStop: () => void;
+}) {
+  const { rec } = cmd;
+  const running = rec.end === undefined;
+  const failed = !running && !rec.interrupted && rec.exit !== 0;
+  const openPath = useCallback((path: string) => onOpenPath(path, rec.cwd, rec.text), [onOpenPath, rec.cwd, rec.text]);
+  return (
+    <section className={`block${running ? ' running' : ''}${failed ? ' failed' : ''}`}>
+      <header>
+        <span className="cwd" title={rec.cwd}>
+          {shortPath(rec.cwd, home)}
+        </span>
+        <span className="meta">
+          {running ? (
+            <>
+              <span className="spinner" aria-hidden="true" />
+              running
+              <button className="stop" onClick={onStop} title="Send Ctrl+C">
+                Stop
+              </button>
+            </>
+          ) : (
+            <>
+              {rec.interrupted ? (
+                <span className="badge warn">interrupted</span>
+              ) : failed ? (
+                <span className="badge bad">exit {rec.exit}</span>
+              ) : null}
+              <span>{duration(rec.end! - rec.start)}</span>
+              <span title={new Date(rec.start).toLocaleString()}>{clock(rec.start)}</span>
+            </>
+          )}
+        </span>
+      </header>
+      <pre className="cmd" onDoubleClick={() => onReuse(rec.text)} title="Double-click to edit and run again">
+        {rec.text}
+      </pre>
+      <PathContext.Provider value={openPath}>
+        <Output screen={cmd.screen} clipped={cmd.clipped} truncated={!!rec.truncated} tick={tick} />
+      </PathContext.Provider>
+    </section>
+  );
+});
+
+// ---------- terminal pane ----------
+
+const drafts = new Map<string, string>();
+
+function Terminal({ proj, tab, state, home, tick }: { proj: string; tab: TabView; state: TabState; home?: string; tick: number }) {
+  const draftKey = `${proj}#${tab.id}`;
+  const [text, setText] = useState(() => drafts.get(draftKey) ?? '');
+  const [histAt, setHistAt] = useState(-1);
+  const scroller = useRef<HTMLDivElement>(null);
+  const input = useRef<HTMLTextAreaElement>(null);
+  const probe = useRef<HTMLSpanElement>(null);
+  const stick = useRef(true);
+  const lastHeight = useRef(0);
+  const firstSeq = useRef<number | undefined>(undefined);
+
+  const running = state.commands.at(-1)?.rec.end === undefined && state.commands.length > 0;
+
+  const past = useMemo(() => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (let i = state.commands.length - 1; i >= 0; i--) {
+      const t = state.commands[i].rec.text;
+      if (!seen.has(t)) {
+        seen.add(t);
+        out.push(t);
+      }
+    }
+    return out;
+  }, [state.commands]);
+
+  const change = (v: string) => {
+    setText(v);
+    drafts.set(draftKey, v);
+  };
+
+  // Keep the view pinned to the bottom, or in place when older history is added on top.
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!el) return;
+    const first = state.commands[0]?.rec.seq;
+    if (stick.current) el.scrollTop = el.scrollHeight;
+    else if (firstSeq.current !== undefined && first !== undefined && first < firstSeq.current) {
+      el.scrollTop += el.scrollHeight - lastHeight.current;
+    }
+    lastHeight.current = el.scrollHeight;
+    firstSeq.current = first;
+  });
+
+  // Tell the shell how wide the pane is, in characters.
+  useEffect(() => {
+    const el = scroller.current;
+    if (!el || !state.loaded) return;
+    let sent = 0;
+    let timer = 0;
+    const measure = () => {
+      const w = probe.current?.getBoundingClientRect().width;
+      if (!w) return;
+      const cols = Math.floor((el.clientWidth - 40) / (w / 20));
+      if (cols > 20 && cols !== sent) {
+        sent = cols;
+        conn.send({ type: 'resize', proj, tab: tab.id, cols, rows: 40 });
+      }
+    };
+    measure();
+    const ro = new ResizeObserver(() => {
+      clearTimeout(timer);
+      timer = window.setTimeout(measure, 150);
+    });
+    ro.observe(el);
+    return () => {
+      ro.disconnect();
+      clearTimeout(timer);
+    };
+  }, [proj, tab.id, state.loaded]);
+
+  useEffect(() => {
+    input.current?.focus();
+  }, [tab.id]);
+
+  // Grow the input with its content.
+  useLayoutEffect(() => {
+    const el = input.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 240)}px`;
+  }, [text]);
+
+  const stop = useCallback(() => conn.send({ type: 'interrupt', proj, tab: tab.id }), [proj, tab.id]);
+  const openPath = useCallback(
+    (path: string, base: string, command: string) =>
+      conn.send({ type: 'fsReveal', proj, path, base, from: tab.id, command }),
+    [proj, tab.id],
+  );
+  const reuse = useCallback(
+    (t: string) => {
+      change(t);
+      input.current?.focus();
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [draftKey],
+  );
+
+  const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    const el = e.currentTarget;
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      if (running) {
+        conn.send({ type: 'input', proj, tab: tab.id, data: text + '\r' });
+        change('');
+      } else if (text.trim()) {
+        conn.send({ type: 'run', proj, tab: tab.id, text });
+        change('');
+        setHistAt(-1);
+        stick.current = true;
+      }
+      return;
+    }
+    if (e.ctrlKey && !e.altKey && !e.metaKey) {
+      const noSelection = el.selectionStart === el.selectionEnd && !window.getSelection()?.toString();
+      if (e.key === 'c' && running && noSelection) {
+        e.preventDefault();
+        stop();
+        return;
+      }
+      if (e.key === 'd' && running && !text) {
+        e.preventDefault();
+        conn.send({ type: 'input', proj, tab: tab.id, data: '\x04' });
+        return;
+      }
+    }
+    if (running) return;
+    if (e.key === 'ArrowUp' && !text.slice(0, el.selectionStart).includes('\n')) {
+      const next = Math.min(histAt + 1, past.length - 1);
+      if (next >= 0 && next !== histAt) {
+        e.preventDefault();
+        setHistAt(next);
+        change(past[next]);
+      }
+    } else if (e.key === 'ArrowDown' && histAt >= 0 && !text.slice(el.selectionEnd).includes('\n')) {
+      e.preventDefault();
+      const next = histAt - 1;
+      setHistAt(next);
+      change(next >= 0 ? past[next] : '');
+    }
+  };
+
+  return (
+    <div className="terminal">
+      <div
+        className="scroll"
+        ref={scroller}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+        }}
+        onMouseUp={() => {
+          if (!window.getSelection()?.toString()) input.current?.focus();
+        }}
+      >
+        <span className="probe" ref={probe} aria-hidden="true">
+          MMMMMMMMMMMMMMMMMMMM
+        </span>
+        {!state.loaded && <div className="hint">Loading history…</div>}
+        {state.loaded && state.more && (
+          <button className="link older" disabled={state.loadingMore} onClick={() => conn.loadOlder(proj, tab.id)}>
+            {state.loadingMore ? 'Loading…' : 'Load older commands'}
+          </button>
+        )}
+        {state.loaded && state.commands.length === 0 && (
+          <div className="hint">
+            No commands yet. Type one below and press Enter.
+            <br />
+            Shift+Enter adds a line; ↑ and ↓ walk through this tab’s history.
+          </div>
+        )}
+        {state.commands.map((c) => (
+          <Block
+            key={c.rec.seq}
+            cmd={c}
+            home={home}
+            tick={c.rec.end === undefined ? tick : 0}
+            onReuse={reuse}
+            onStop={stop}
+            onOpenPath={openPath}
+          />
+        ))}
+      </div>
+      <div className={`prompt${running ? ' busy' : ''}`}>
+        <div className="where" title={tab.cwd}>
+          {running ? 'input to the running command' : shortPath(tab.cwd, home)}
+        </div>
+        <div className="row">
+          <span className="sigil" aria-hidden="true">
+            {running ? '›' : '$'}
+          </span>
+          <textarea
+            ref={input}
+            rows={1}
+            value={text}
+            spellCheck={false}
+            autoCapitalize="off"
+            autoCorrect="off"
+            aria-label={running ? 'Input to the running command' : 'Command'}
+            placeholder={running ? 'Enter sends a line · Ctrl+C stops · Ctrl+D ends input' : 'Type a command'}
+            onChange={(e) => {
+              change(e.target.value);
+              setHistAt(-1);
+            }}
+            onKeyDown={onKey}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------- inline rename ----------
+
+function Editable({ value, onSave, className }: { value: string; onSave: (v: string) => void; className?: string }) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(value);
+  if (!editing) {
+    return (
+      <span
+        className={className}
+        title="Double-click to rename"
+        onDoubleClick={(e) => {
+          e.stopPropagation();
+          setDraft(value);
+          setEditing(true);
+        }}
+      >
+        {value}
+      </span>
+    );
+  }
+  const done = (save: boolean) => {
+    setEditing(false);
+    if (save && draft.trim() && draft.trim() !== value) onSave(draft.trim());
+  };
+  return (
+    <input
+      className="rename"
+      autoFocus
+      value={draft}
+      onChange={(e) => setDraft(e.target.value)}
+      onClick={(e) => e.stopPropagation()}
+      onBlur={() => done(true)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') done(true);
+        if (e.key === 'Escape') done(false);
+      }}
+    />
+  );
+}
+
+// ---------- project form ----------
+
+function ProjectForm({ home, onDone, autoFocus }: { home?: string; onDone?: () => void; autoFocus?: boolean }) {
+  const [name, setName] = useState('');
+  const [root, setRoot] = useState('');
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!name.trim()) return;
+    conn.send({ type: 'createProject', name, root: root.trim() || undefined });
+    setName('');
+    setRoot('');
+    onDone?.();
+  };
+  return (
+    <form className="project-form" onSubmit={submit}>
+      <label>
+        Name
+        <input value={name} onChange={(e) => setName(e.target.value)} autoFocus={autoFocus} placeholder="my-app" />
+      </label>
+      <label>
+        Directory on the server
+        <input value={root} onChange={(e) => setRoot(e.target.value)} placeholder={home ?? 'home directory'} spellCheck={false} />
+      </label>
+      <div className="actions">
+        {onDone && (
+          <button type="button" className="ghost" onClick={onDone}>
+            Cancel
+          </button>
+        )}
+        <button type="submit" className="primary" disabled={!name.trim()}>
+          Create project
+        </button>
+      </div>
+    </form>
+  );
+}
+
+// ---------- token screen ----------
+
+function TokenScreen() {
+  const c = useConn();
+  const [token, setToken] = useState('');
+  return (
+    <div className="center">
+      <form
+        className="card"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (token.trim()) conn.signIn(token);
+        }}
+      >
+        <h1>lightshell</h1>
+        <p>
+          Enter this server's password. If no password is set, paste the access token instead: the server prints
+          it when it starts, as the part after <code>#token=</code> in its link.
+        </p>
+        {c.signInError && (
+          <div className="msg error" role="alert">
+            {c.signInError}
+          </div>
+        )}
+        <input
+          type="password"
+          value={token}
+          onChange={(e) => setToken(e.target.value)}
+          autoFocus
+          aria-label="Password or access token"
+          placeholder="Password or access token"
+          autoComplete="current-password"
+        />
+        <button type="submit" className="primary" disabled={!token.trim()}>
+          Sign in
+        </button>
+      </form>
+    </div>
+  );
+}
+
+// ---------- app ----------
+
+export function App() {
+  const c = useConn();
+  const [sel, setSel] = useState<Selection>(loadSelection);
+  const [adding, setAdding] = useState(false);
+  const [sideWidth, setSideWidth] = useStoredWidth('lightshell.sidebar.width', 230);
+  /** Set when the user asks for a new tab, so it is selected once it exists. */
+  const awaitingTab = useRef<{ proj: string; count: number } | null>(null);
+
+  useEffect(() => {
+    localStorage.setItem(SEL_KEY, JSON.stringify(sel));
+  }, [sel]);
+
+  const project = c.projects.find((p) => p.id === sel.proj) ?? c.projects[0];
+  const tab = project ? (project.tabs.find((t) => t.id === sel.tabs[project.id]) ?? project.tabs[0]) : undefined;
+  const isClaude = tab?.type === 'claude';
+  const isFiles = tab?.type === 'files';
+  const state = project && tab && tab.type === 'shell' ? c.tab(project.id, tab.id) : undefined;
+  const claudeState = project && tab && isClaude ? c.claudeTab(project.id, tab.id) : undefined;
+  const loaded = (state ?? claudeState)?.loaded;
+
+  useEffect(() => {
+    if (project && tab && tab.type !== 'files' && !loaded && c.status === 'online') conn.openTab(project.id, tab.id, tab.type);
+  }, [project?.id, tab?.id, loaded, c.status]);
+
+  useEffect(() => {
+    document.title = project ? `${project.name} · lightshell` : 'lightshell';
+  }, [project?.name]);
+
+  useEffect(() => {
+    const want = awaitingTab.current;
+    const p = want && c.projects.find((x) => x.id === want.proj);
+    if (!want || !p || p.tabs.length <= want.count) return;
+    awaitingTab.current = null;
+    const id = p.tabs[p.tabs.length - 1].id;
+    setSel((s) => ({ proj: p.id, tabs: { ...s.tabs, [p.id]: id } }));
+  }, [c.projects]);
+
+  // A path was opened from a shell or Claude tab: show the Files tab it landed in.
+  const revealed = c.revealed;
+  useEffect(() => {
+    if (revealed) setSel((s) => ({ proj: revealed.proj, tabs: { ...s.tabs, [revealed.proj]: revealed.tab } }));
+  }, [revealed]);
+
+  if (c.status === 'needToken') return <TokenScreen />;
+
+  const pickTab = (proj: string, id: string) => setSel((s) => ({ proj, tabs: { ...s.tabs, [proj]: id } }));
+  const home = c.info?.home;
+
+  return (
+    <div className="app">
+      <aside className="sidebar" style={{ width: sideWidth }}>
+        <div className="brand">
+          lightshell
+          <span className={`dot ${c.status}`} title={c.status} />
+        </div>
+        <nav>
+          {c.projects.map((p) => (
+            <div
+              key={p.id}
+              className={`project${p.id === project?.id ? ' active' : ''}`}
+              onClick={() => setSel((s) => ({ ...s, proj: p.id }))}
+            >
+              <div className="line">
+                <Editable
+                  className="name"
+                  value={p.name}
+                  onSave={(name) => conn.send({ type: 'renameProject', proj: p.id, name })}
+                />
+                {p.tabs.some((t) => t.busy) && <span className="spinner" title="A command is running" />}
+                <button
+                  className="x"
+                  title="Delete project"
+                  aria-label={`Delete project ${p.name}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (confirm(`Delete project “${p.name}” with all its tabs and history? Files on disk are not touched.`)) {
+                      conn.send({ type: 'deleteProject', proj: p.id });
+                    }
+                  }}
+                >
+                  ×
+                </button>
+              </div>
+              <div className="sub" title={p.root}>
+                {shortPath(p.root, home)}
+              </div>
+            </div>
+          ))}
+        </nav>
+        {adding ? (
+          <ProjectForm home={home} onDone={() => setAdding(false)} autoFocus />
+        ) : (
+          <button className="ghost add" onClick={() => setAdding(true)}>
+            + New project
+          </button>
+        )}
+        {c.info && (
+          <div className="foot" title={c.info.shell}>
+            {c.info.platform} · v{c.info.version}
+          </div>
+        )}
+      </aside>
+      <Splitter
+        width={sideWidth}
+        onChange={setSideWidth}
+        min={150}
+        keepRight={420}
+        initial={230}
+        label="Resize the project list"
+      />
+
+      <main>
+        {c.status === 'offline' && <div className="banner">Connection lost. Reconnecting…</div>}
+        {c.error && (
+          <div className="banner error" role="alert">
+            {c.error}
+            <button className="x" aria-label="Dismiss" onClick={() => conn.clearError()}>
+              ×
+            </button>
+          </div>
+        )}
+        {!project ? (
+          <div className="center">
+            {c.status === 'connecting' ? (
+              <div className="hint">Connecting…</div>
+            ) : (
+              <div className="card">
+                <h1>Create your first project</h1>
+                <p>A project is a directory on the server with its own set of tabs. Tabs and their history are kept until you delete them.</p>
+                <ProjectForm home={home} autoFocus />
+              </div>
+            )}
+          </div>
+        ) : (
+          <>
+            <div className="tabs" role="tablist">
+              {project.tabs.map((t) => (
+                <div
+                  key={t.id}
+                  role="tab"
+                  aria-selected={t.id === tab?.id}
+                  className={`tab${t.id === tab?.id ? ' active' : ''}`}
+                  onClick={() => pickTab(project.id, t.id)}
+                >
+                  {t.busy ? (
+                    <span className="spinner" />
+                  ) : (
+                    <span className="kind" aria-hidden="true">
+                      {t.type === 'claude' ? '✳' : t.type === 'files' ? '▤' : '$'}
+                    </span>
+                  )}
+                  <Editable
+                    value={t.title}
+                    onSave={(title) => conn.send({ type: 'renameTab', proj: project.id, tab: t.id, title })}
+                  />
+                  <button
+                    className="x"
+                    title="Close tab"
+                    aria-label={`Close tab ${t.title}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (confirm(`Close “${t.title}” and delete its history?`)) {
+                        conn.send({ type: 'closeTab', proj: project.id, tab: t.id });
+                      }
+                    }}
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+              {(['shell', 'claude', 'files'] as const).map((kind) => (
+                <button
+                  key={kind}
+                  className="ghost new-tab"
+                  title={kind === 'claude' ? 'New Claude tab' : kind === 'files' ? 'New Files tab' : 'New shell tab'}
+                  onClick={() => {
+                    awaitingTab.current = { proj: project.id, count: project.tabs.length };
+                    conn.send({ type: 'createTab', proj: project.id, kind });
+                  }}
+                >
+                  + {kind === 'claude' ? 'Claude' : kind === 'files' ? 'Files' : 'Shell'}
+                </button>
+              ))}
+            </div>
+            {tab && isFiles ? (
+              <FilesPane key={tab.id} proj={project.id} tab={tab} root={project.root} />
+            ) : tab && claudeState ? (
+              <ClaudePane key={tab.id} proj={project.id} tab={tab} state={claudeState} />
+            ) : tab && state ? (
+              <Terminal key={tab.id} proj={project.id} tab={tab} state={state} home={home} tick={c.getVersion()} />
+            ) : (
+              <div className="center">
+                <div className="hint">This project has no tabs. Open one from the bar above.</div>
+              </div>
+            )}
+          </>
+        )}
+      </main>
+    </div>
+  );
+}

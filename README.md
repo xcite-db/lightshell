@@ -1,0 +1,172 @@
+# lightshell
+
+A persistent, browser-based development shell. A server runs on the development
+machine; the web client shows projects, each with its own tabs. A shell tab is a
+real shell whose commands are shown as blocks. A Claude tab is a conversation
+with a Claude agent working in the project directory. A Files tab browses the
+server's files and previews them. Everything (tabs, history,
+output, conversations, working directory) is stored in LMDB, so it is still there
+after a restart or from another computer.
+
+## Run
+
+```
+npm install
+npm run build
+npm start
+```
+
+The server prints a link containing the access token; open it in a browser.
+
+Options (flags or environment variables):
+
+| Flag | Variable | Default |
+|---|---|---|
+| `--port` | `LIGHTSHELL_PORT` | `7433` |
+| `--host` | `LIGHTSHELL_HOST` | `127.0.0.1` |
+| `--data` | `LIGHTSHELL_DATA` | `~/.lightshell/data` |
+| | `LIGHTSHELL_SHELL` | bash; on Windows Git Bash, else PowerShell |
+| | `LIGHTSHELL_CLAUDE` | `claude` found on `PATH`, else the copy bundled with the Agent SDK |
+
+### Using it from another computer
+
+By default only the computer running the server can connect. To reach it from
+elsewhere, set a password once and start the server with `--lan`:
+
+```
+npm start -- --set-password
+npm start -- --lan
+```
+
+The server then listens on every network interface and prints the addresses to
+open. The sign-in box takes the password (or the access token); the browser
+remembers the sign-in, so you type it once per browser.
+
+- `--set-password` asks twice without showing the text, stores only a salted
+  hash, and exits. In scripts, put the password in `LIGHTSHELL_PASSWORD`.
+  `--clear-password` removes it.
+- Changing or removing the password replaces the access token, which signs
+  every browser out.
+- After 5 wrong passwords, password sign-in pauses for 30 seconds, doubling up
+  to 15 minutes. The access token keeps working meanwhile.
+- `--lan` is short for `--host 0.0.0.0`. Your firewall may ask to allow it.
+
+### Plain HTTP stays on your network
+
+Plain HTTP is answered only for the computer running the server and the
+networks it is directly connected to (the same subnet as one of its network
+interfaces). A connection from anywhere else, for example through a port
+forwarded on your router, gets a refusal that says what to do instead:
+
+- **SSH tunnel**: `ssh -L 7433:localhost:7433 you@server`, then open
+  `http://localhost:7433/`. The tunnel arrives as the server's own computer,
+  so nothing else is needed.
+- **HTTPS**: start the server with a certificate, and it also listens for
+  HTTPS, which is accepted from anywhere:
+
+  ```
+  npm start -- --lan --cert fullchain.pem --key privkey.pem
+  ```
+
+  HTTPS uses port 7443 (`--https-port`). Any certificate works: one from
+  Let's Encrypt for a domain you own, or a self-signed one, which browsers
+  warn about once. lightshell does not create or renew certificates.
+
+If you reach the server over a VPN whose addresses are not on the server's own
+subnet (Tailscale, WireGuard), list that network as trusted:
+`--trust 100.64.0.0/10`. Several networks are separated by commas.
+
+Two limits to know: on your own network the password still travels
+unencrypted, which is the trade this rule makes; and a proxy on your network
+that forwards outside traffic to lightshell over plain HTTP makes that traffic
+look local.
+
+| Flag | Variable | Default |
+|---|---|---|
+| `--lan` | | off |
+| `--cert`, `--key` | `LIGHTSHELL_CERT`, `LIGHTSHELL_KEY` | none |
+| `--https-port` | `LIGHTSHELL_HTTPS_PORT` | `7443` |
+| `--trust` | `LIGHTSHELL_TRUST` | none |
+
+## Claude tabs
+
+Claude tabs run through the Claude Agent SDK, which drives the Claude Code
+executable on the server. That executable uses its own sign-in and settings:
+sign in once with `claude` in a terminal on the server (or set
+`ANTHROPIC_API_KEY` before starting lightshell). lightshell does not read or
+store those credentials.
+
+- Replies stream in; tool calls are shown as collapsible entries with their input and result.
+- In *Ask first* mode, edits and commands wait for Allow, Always allow or Deny in the tab.
+- Each tab keeps its agent session id, so the conversation resumes after a server restart.
+- When Claude asks a multiple-choice question, the tab shows a form; pick options or type your own answer.
+- Attach images with the Image button, by pasting, or by dropping them on the message box (up to 8 per message; large ones are scaled down in the browser).
+- A message sent while Claude is working is queued and delivered when the turn ends. Queued messages can be removed, and are lost if the server restarts.
+
+Anthropic's terms for the Agent SDK apply. In particular, a product offered to
+other people may not use claude.ai sign-in without Anthropic's approval; use
+API keys for that.
+
+## Files tabs
+
+A Files tab lists a folder on the server and previews the file you choose:
+images, video, audio, plain text, Markdown (rendered or as source) and HTML
+(rendered or as source). Text previews show the first 512 KB. The tab
+remembers its folder and file.
+
+The list has a clickable path, a name filter, and sorting by name, size or date.
+Arrow keys move through it, Enter opens, Backspace goes up a folder. Drag the
+divider between the list and the preview to resize them (double-click resets);
+the project list on the left resizes the same way.
+
+Text, Markdown and HTML files have an **Edit** button. Ctrl+S saves; Markdown
+shows a live rendered preview beside the text. Line endings and a byte-order
+mark are kept as they were. If the file changed on disk while you were editing,
+the save stops and asks before overwriting. Files over 2 MB, or not UTF-8, open
+for viewing only.
+
+File paths in shell output and in Claude's replies are links: click one to open
+it in the project's Files tab (one is made if needed), with its preview. Paths
+may be relative to the command's folder, carry a `:line` suffix, or be bare
+names printed by a command such as `ls some/dir`. Tool calls that touch a file
+get an "Open file" link. The server checks that the path exists, so text that
+only looks like a path just reports that nothing was found.
+
+File contents are served from `/fs/<ticket>/...`, where the ticket is a random
+name for one folder that is only handed out over the authenticated WebSocket
+and is forgotten when the server stops. Every such response is sent with
+`Content-Security-Policy: sandbox`, so an HTML file from disk can run its
+scripts but cannot reach lightshell's access token. Anyone who can sign in to
+lightshell can read every file the server's user can read; the shell tabs
+already allow that.
+
+## Develop
+
+```
+npm run dev:server   # server with reload, port 7433
+npm run dev:web      # Vite dev server, proxies /ws to the server
+npm test             # end-to-end smoke test against a temporary database
+npm run test:claude -w server   # live Claude tab test; uses the signed-in account
+```
+
+## Layout
+
+- `server/src/protocol.ts`: WebSocket messages and record shapes, shared with the client
+- `server/src/store.ts`: storage interface and its LMDB implementation (tables and key layout are described at the top)
+- `server/src/shell.ts`: one PTY shell per tab, cut into command blocks by shell-integration markers
+- `server/src/claude.ts`: one agent session per Claude tab
+- `server/src/files.ts`: folder listings and file contents for Files tabs
+- `server/src/auth.ts`: access token, password and wrong-guess limits
+- `server/src/net.ts`: which clients may use plain HTTP
+- `server/src/manager.ts`: projects, tabs, running commands and conversations
+- `server/src/index.ts`: HTTP, WebSocket and authentication
+- `web/src`: React client; `ansi.ts` renders terminal output as text
+
+## Not there yet
+
+- Full-screen terminal programs (`vim`, `htop`) are not rendered; pagers are replaced by `cat`
+- Tab completion
+- Environment variables are not restored after a restart (the working directory is)
+- zsh and fish
+- Files tabs: creating, renaming and deleting files, uploading, downloading folders, PDF preview, live refresh when files change
+- Claude tabs: slash commands, attachments other than images

@@ -1,0 +1,17 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "lightshell",
+      "runtimeExecutable": "node",
+      "runtimeArgs": [
+        "server/dist/index.js",
+        "--port",
+        "7433",
+        "--data",
+        "data/dev"
+      ],
+      "port": 7433
+    }
+  ]
+}
