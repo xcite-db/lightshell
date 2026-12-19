@@ -580,8 +580,59 @@ async function main(): Promise<void> {
     c.send({ type: 'gitDiff', proj: repo, tab: gtab, path: 'inner/deep.txt' });
     const newDiff = await diffed;
     check('a new file shows as all added', /^\+/m.test(newDiff.diff) && !newDiff.error, newDiff);
+
+    // ---- Worktrees: other checkouts of the repository, and tabs opened in them ----
+    type Trees = Extract<ServerMsg, { type: 'worktrees' }>;
+    const treesAnswer = (op: boolean) => c.wait<Trees>((m) => m.type === 'worktrees' && m.proj === repo && !!m.op === op);
+    let trees = treesAnswer(false);
+    c.send({ type: 'worktrees', proj: repo });
+    let tl = await trees;
+    check('a repository starts with its main checkout only', tl.list.length === 1 && tl.list[0].main && !tl.error, tl);
+    trees = treesAnswer(true);
+    c.send({ type: 'worktreeAdd', proj: repo, name: 'side/work' });
+    tl = await trees;
+    const side = tl.list.find((w) => w.branch === 'side/work');
+    check('a worktree is made on a new branch', !!tl.op?.ok && !!side && !side.main && existsSync(join(side.path, 'b.txt')) && tl.op.added === side.path, tl);
+    trees = treesAnswer(true);
+    c.send({ type: 'worktreeAdd', proj: repo, name: 'side/work' });
+    check('a branch is not checked out twice', /already checked out/.test((await trees).op?.error ?? ''));
+    trees = treesAnswer(true);
+    c.send({ type: 'worktreeAdd', proj: repo, name: 'bad..name' });
+    check('a name git refuses is reported', (await trees).op?.ok === false);
+    if (side) {
+      c.send({ type: 'createTab', proj: repo, kind: 'changes', cwd: side.path });
+      await c.wait((m) => m.type === 'projects' && m.projects.at(-1)!.tabs.some((t) => t.cwd === side.path));
+      const wtab = c.projects.at(-1)!.tabs.find((t) => t.cwd === side.path)!;
+      check('a tab can be opened in a worktree', wtab.cwd === side.path, wtab);
+      writeFileSync(join(side.path, 'b.txt'), 'changed in the worktree');
+      let wst = c.wait<Extract<ServerMsg, { type: 'gitStatus' }>>((m) => m.type === 'gitStatus' && m.tab === wtab.id);
+      c.send({ type: 'gitStatus', proj: repo, tab: wtab.id });
+      const inSide = await wst;
+      check('its Changes tab shows the worktree, not the main checkout', inSide.branch === 'side/work' && inSide.files.length === 1 && inSide.files[0].path === 'b.txt', inSide);
+      wst = c.wait<Extract<ServerMsg, { type: 'gitStatus' }>>((m) => m.type === 'gitStatus' && m.tab === gtab);
+      c.send({ type: 'gitStatus', proj: repo, tab: gtab });
+      check('the main checkout does not list the worktree as a new file', !(await wst).files.some((f) => f.path.startsWith('.claude')));
+      trees = treesAnswer(true);
+      c.send({ type: 'worktreeRemove', proj: repo, path: side.path });
+      tl = await trees;
+      check('a worktree with uncommitted changes is not removed unasked', tl.op?.ok === false && !!tl.op.dirty && existsSync(side.path), tl.op);
+      trees = treesAnswer(true);
+      c.send({ type: 'worktreeRemove', proj: repo, path: tl.list[0].path });
+      check('the main checkout cannot be removed', (await trees).op?.ok === false);
+      trees = treesAnswer(true);
+      const back = c.wait((m) => m.type === 'projects' && m.projects.at(-1)!.tabs.find((t) => t.id === wtab.id)?.cwd === c.projects.at(-1)!.root, 5000).then(() => true, () => false);
+      c.send({ type: 'worktreeRemove', proj: repo, path: side.path, force: true });
+      tl = await trees;
+      check('it is removed when asked to anyway', !!tl.op?.ok && tl.list.length === 1 && !existsSync(side.path), tl);
+      check('its tab goes back to the project folder', await back, c.projects.at(-1)!.tabs);
+    }
+    const bad = c.wait<Extract<ServerMsg, { type: 'error' }>>((m) => m.type === 'error');
+    c.send({ type: 'createTab', proj: repo, cwd: join(filesDir, 'nowhere') });
+    check('a tab is not opened in a folder that does not exist', /not a directory/.test((await bad).message));
+
     c.send({ type: 'deleteProject', proj: repo });
     await c.wait((m) => m.type === 'projects' && m.projects.length === before);
+    rmSync(join(filesDir, '.claude'), { recursive: true, force: true });
     rmSync(join(filesDir, '.git'), { recursive: true, force: true });
     writeFileSync(join(filesDir, 'a.md'), '# title');
   }
@@ -647,6 +698,15 @@ async function main(): Promise<void> {
   const chist = c.wait<Extract<ServerMsg, { type: 'claudeHistory' }>>((m) => m.type === 'claudeHistory' && m.tab === ctab);
   c.send({ type: 'openTab', proj, tab: ctab });
   check('a Claude tab opens with a command list', Array.isArray((await chist).commands));
+  check('a Claude tab opens with its list of subagents and background commands', Array.isArray((await chist).tasks));
+
+  // ---- Tabs can be put in another order ----
+  const ids = c.projects[0].tabs.map((t) => t.id);
+  const want = [ids[2], ids[0], ids[1]];
+  const moved = c.wait((m) => m.type === 'projects' && m.projects[0].tabs.map((t) => t.id).join() === want.join(), 3000).then(() => true, () => false);
+  c.send({ type: 'orderTabs', proj, order: [ids[2], 'no-such-tab', ids[0]] });
+  check('tabs can be reordered; unknown ids are dropped and unnamed tabs keep their place', await moved, c.projects[0].tabs.map((t) => t.id));
+
   c.send({ type: 'closeTab', proj, tab: ctab });
   await c.wait((m) => m.type === 'projects' && m.projects[0].tabs.length === 2);
 

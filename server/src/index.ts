@@ -196,8 +196,20 @@ async function handle(ws: WebSocket, viewer: Viewer, m: ClientMsg): Promise<void
     case 'deleteProject':
       return manager.deleteProject(m.proj);
     case 'createTab':
-      await manager.createTab(m.proj, m.title, m.kind);
+      await manager.createTab(m.proj, m.title, m.kind, m.cwd === undefined ? undefined : String(m.cwd));
       return;
+    case 'orderTabs':
+      return manager.orderTabs(m.proj, m.order);
+    case 'worktrees':
+      return send(ws, await manager.worktrees(m.proj));
+    case 'worktreeAdd':
+      return send(ws, await manager.worktreeAdd(m.proj, String(m.name ?? '')));
+    case 'worktreeRemove':
+      return send(ws, await manager.worktreeRemove(m.proj, String(m.path ?? ''), !!m.force));
+    case 'claudeTaskStop':
+      return manager.claudeTaskStop(m.proj, m.tab, String(m.id));
+    case 'claudeTaskBackground':
+      return manager.claudeTaskBackground(m.proj, m.tab, String(m.id));
     case 'renameTab':
       return manager.renameTab(m.proj, m.tab, String(m.title ?? ''));
     case 'closeTab':

@@ -43,6 +43,46 @@ export interface FsEntry {
   mtime: number;
 }
 
+/** A git worktree of a project's repository: another checkout of it, on its own branch. */
+export interface Worktree {
+  /** Absolute path on the server. */
+  path: string;
+  /** Short branch name; unset when no branch is checked out. */
+  branch?: string;
+  /** Short commit id. */
+  head?: string;
+  /** The checkout the repository was made in; it cannot be removed. */
+  main: boolean;
+  locked?: boolean;
+  /** Its folder is gone; git only still remembers it. */
+  missing?: boolean;
+}
+
+/** Work a Claude session runs beside its main thread: a subagent, a background command, a monitor. */
+export interface ClaudeTask {
+  id: string;
+  /** 'agent', 'shell', or what Claude Code calls any other kind. */
+  kind: string;
+  /** Subagents: the agent type, such as "Explore". */
+  agent?: string;
+  description: string;
+  status: 'running' | 'completed' | 'failed' | 'stopped';
+  /** True when Claude is not waiting for it; false while the call that started it blocks the turn. */
+  background: boolean;
+  /** The tool call that started it; its work is shown under that call. */
+  tool?: string;
+  /** The subagent that started it, if one did. */
+  parent?: string;
+  started: number;
+  ended?: number;
+  /** The latest one-line status, or how it ended. */
+  summary?: string;
+  /** The tool it used last. */
+  lastTool?: string;
+  tokens?: number;
+  toolUses?: number;
+}
+
 /** Permission modes a Claude tab can be put in. */
 export type ClaudeMode = 'default' | 'acceptEdits' | 'plan' | 'auto';
 
@@ -91,6 +131,8 @@ export interface TabMeta {
   model?: string;
   /** Claude tabs: the model the user picked; unset means Claude Code's default. */
   wantModel?: string;
+  /** Claude tabs: the worktree Claude moved its work into, while it is in one. */
+  tree?: string;
 }
 
 export interface CommandRec {
@@ -173,7 +215,8 @@ export type ClaudeEventBody =
 export type ClaudeEvent = ClaudeEventBody & { seq: number; ts: number };
 
 export interface ProjectView extends ProjectMeta {
-  tabs: (TabMeta & { busy: boolean })[];
+  /** `bg`: Claude tabs, the number of background tasks still running. */
+  tabs: (TabMeta & { busy: boolean; bg?: number })[];
 }
 
 export interface ServerInfo {
@@ -191,7 +234,20 @@ export type ClientMsg =
   | { type: 'createProject'; name: string; root?: string }
   | { type: 'renameProject'; proj: string; name: string }
   | { type: 'deleteProject'; proj: string }
-  | { type: 'createTab'; proj: string; title?: string; kind?: TabType }
+  /** `cwd`: the folder the tab starts in, such as a worktree; the project's folder when left out. */
+  | { type: 'createTab'; proj: string; title?: string; kind?: TabType; cwd?: string }
+  /** Puts the project's tabs in this order; tabs left out keep their place after the listed ones. */
+  | { type: 'orderTabs'; proj: string; order: string[] }
+  /** Asks for the worktrees of the project's repository. */
+  | { type: 'worktrees'; proj: string }
+  /** Makes a worktree on branch `name`, which is created from the current commit when it does not exist. */
+  | { type: 'worktreeAdd'; proj: string; name: string }
+  /** `force` also removes one with uncommitted changes. */
+  | { type: 'worktreeRemove'; proj: string; path: string; force?: boolean }
+  /** Stops one subagent or background command of a Claude tab. */
+  | { type: 'claudeTaskStop'; proj: string; tab: string; id: string }
+  /** Lets the turn go on while a subagent or command Claude is waiting for keeps running. */
+  | { type: 'claudeTaskBackground'; proj: string; tab: string; id: string }
   | { type: 'renameTab'; proj: string; tab: string; title: string }
   | { type: 'closeTab'; proj: string; tab: string }
   | { type: 'openTab'; proj: string; tab: string; before?: number; limit?: number }
@@ -300,7 +356,12 @@ export type ServerMsg =
       commands: SlashCmd[];
       /** Models for the model menu; empty until a session has reported them. */
       models: ModelChoice[];
+      /** Subagents and background commands of the running session. */
+      tasks: ClaudeTask[];
     }
+  | { type: 'claudeTasks'; proj: string; tab: string; tasks: ClaudeTask[] }
+  /** The project's worktrees: the answer to worktrees, and sent to everyone when they change. `op` is set on the answer to an add or remove. */
+  | { type: 'worktrees'; proj: string; list: Worktree[]; error?: string; op?: { ok: boolean; added?: string; error?: string; dirty?: boolean } }
   | { type: 'claudeModels'; proj: string; tab: string; models: ModelChoice[] }
   | { type: 'claudeCommands'; proj: string; tab: string; commands: SlashCmd[] }
   | { type: 'claudeQueue'; proj: string; tab: string; queued: QueuedMsg[] }

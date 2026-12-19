@@ -7,7 +7,9 @@ import type {
   SlashCmd,
   FileInfo,
   ClaudeEvent,
+  ClaudeTask,
   ClientMsg,
+  Worktree,
   CommandRec,
   ProjectView,
   QueuedMsg,
@@ -43,6 +45,16 @@ export interface ClaudeTabState {
   /** Slash commands for the command menu. */
   commands: SlashCmd[];
   models: ModelChoice[];
+  /** Subagents and background commands of the running session. */
+  tasks: ClaudeTask[];
+}
+
+export interface WorktreeState {
+  list: Worktree[];
+  /** Why there is no list, such as the project not being a git repository. */
+  error?: string;
+  /** Outcome of the latest add or remove; `n` changes with every answer. */
+  op?: { n: number; ok: boolean; added?: string; error?: string; dirty?: boolean };
 }
 
 type FsListMsg = Extract<ServerMsg, { type: 'fsList' }>;
@@ -90,6 +102,9 @@ class Conn {
   claude = new Map<string, ClaudeTabState>();
   files = new Map<string, FilesTabState>();
   browsers = new Map<string, BrowserTabState>();
+  /** Worktrees of each project's repository, once asked for. */
+  worktrees = new Map<string, WorktreeState>();
+  private worktreesAsked = new Set<string>();
   private frameListeners = new Map<string, (f: BrowserFrame) => void>();
   /** Full-screen programs: what they drew before their pane was ready, and the pane once it is. */
   private termBacklog = new Map<string, string>();
@@ -185,6 +200,7 @@ class Conn {
       // File links are only valid for the server process that issued them.
       this.files.clear();
       this.browsers.clear();
+      this.worktreesAsked.clear();
       this.notify();
       const delay = Math.min(5000, 300 * 2 ** this.retry++);
       setTimeout(() => this.connect(), delay);
@@ -209,7 +225,7 @@ class Conn {
     const k = tabKey(proj, tab);
     let t = this.claude.get(k);
     if (!t) {
-      t = { loaded: false, events: [], more: false, loadingMore: false, live: '', queued: [], commands: [], models: [] };
+      t = { loaded: false, events: [], more: false, loadingMore: false, live: '', queued: [], commands: [], models: [], tasks: [] };
       this.claude.set(k, t);
     }
     return t;
@@ -223,6 +239,27 @@ class Conn {
       this.browsers.set(k, t);
     }
     return t;
+  }
+
+  /** Puts a project's tabs in a new order, here at once and on the server. */
+  orderTabs(proj: string, order: string[]): void {
+    this.projects = this.projects.map((p) => {
+      if (p.id !== proj) return p;
+      const byId = new Map(p.tabs.map((t) => [t.id, t]));
+      const named = order.flatMap((id) => byId.get(id) ?? []);
+      return { ...p, tabOrder: order, tabs: [...named, ...p.tabs.filter((t) => !order.includes(t.id))] };
+    });
+    this.send({ type: 'orderTabs', proj, order });
+    this.notify();
+  }
+
+  /** The project's worktrees; asks the server for them the first time. */
+  worktreesOf(proj: string): WorktreeState | undefined {
+    if (!this.worktreesAsked.has(proj) && this.status === 'online') {
+      this.worktreesAsked.add(proj);
+      this.send({ type: 'worktrees', proj });
+    }
+    return this.worktrees.get(proj);
   }
 
   /** What a full-screen program draws goes straight to its terminal; earlier drawing is replayed first. */
@@ -515,12 +552,24 @@ class Conn {
           t.queued = m.queued;
           t.commands = m.commands;
           t.models = m.models;
+          t.tasks = m.tasks;
           t.loaded = true;
         } else {
           t.events = [...m.events, ...t.events];
           t.loadingMore = false;
         }
         t.more = m.more;
+        break;
+      }
+      case 'claudeTasks': {
+        const t = this.claude.get(tabKey(m.proj, m.tab));
+        if (!t) return;
+        t.tasks = m.tasks;
+        break;
+      }
+      case 'worktrees': {
+        const old = this.worktrees.get(m.proj);
+        this.worktrees.set(m.proj, { list: m.list, error: m.error, op: m.op ? { ...m.op, n: (old?.op?.n ?? 0) + 1 } : old?.op });
         break;
       }
       case 'claudeModels':

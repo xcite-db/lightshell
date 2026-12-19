@@ -22,12 +22,22 @@ import {
   type SDKUserMessage,
   type SlashCommand,
 } from '@anthropic-ai/claude-agent-sdk';
-import type { ClaudeEventBody, ClaudeMode, ImageData, ModelChoice, SlashCmd } from './protocol.js';
+import type { ClaudeEventBody, ClaudeMode, ClaudeTask, ImageData, ModelChoice, SlashCmd } from './protocol.js';
 
 /** The tool Claude uses to ask the user multiple-choice questions. */
 const QUESTION_TOOL = 'AskUserQuestion';
 const RESULT_CHARS = 20_000;
 const INPUT_CHARS = 50_000;
+/** Finished subagents and background commands stay listed up to this many. */
+const KEEP_TASKS = 30;
+const WORKTREE_TOOLS = new Set(['EnterWorktree', 'ExitWorktree']);
+
+/** What Claude Code calls a kind of task, as the name shown for it. */
+function taskKind(type: string | undefined): string {
+  if (!type || type === 'local_agent' || type === 'subagent') return 'agent';
+  if (type === 'local_bash' || type === 'shell') return 'shell';
+  return type.replace(/^local_/, '').replace(/_/g, ' ');
+}
 
 let located: string | null | undefined;
 
@@ -102,6 +112,15 @@ export interface ClaudeCallbacks {
   models(list: ModelChoice[]): void;
   /** The current turn is over; the session is ready for the next message. */
   idle(): void;
+  /** Claude started a turn by itself, for example to report what a background task found. */
+  woke(): void;
+  /** The subagents and background commands changed. */
+  tasks(list: ClaudeTask[]): void;
+  /**
+   * Claude moved its work into a worktree (its path) or back out of one (undefined).
+   * null: where Claude works is unchanged, but the repository's worktrees may have changed.
+   */
+  worktree(path: string | undefined | null): void;
   /** The process is gone. `error` is set when it did not end on request. */
   closed(error?: string): void;
 }
@@ -152,6 +171,9 @@ export class ClaudeSession {
   /** Commands that only make sense in Claude Code's own terminal. */
   private terminalOnly = new Set<string>();
   private askedCommands = false;
+  private tasks = new Map<string, ClaudeTask>();
+  /** Calls of the tools that move Claude between worktrees, by tool-call id. */
+  private treeCalls = new Map<string, string>();
 
   constructor(
     cwd: string,
@@ -266,6 +288,132 @@ export class ClaudeSession {
     if (!this.dead) await this.q.setPermissionMode(mode).catch(() => undefined);
   }
 
+  get taskList(): ClaudeTask[] {
+    return [...this.tasks.values()];
+  }
+
+  /** Stops one subagent or background command. */
+  async stopTask(id: string): Promise<void> {
+    if (this.dead) return;
+    if (this.tasks.get(id)?.status !== 'running') throw new Error('this task is no longer running');
+    await this.q.stopTask(id);
+  }
+
+  /** Stops waiting for a task the turn is blocked on; it keeps running in the background. */
+  async backgroundTask(id: string): Promise<void> {
+    const t = this.tasks.get(id);
+    if (this.dead || !t || t.status !== 'running') throw new Error('this task is no longer running');
+    if (t.background) return;
+    if (!t.tool || !(await this.q.backgroundTasks(t.tool))) throw new Error('this task could not be moved to the background');
+  }
+
+  private patchTask(id: string, patch: Partial<ClaudeTask>): void {
+    const cur = this.tasks.get(id);
+    if (!cur) return;
+    const next = { ...cur, ...patch };
+    if (next.status !== 'running' && next.ended === undefined) next.ended = Date.now();
+    this.tasks.set(id, next);
+    this.reportTasks();
+  }
+
+  private reportTasks(): void {
+    const done = [...this.tasks.values()].filter((t) => t.status !== 'running');
+    for (const t of done.slice(0, Math.max(0, done.length - KEEP_TASKS))) this.tasks.delete(t.id);
+    this.cb.tasks(this.taskList);
+  }
+
+  /** Subagents, background commands and the like, as Claude Code reports them starting, moving on and ending. */
+  private handleTask(m: Extract<SDKMessage, { type: 'system' }>): boolean {
+    switch (m.subtype) {
+      case 'task_started': {
+        if (m.ambient || m.skip_transcript) return true;
+        const old = this.tasks.get(m.task_id);
+        this.tasks.set(m.task_id, {
+          id: m.task_id,
+          kind: taskKind(m.task_type),
+          agent: m.subagent_type ?? old?.agent,
+          description: m.description || old?.description || '',
+          status: 'running',
+          background: !!m.is_backgrounded,
+          tool: m.tool_use_id ?? old?.tool,
+          parent: m.parent_task_id ?? old?.parent,
+          started: old?.started ?? Date.now(),
+          tokens: old?.tokens,
+          toolUses: old?.toolUses,
+        });
+        this.reportTasks();
+        return true;
+      }
+      case 'task_progress':
+        // Here the description is what the task is doing right now, not what it is for.
+        this.patchTask(m.task_id, {
+          tokens: m.usage.total_tokens,
+          toolUses: m.usage.tool_uses,
+          lastTool: m.last_tool_name ?? this.tasks.get(m.task_id)?.lastTool,
+          ...(m.summary || m.description ? { summary: (m.summary || m.description).slice(0, 300) } : {}),
+        });
+        return true;
+      case 'task_updated': {
+        const p = m.patch;
+        const status = p.status === 'completed' || p.status === 'failed' ? p.status : p.status === 'killed' ? 'stopped' : undefined;
+        this.patchTask(m.task_id, {
+          ...(status ? { status } : {}),
+          ...(p.description ? { description: p.description } : {}),
+          ...(p.is_backgrounded !== undefined ? { background: p.is_backgrounded } : {}),
+          ...(p.error ? { summary: p.error.slice(0, 300) } : {}),
+        });
+        return true;
+      }
+      case 'task_notification':
+        this.patchTask(m.task_id, {
+          status: m.status,
+          // For one that completed, the summary is a note to Claude about where the report went.
+          summary: m.status === 'completed' ? undefined : m.summary?.slice(0, 300) || this.tasks.get(m.task_id)?.summary,
+          ...(m.usage ? { tokens: m.usage.total_tokens, toolUses: m.usage.tool_uses } : {}),
+        });
+        // A subagent may have made or removed a worktree of its own.
+        this.cb.worktree(null);
+        return true;
+      case 'background_tasks_changed': {
+        // The full set of what runs in the background: add what is new, end what has left without a word.
+        const live = new Set<string>();
+        for (const t of m.tasks) {
+          if (t.ambient) continue;
+          live.add(t.task_id);
+          const cur = this.tasks.get(t.task_id);
+          if (cur?.status === 'running') {
+            if (!cur.background) this.tasks.set(t.task_id, { ...cur, background: true });
+          } else if (!cur) {
+            this.tasks.set(t.task_id, {
+              id: t.task_id,
+              kind: taskKind(t.task_type),
+              agent: t.subagent_type,
+              description: t.description,
+              status: 'running',
+              background: true,
+              parent: t.parent_task_id,
+              started: Date.now(),
+            });
+          }
+        }
+        for (const t of this.tasks.values()) {
+          if (t.status === 'running' && t.background && !live.has(t.id)) this.tasks.set(t.id, { ...t, status: 'stopped', ended: Date.now() });
+        }
+        this.reportTasks();
+        return true;
+      }
+      default:
+        return false;
+    }
+  }
+
+  /** A turn Claude starts by itself still counts as working, so messages sent meanwhile wait for it. */
+  private wake(): void {
+    if (this.busy || this.dead || this.closing) return;
+    this.busy = true;
+    this.cb.woke();
+  }
+
   /** Set when Claude Code reported that it is not signed in. */
   authFailed = false;
 
@@ -303,12 +451,18 @@ export class ClaudeSession {
     }
     this.pending.clear();
     this.busy = false;
+    if (this.tasks.size) {
+      // Nothing outlives the process.
+      for (const t of this.tasks.values()) if (t.status === 'running') this.tasks.set(t.id, { ...t, status: 'stopped', ended: Date.now() });
+      this.cb.tasks(this.taskList);
+    }
     this.cb.closed(this.closing ? undefined : (error ?? 'the Claude process exited'));
   }
 
   private handle(m: SDKMessage): void {
     switch (m.type) {
       case 'system':
+        if (this.handleTask(m)) break;
         if (m.subtype === 'init') {
           this.cb.started({ sessionId: m.session_id, model: m.model });
           this.terminalOnly = new Set(m.terminal_slash_commands ?? []);
@@ -337,12 +491,14 @@ export class ClaudeSession {
       case 'stream_event': {
         if (m.parent_tool_use_id) break;
         const ev = m.event;
+        if (ev.type === 'message_start') this.wake();
         if (ev.type === 'content_block_delta' && ev.delta.type === 'text_delta') this.cb.delta(ev.delta.text);
         break;
       }
       case 'assistant': {
         const parent = m.parent_tool_use_id ?? undefined;
         if (m.error === 'authentication_failed') this.authFailed = true;
+        if (!parent) this.wake();
         for (const block of m.message.content) {
           if (block.type === 'text') {
             // With an error, the text is only Claude Code's own short notice; ours replaces it.
@@ -350,6 +506,7 @@ export class ClaudeSession {
           } else if (block.type === 'thinking') {
             if (block.thinking.trim()) this.cb.event({ k: 'thinking', text: block.thinking, parent });
           } else if (block.type === 'tool_use') {
+            if (!parent && WORKTREE_TOOLS.has(block.name)) this.treeCalls.set(block.id, block.name);
             this.cb.event({ k: 'tool', id: block.id, name: block.name, input: trimInput(block.input), parent });
           }
         }
@@ -362,11 +519,21 @@ export class ClaudeSession {
         for (const block of content) {
           if (block.type === 'tool_result') {
             this.cb.toolResult(block.tool_use_id, resultText(block.content), !!block.is_error);
+            const moved = this.treeCalls.get(block.tool_use_id);
+            if (moved) {
+              this.treeCalls.delete(block.tool_use_id);
+              const path = (m.tool_use_result as { worktreePath?: unknown } | undefined)?.worktreePath;
+              if (block.is_error) continue;
+              if (moved === 'ExitWorktree') this.cb.worktree(undefined);
+              else this.cb.worktree(typeof path === 'string' && path ? path : null);
+            }
           }
         }
         break;
       }
       case 'result':
+        // A background task that ended can close a turn in which Claude said nothing.
+        if (!this.busy && m.subtype === 'success' && !m.is_error) break;
         this.cb.event({
           k: 'result',
           ok: m.subtype === 'success' && !m.is_error,

@@ -1,5 +1,5 @@
-import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import type { ClaudeEvent, ClaudeMode, ProjectView } from '../../server/src/protocol.ts';
+import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import type { ClaudeEvent, ClaudeMode, ClaudeTask, ProjectView } from '../../server/src/protocol.ts';
 import { conn, useConn, type ClaudeTabState } from './conn.ts';
 import { Markdown } from './markdown.tsx';
 import { PathContext } from './paths.tsx';
@@ -15,6 +15,13 @@ const MODES: { value: ClaudeMode; label: string; hint: string }[] = [
 ];
 
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
+
+/** A tool call the user asked to be shown; `done` once the view has moved to it. */
+interface Reveal {
+  id: string;
+  done: boolean;
+}
+const RevealContext = createContext<Reveal | null>(null);
 
 // ---------- image attachments ----------
 
@@ -223,6 +230,16 @@ const Tool = memo(function Tool({ e, proj, tab }: { e: ToolEvent; proj: string; 
   const [open, setOpen] = useState(false);
   const shown = open || asking;
   const openPath = useContext(PathContext);
+  const reveal = useContext(RevealContext);
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!reveal || reveal.done || reveal.id !== e.id) return;
+    reveal.done = true;
+    box.current?.scrollIntoView({ block: 'center' });
+    box.current?.classList.add('flash');
+    const timer = window.setTimeout(() => box.current?.classList.remove('flash'), 1600);
+    return () => clearTimeout(timer);
+  }, [reveal, e.id]);
   const i = (e.input ?? {}) as Record<string, unknown>;
   const filePath = str(i.file_path) || str(i.notebook_path);
   const decide = (decision: 'allow' | 'always' | 'deny') =>
@@ -237,7 +254,7 @@ const Tool = memo(function Tool({ e, proj, tab }: { e: ToolEvent; proj: string; 
           ? 'running'
           : 'done';
   return (
-    <div className={`tool ${state}${e.parent ? ' nested' : ''}`}>
+    <div ref={box} className={`tool ${state}${e.parent ? ' nested' : ''}`}>
       <div className="tool-row">
       <button className="tool-head" onClick={() => setOpen(!open)} aria-expanded={shown}>
         <span className="caret" aria-hidden="true">
@@ -319,7 +336,7 @@ const Entry = memo(function Entry({ e, proj, tab }: { e: ClaudeEvent; proj: stri
         </details>
       );
     case 'tool':
-      if (e.name === 'AskUserQuestion') return <Questions e={e} proj={proj} tab={tab} />;
+      if (e.name === QUESTION_TOOL) return <Questions e={e} proj={proj} tab={tab} />;
       return <Tool e={e} proj={proj} tab={tab} />;
     case 'result':
       return (
@@ -341,11 +358,230 @@ const Entry = memo(function Entry({ e, proj, tab }: { e: ClaudeEvent; proj: stri
   }
 });
 
+// ---------- runs of tool calls ----------
+
+const QUESTION_TOOL = 'AskUserQuestion';
+
+/** Work between two messages: tool calls, the thinking around them, and what subagents say. */
+const isWork = (e: ClaudeEvent): boolean =>
+  (e.k === 'tool' && e.name !== QUESTION_TOOL) || e.k === 'thinking' || (e.k === 'text' && !!e.parent);
+
+type Item = { one: ClaudeEvent } | { run: ClaudeEvent[] };
+
+/** Folds each run of two or more tool calls into one item, which is shown as a single line until opened. */
+function fold(events: ClaudeEvent[]): Item[] {
+  const out: Item[] = [];
+  let run: ClaudeEvent[] = [];
+  const flush = () => {
+    if (run.filter((e) => e.k === 'tool').length >= 2) out.push({ run });
+    else for (const e of run) out.push({ one: e });
+    run = [];
+  };
+  for (const e of events) {
+    if (isWork(e)) run.push(e);
+    else {
+      flush();
+      out.push({ one: e });
+    }
+  }
+  flush();
+  return out;
+}
+
+/** Runs the user opened, by tab and first entry, so they stay open when the tab is left and shown again. */
+const openRuns = new Set<string>();
+
+const Run = memo(
+  function Run({ events, proj, tab }: { events: ClaudeEvent[]; proj: string; tab: string }) {
+    const id = `${proj}#${tab}#${events[0].seq}`;
+    const [open, setOpen] = useState(() => openRuns.has(id));
+    const tools = events.filter((e): e is ToolEvent => e.k === 'tool');
+    const asking = tools.some((e) => e.perm === 'pending');
+    const running = tools.some((e) => e.result === undefined && (!e.perm || e.perm === 'allow' || e.perm === 'always'));
+    const failed = tools.filter((e) => e.isError).length;
+    const refused = tools.filter((e) => e.perm === 'deny' || e.perm === 'expired').length;
+    const shown = open || asking;
+    const toggle = (next: boolean) => {
+      setOpen(next);
+      if (next) openRuns.add(id);
+      else openRuns.delete(id);
+    };
+
+    // A call that was asked for by name is inside this run: open up so it can be shown.
+    const reveal = useContext(RevealContext);
+    useEffect(() => {
+      if (reveal && !reveal.done && tools.some((e) => e.id === reveal.id)) toggle(true);
+    }, [reveal]);
+
+    const names: string[] = [];
+    const counts = new Map<string, number>();
+    for (const e of tools) {
+      const n = toolLabel(e.name);
+      if (!counts.has(n)) names.push(n);
+      counts.set(n, (counts.get(n) ?? 0) + 1);
+    }
+    const last = tools[tools.length - 1];
+    return (
+      <div className={`run${shown ? ' open' : ''}${asking ? ' asking' : ''}`}>
+        <button className="run-head" onClick={() => toggle(!open)} aria-expanded={shown} title={shown ? 'Hide these tool calls' : 'Show these tool calls'}>
+          <span className="caret" aria-hidden="true">
+            {shown ? '▾' : '▸'}
+          </span>
+          <span className="tool-name">{tools.length} tool calls</span>
+          <span className="tool-sum">
+            {running && !shown
+              ? `${toolLabel(last.name)} ${summary(last)}`
+              : names.map((n) => (counts.get(n)! > 1 ? `${n} ×${counts.get(n)}` : n)).join(', ')}
+          </span>
+          {running && <span className="spinner" />}
+          {failed > 0 && <span className="badge bad">{failed} failed</span>}
+          {refused > 0 && <span className="badge warn">{refused} not run</span>}
+        </button>
+        {shown && (
+          <div className="run-body">
+            {events.map((e) => (
+              <Entry key={e.seq} e={e} proj={proj} tab={tab} />
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  },
+  (a, b) => a.proj === b.proj && a.tab === b.tab && a.events.length === b.events.length && a.events.every((e, i) => e === b.events[i]),
+);
+
+// ---------- subagents and background commands ----------
+
+function elapsed(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s} s`;
+  if (s < 3600) return `${Math.floor(s / 60)} m ${s % 60} s`;
+  return `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} m`;
+}
+
+const tokens = (n: number): string => (n >= 1000 ? `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1)}k tokens` : `${n} tokens`);
+
+/** Tasks the user cleared from the list, by tab. */
+const clearedTasks = new Map<string, Set<string>>();
+
+function Tasks({ tasks, proj, tab, onShow }: { tasks: ClaudeTask[]; proj: string; tab: string; onShow: (toolId: string) => void }) {
+  const tabKey = `${proj}#${tab}`;
+  const [open, setOpen] = useState(true);
+  const [, repaint] = useState(0);
+  const cleared = clearedTasks.get(tabKey);
+  const list = tasks.filter((t) => !cleared?.has(t.id));
+  const running = list.filter((t) => t.status === 'running');
+  const background = running.filter((t) => t.background).length;
+  const waitedFor = running.length - background;
+  const finished = list.length - running.length;
+
+  // Running times move on by themselves.
+  useEffect(() => {
+    if (!running.length || !open) return;
+    const timer = window.setInterval(() => repaint((n) => n + 1), 1000);
+    return () => clearInterval(timer);
+  }, [running.length > 0, open]);
+
+  if (!list.length) return null;
+  const clear = () => {
+    clearedTasks.set(tabKey, new Set([...(cleared ?? []), ...list.filter((t) => t.status !== 'running').map((t) => t.id)]));
+    repaint((n) => n + 1);
+  };
+  const title = [
+    background ? `${background} running in the background` : '',
+    waitedFor ? `${waitedFor} being waited for` : '',
+    finished ? `${finished} finished` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  const now = Date.now();
+  // Running first, the newest on top; what a subagent started comes right under it.
+  const byAge = [...list].sort((a, b) => Number(b.status === 'running') - Number(a.status === 'running') || b.started - a.started);
+  const ids = new Set(list.map((t) => t.id));
+  const rows: (ClaudeTask & { child?: boolean })[] = [];
+  for (const t of byAge) {
+    if (t.parent && ids.has(t.parent)) continue;
+    rows.push(t, ...byAge.filter((x) => x.parent === t.id).map((x) => ({ ...x, child: true })));
+  }
+
+  return (
+    <section className="tasks" aria-label="Subagents and background commands">
+      <div className="tasks-head">
+        <button className="tasks-toggle" onClick={() => setOpen(!open)} aria-expanded={open}>
+          <span className="caret" aria-hidden="true">
+            {open ? '▾' : '▸'}
+          </span>
+          {running.length > 0 && <span className="spinner" />}
+          <span>{title}</span>
+        </button>
+        {open && finished > 0 && (
+          <button className="link" onClick={clear} title="Take the finished ones off this list">
+            Clear finished
+          </button>
+        )}
+      </div>
+      {open && (
+        <ul>
+          {rows.map((t) => {
+            const live = t.status === 'running';
+            const facts = [
+              live ? (t.background ? 'in the background' : t.child ? 'its agent is waiting' : 'Claude is waiting') : t.status === 'stopped' ? 'stopped' : t.status,
+              elapsed((t.ended ?? now) - t.started),
+              t.toolUses ? `${t.toolUses} tool ${t.toolUses === 1 ? 'call' : 'calls'}` : '',
+              t.tokens ? tokens(t.tokens) : '',
+            ].filter(Boolean);
+            const note = (t.summary !== t.description && t.summary) || (live && t.lastTool ? `Using ${toolLabel(t.lastTool)}` : '');
+            return (
+              <li key={t.id} className={`task ${t.status}${t.child ? ' child' : ''}`}>
+                <span className="task-mark" aria-hidden="true">
+                  {live ? <span className="spinner" /> : t.status === 'completed' ? '✓' : t.status === 'failed' ? '✕' : '■'}
+                </span>
+                <span className="task-main">
+                  <span className="task-line">
+                    <span className="badge">{t.kind === 'agent' ? t.agent || 'Agent' : t.kind === 'shell' ? 'Shell' : t.kind}</span>
+                    <span className="task-desc" title={t.description}>
+                      {t.description || 'No description'}
+                    </span>
+                  </span>
+                  <span className="task-facts">
+                    {facts.join(' · ')}
+                    {note ? ` · ${note}` : ''}
+                  </span>
+                </span>
+                {t.tool && (
+                  <button className="link" onClick={() => onShow(t.tool!)} title="Go to where this was started in the conversation">
+                    Show
+                  </button>
+                )}
+                {live && !t.background && t.tool && (
+                  <button
+                    className="ghost bordered small"
+                    onClick={() => conn.send({ type: 'claudeTaskBackground', proj, tab, id: t.id })}
+                    title="Let Claude go on while this keeps running"
+                  >
+                    Background
+                  </button>
+                )}
+                {live && (
+                  <button className="stop" onClick={() => conn.send({ type: 'claudeTaskStop', proj, tab, id: t.id })} title="Stop only this one">
+                    Stop
+                  </button>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
+  );
+}
+
 const drafts = new Map<string, string>();
 const draftImages = new Map<string, Attachment[]>();
 
 /** A readable name for a tool; lightshell's own browser tools arrive as mcp__browser__click. */
 function toolLabel(name: string): string {
+  if (name === 'SubagentHandback') return 'Subagent report';
   const m = /^mcp__browser__(.+)$/.exec(name);
   return m ? `Browser: ${m[1].replace(/_/g, ' ')}` : name;
 }
@@ -485,6 +721,18 @@ export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; s
     }
   };
 
+  const items = useMemo(() => fold(state.events), [state.events]);
+  const [reveal, setReveal] = useState<Reveal | null>(null);
+  const show = useCallback(
+    (id: string) => {
+      if (!state.events.some((e) => e.k === 'tool' && e.id === id)) return conn.fail('That part of the conversation is not loaded. Load earlier messages first.');
+      stick.current = false;
+      setReveal({ id, done: false });
+    },
+    [state.events],
+  );
+  const background = state.tasks.filter((t) => t.status === 'running' && t.background).length;
+
   const mode = tab.mode ?? 'default';
   const openPath = useCallback(
     (path: string) => conn.send({ type: 'fsReveal', proj, path, base: tab.cwd, from: tab.id }),
@@ -515,9 +763,15 @@ export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; s
             </div>
           )}
           <PathContext.Provider value={openPath}>
-            {state.events.map((e) => (
-              <Entry key={e.seq} e={e} proj={proj} tab={tab.id} />
-            ))}
+            <RevealContext.Provider value={reveal}>
+              {items.map((it) =>
+                'run' in it ? (
+                  <Run key={`r${it.run[0].seq}`} events={it.run} proj={proj} tab={tab.id} />
+                ) : (
+                  <Entry key={it.one.seq} e={it.one} proj={proj} tab={tab.id} />
+                ),
+              )}
+            </RevealContext.Provider>
           </PathContext.Provider>
           {state.live && (
             <div className="msg assistant live">
@@ -527,6 +781,12 @@ export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; s
           {busy && !state.live && (
             <div className="working">
               <span className="spinner" /> Claude is working…
+            </div>
+          )}
+          {!busy && background > 0 && (
+            <div className="working">
+              <span className="spinner" /> {background === 1 ? 'A background task is' : `${background} background tasks are`} still running. Claude
+              reports back when {background === 1 ? 'it finishes' : 'they finish'}.
             </div>
           )}
           {state.queued.map((m) => (
@@ -560,6 +820,7 @@ export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; s
         }}
       >
         <div className="chat">
+          <Tasks tasks={state.tasks} proj={proj} tab={tab.id} onShow={show} />
           {atts.length > 0 && (
             <div className="thumbs draft">
               {atts.map((a, i) => (

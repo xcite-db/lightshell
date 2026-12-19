@@ -12,6 +12,7 @@ import type {
   ClaudeEvent,
   ClaudeEventBody,
   ClaudeMode,
+  ClaudeTask,
   CommandRec,
   CommandWithOutput,
   ImageData,
@@ -24,7 +25,7 @@ import type {
   TabType,
 } from './protocol.js';
 import { complete, type Completion } from './complete.js';
-import { gitDiff, gitSummary } from './git.js';
+import { addWorktree, gitDiff, gitSummary, listWorktrees, removeWorktree } from './git.js';
 import { ShellSession, type ShellSpec } from './shell.js';
 import type { Store } from './store.js';
 
@@ -148,7 +149,11 @@ export class Manager {
         ordered.push(...tabs.values());
         return {
           ...p,
-          tabs: ordered.map((t) => ({ ...t, busy: this.isBusy(key(p.id, t.id)) })),
+          tabs: ordered.map((t) => {
+            const k = key(p.id, t.id);
+            const bg = t.type === 'claude' ? this.agents.get(k)?.taskList.filter((x) => x.status === 'running' && x.background).length : 0;
+            return { ...t, busy: this.isBusy(k), ...(bg ? { bg } : {}) };
+          }),
         };
       });
   }
@@ -184,16 +189,20 @@ export class Manager {
     this.announce();
   }
 
-  async createTab(proj: string, title?: string, kind: TabType = 'shell'): Promise<TabMeta> {
+  async createTab(proj: string, title?: string, kind: TabType = 'shell', cwd?: string): Promise<TabMeta> {
     if (!['shell', 'claude', 'files', 'browser', 'changes'].includes(kind)) throw new Error('unknown tab type');
     const p = this.project(proj);
+    if (cwd !== undefined) {
+      cwd = resolve(String(cwd));
+      if (!existsSync(cwd) || !statSync(cwd).isDirectory()) throw new Error(`not a directory on the server: ${cwd}`);
+    }
     const count = this.store.listTabs(proj).filter((x) => x.type === kind).length;
     const t: TabMeta = {
       id: newId(),
       proj,
       type: kind,
       title: title?.trim() || `${kind} ${count + 1}`,
-      cwd: p.root,
+      cwd: cwd ?? p.root,
       nextSeq: 1,
       created: Date.now(),
     };
@@ -209,6 +218,97 @@ export class Manager {
     if (!title) throw new Error('tab title is empty');
     await this.saveTab({ ...t, title });
     this.announce();
+  }
+
+  /** Puts the tabs in the given order; ids that are not tabs are dropped, tabs not named follow in their old order. */
+  async orderTabs(proj: string, order: string[]): Promise<void> {
+    const p = this.project(proj);
+    if (!Array.isArray(order)) throw new Error('order must be a list of tabs');
+    const have = this.store.listTabs(proj).map((t) => t.id);
+    const old = [...p.tabOrder.filter((id) => have.includes(id)), ...have.filter((id) => !p.tabOrder.includes(id))];
+    const named = [...new Set(order.map(String))].filter((id) => old.includes(id));
+    await this.store.putProject({ ...p, tabOrder: [...named, ...old.filter((id) => !named.includes(id))] });
+    this.announce();
+  }
+
+  // ---------- worktrees ----------
+
+  private async worktreeList(proj: string): Promise<Extract<ServerMsg, { type: 'worktrees' }>> {
+    try {
+      return { type: 'worktrees', proj, list: await listWorktrees(this.project(proj).root) };
+    } catch (err) {
+      return { type: 'worktrees', proj, list: [], error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  worktrees(proj: string): Promise<ServerMsg> {
+    return this.worktreeList(proj);
+  }
+
+  /** Tells every client what the project's worktrees are now. */
+  private worktreesChanged(proj: string): void {
+    if (!this.store.getProject(proj)) return;
+    void this.worktreeList(proj).then((m) => this.broadcast(m), () => undefined);
+  }
+
+  async worktreeAdd(proj: string, name: string): Promise<ServerMsg> {
+    const root = this.project(proj).root;
+    let op: { ok: boolean; added?: string; error?: string };
+    try {
+      op = { ok: true, added: await addWorktree(root, name) };
+    } catch (err) {
+      op = { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+    if (op.ok) this.worktreesChanged(proj);
+    return { ...(await this.worktreeList(proj)), op };
+  }
+
+  async worktreeRemove(proj: string, path: string, force = false): Promise<ServerMsg> {
+    const root = this.project(proj).root;
+    const gone = resolve(path);
+    const inside = (dir: string | undefined) => !!dir && (dir === gone || dir.startsWith(gone + sep));
+    const tabs = this.store.listTabs(proj).map((t) => this.tabCache.get(key(proj, t.id)) ?? t);
+    let op: { ok: boolean; error?: string; dirty?: boolean };
+    const using = tabs.filter((t) => inside(t.cwd) || inside(t.tree));
+    try {
+      if (inside(root)) throw new Error('This project lives in that worktree.');
+      // A shell that stands in the folder keeps it from being deleted (on Windows), and would be left nowhere.
+      for (const t of using) {
+        if (this.isBusy(key(proj, t.id))) throw new Error(`“${t.title}” is working in that worktree. Stop it first.`);
+        const s = this.sessions.get(key(proj, t.id));
+        if (s) {
+          s.removeAllListeners();
+          s.kill();
+          this.sessions.delete(key(proj, t.id));
+        }
+        // A Claude session started in the folder stands in it too.
+        if (inside(t.cwd)) this.agents.get(key(proj, t.id))?.close();
+      }
+      if (using.length) await new Promise((r) => setTimeout(r, 300));
+      await removeWorktree(root, gone, force);
+      op = { ok: true };
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      op = { ok: false, error, dirty: /--force|modified or untracked/.test(error) || undefined };
+    }
+    if (op.ok) {
+      // Tabs that were in the worktree go back to the project's folder.
+      for (const t of tabs) {
+        if (!inside(t.cwd) && !inside(t.tree)) continue;
+        const cur = this.tab(proj, t.id);
+        await this.saveTab({
+          ...cur,
+          cwd: inside(cur.cwd) ? root : cur.cwd,
+          tree: inside(cur.tree) ? undefined : cur.tree,
+          file: inside(cur.file) ? undefined : cur.file,
+          // A conversation held in the folder cannot be picked up from another one.
+          sessionId: inside(cur.cwd) ? undefined : cur.sessionId,
+        });
+      }
+      this.announce();
+      this.worktreesChanged(proj);
+    }
+    return { ...(await this.worktreeList(proj)), op };
   }
 
   async closeTab(proj: string, tab: string): Promise<void> {
@@ -741,6 +841,18 @@ export class Manager {
     await this.agents.get(key(proj, tab))?.interrupt();
   }
 
+  async claudeTaskStop(proj: string, tab: string, id: string): Promise<void> {
+    const a = this.agents.get(key(proj, tab));
+    if (!a) throw new Error('this task is no longer running');
+    await a.stopTask(id);
+  }
+
+  async claudeTaskBackground(proj: string, tab: string, id: string): Promise<void> {
+    const a = this.agents.get(key(proj, tab));
+    if (!a) throw new Error('this task is no longer running');
+    await a.backgroundTask(id);
+  }
+
   claudePermission(proj: string, tab: string, id: string, decision: 'allow' | 'always' | 'deny'): void {
     if (decision !== 'allow' && decision !== 'always' && decision !== 'deny') throw new Error('unknown decision');
     if (!this.agents.get(key(proj, tab))?.decide(id, decision)) {
@@ -790,6 +902,7 @@ export class Manager {
       queued: this.queueView(k),
       commands: this.commands.get(k) ?? this.lastCommands,
       models: this.models,
+      tasks: this.agents.get(k)?.taskList ?? [],
     };
   }
 
@@ -811,6 +924,7 @@ export class Manager {
     const tools = new Map<string, ClaudeEvent>();
     this.tools.set(k, tools);
     let started = false;
+    let bgShown = 0;
 
     const patchTool = (id: string, patch: Partial<Extract<ClaudeEventBody, { k: 'tool' }>>) => {
       const e = tools.get(id);
@@ -868,6 +982,24 @@ export class Manager {
         this.live.delete(k);
         this.announce();
         this.drain(proj, tab);
+      },
+      woke: () => this.announce(),
+      tasks: (list: ClaudeTask[]) => {
+        this.broadcast({ type: 'claudeTasks', proj, tab, tasks: list });
+        // The tab bar shows how many run in the background.
+        const n = list.filter((x) => x.status === 'running' && x.background).length;
+        if (n !== bgShown) {
+          bgShown = n;
+          this.announce();
+        }
+      },
+      worktree: (path) => {
+        const cur = this.tabCache.get(k) ?? this.store.getTab(proj, tab);
+        if (path !== null && cur && cur.tree !== path) {
+          void this.saveTab({ ...cur, tree: path });
+          this.announce();
+        }
+        this.worktreesChanged(proj);
       },
       closed: (error) => {
         if (this.agents.get(k) === created) this.agents.delete(k);

@@ -10,7 +10,7 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from 'react';
-import type { ProjectView, ServerMsg } from '../../server/src/protocol.ts';
+import type { ProjectView, ServerMsg, TabType } from '../../server/src/protocol.ts';
 import type { AnsiScreen, Style } from './ansi.ts';
 import { BrowserPane } from './Browser.tsx';
 import { ChangesPane } from './Changes.tsx';
@@ -19,6 +19,7 @@ import { FilesPane } from './Files.tsx';
 import { PathContext, PathText } from './paths.tsx';
 import { Splitter, useStoredWidth } from './Splitter.tsx';
 import { FullScreen } from './Term.tsx';
+import { treeName, treeOf, Worktrees } from './Worktrees.tsx';
 import { conn, useConn, type CmdView, type TabState } from './conn.ts';
 
 type TabView = ProjectView['tabs'][number];
@@ -767,6 +768,8 @@ export function App() {
   const [sideWidth, setSideWidth] = useStoredWidth('lightshell.sidebar.width', 230);
   /** Set when the user asks for a new tab, so it is selected once it exists. */
   const awaitingTab = useRef<{ proj: string; count: number } | null>(null);
+  /** The tab being dragged to a new place in the tab bar, and where it would land. */
+  const [drag, setDrag] = useState<{ id: string; over?: string; after?: boolean } | null>(null);
 
   useEffect(() => {
     localStorage.setItem(SEL_KEY, JSON.stringify(sel));
@@ -828,6 +831,19 @@ export function App() {
 
   const pickTab = (proj: string, id: string) => setSel((s) => ({ proj, tabs: { ...s.tabs, [proj]: id } }));
   const home = c.info?.home;
+  const windows = c.info?.platform === 'win32';
+  const trees = project ? c.worktreesOf(project.id)?.list : undefined;
+  const newTab = (kind: TabType, cwd?: string) => {
+    if (!project) return;
+    awaitingTab.current = { proj: project.id, count: project.tabs.length };
+    conn.send({ type: 'createTab', proj: project.id, kind, cwd });
+  };
+  const dropTab = () => {
+    if (!project || !drag?.over || drag.over === drag.id) return;
+    const order = project.tabs.map((t) => t.id).filter((id) => id !== drag.id);
+    order.splice(order.indexOf(drag.over) + (drag.after ? 1 : 0), 0, drag.id);
+    if (order.some((id, i) => id !== project.tabs[i].id)) conn.orderTabs(project.id, order);
+  };
 
   return (
     <div className="app">
@@ -926,13 +942,40 @@ export function App() {
           <>
             <div className="tabs">
               <div className="tabs-open" role="tablist">
-              {project.tabs.map((t) => (
+              {project.tabs.map((t) => {
+                const tree = treeOf(t.tree ?? t.cwd, trees, windows);
+                return (
                 <div
                   key={t.id}
                   role="tab"
                   aria-selected={t.id === tab?.id}
-                  className={`tab${t.id === tab?.id ? ' active' : ''}${c.unread.has(`${project.id}#${t.id}`) ? ' unread' : ''}`}
+                  className={`tab${t.id === tab?.id ? ' active' : ''}${c.unread.has(`${project.id}#${t.id}`) ? ' unread' : ''}${
+                    drag?.id === t.id ? ' dragging' : drag?.over === t.id ? (drag.after ? ' drop-after' : ' drop-before') : ''
+                  }`}
                   onClick={() => pickTab(project.id, t.id)}
+                  draggable
+                  onDragStart={(e) => {
+                    // Dragging inside the rename box selects text.
+                    if ((e.target as HTMLElement).tagName === 'INPUT') return e.preventDefault();
+                    e.dataTransfer.effectAllowed = 'move';
+                    e.dataTransfer.setData('text/plain', t.title);
+                    setDrag({ id: t.id });
+                  }}
+                  onDragOver={(e) => {
+                    if (!drag) return;
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    const r = e.currentTarget.getBoundingClientRect();
+                    const after = e.clientX > r.left + r.width / 2;
+                    if (drag.over !== t.id || drag.after !== after) setDrag({ id: drag.id, over: t.id, after });
+                  }}
+                  onDrop={(e) => {
+                    if (!drag) return;
+                    e.preventDefault();
+                    dropTab();
+                    setDrag(null);
+                  }}
+                  onDragEnd={() => setDrag(null)}
                 >
                   {t.busy ? (
                     <span className="spinner" />
@@ -945,6 +988,16 @@ export function App() {
                     value={t.title}
                     onSave={(title) => conn.send({ type: 'renameTab', proj: project.id, tab: t.id, title })}
                   />
+                  {tree && (
+                    <span className="tree-badge" title={`In the worktree ${tree.path}`}>
+                      ⑂ {treeName(tree)}
+                    </span>
+                  )}
+                  {t.bg ? (
+                    <span className="bg-badge" title={`${t.bg} background ${t.bg === 1 ? 'task is' : 'tasks are'} running`}>
+                      {t.bg}
+                    </span>
+                  ) : null}
                   <button
                     className="x"
                     title="Close tab"
@@ -959,7 +1012,8 @@ export function App() {
                     ×
                   </button>
                 </div>
-              ))}
+                );
+              })}
               </div>
               <div className="tabs-new">
               {(['shell', 'claude', 'files', 'browser', 'changes'] as const).map((kind) => (
@@ -967,14 +1021,12 @@ export function App() {
                   key={kind}
                   className="ghost new-tab"
                   title={kind === 'claude' ? 'New Claude tab' : kind === 'files' ? 'New Files tab' : kind === 'browser' ? 'New Browser tab' : kind === 'changes' ? 'New Changes tab: what git says has changed' : 'New shell tab'}
-                  onClick={() => {
-                    awaitingTab.current = { proj: project.id, count: project.tabs.length };
-                    conn.send({ type: 'createTab', proj: project.id, kind });
-                  }}
+                  onClick={() => newTab(kind)}
                 >
                   + {kind === 'claude' ? 'Claude' : kind === 'files' ? 'Files' : kind === 'browser' ? 'Browser' : kind === 'changes' ? 'Changes' : 'Shell'}
                 </button>
               ))}
+              <Worktrees key={project.id} project={project} windows={windows} short={(p) => shortPath(p, home)} onNewTab={newTab} />
               </div>
             </div>
             {tab && tab.type === 'changes' ? (
