@@ -9,8 +9,10 @@
 // the point: it can open apps that are being developed there.
 
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync } from 'node:fs';
-import { delimiter, join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, delimiter, join } from 'node:path';
 import { WebSocket } from 'ws';
 
 export interface PageState {
@@ -74,6 +76,32 @@ export function findBrowser(): string | undefined {
     candidates.push('/snap/bin/chromium');
   }
   return candidates.find((p) => existsSync(p));
+}
+
+/**
+ * The snap a browser program comes from, if it does: a command in /snap/bin, or the small
+ * script Ubuntu puts in /usr/bin that starts one.
+ */
+export function snapOf(exe: string): string | undefined {
+  try {
+    if (basename(realpathSync(exe)) === 'snap') return basename(exe).split('.')[0];
+    if (statSync(exe).size > 16_384) return undefined;
+    const text = readFileSync(exe, 'utf8');
+    return text.startsWith('#!') ? /\/snap\/bin\/([a-z0-9][a-z0-9-]*)/.exec(text)?.[1] : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Where the browser keeps its profile. A snap is confined: of the home folder it may write
+ * only to what is not hidden, and the data folder usually is (~/.lightshell), so its profile
+ * goes to the folder snaps are given for their own data, one per data folder.
+ */
+export function profileFor(exe: string, profileDir: string, home = homedir()): string {
+  const snap = snapOf(exe);
+  if (!snap) return profileDir;
+  return join(home, 'snap', snap, 'common', 'lightshell', createHash('sha256').update(profileDir).digest('hex').slice(0, 12));
 }
 
 /** What the user typed in the address bar, as a URL the browser may open. */
@@ -539,11 +567,12 @@ export class BrowserHost {
         new Error('No Chrome, Chromium or Edge was found on the server. Install one, or set LIGHTSHELL_BROWSER to its program file.'),
       );
     }
-    mkdirSync(this.profileDir, { recursive: true });
+    const profile = profileFor(exe, this.profileDir);
+    mkdirSync(profile, { recursive: true });
     const args = [
       '--headless=new',
       '--remote-debugging-port=0',
-      `--user-data-dir=${this.profileDir}`,
+      `--user-data-dir=${profile}`,
       '--no-first-run',
       '--no-default-browser-check',
       '--disable-extensions',
