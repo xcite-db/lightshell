@@ -253,6 +253,8 @@ export type ClientMsg =
   | { type: 'fsOp'; proj: string; tab: string; op: 'mkdir' | 'create' | 'rename' | 'delete'; path: string; name?: string }
   | { type: 'gitStatus'; proj: string; tab: string }
   | { type: 'gitDiff'; proj: string; tab: string; path: string }
+  /** Lists the folders inside a folder, for picking a project directory. No path means the home folder. */
+  | { type: 'dirList'; id: number; path?: string }
   /** Sets or changes the password, or removes it with `password: null`. `current` is needed when one is set. */
   | { type: 'setPassword'; current?: string; password: string | null };
 
@@ -260,6 +262,8 @@ export type ServerMsg =
   /** `token` is sent after a password sign-in, for the browser to keep. */
   | { type: 'authOk'; info: ServerInfo; token?: string }
   | { type: 'authFailed'; message?: string }
+  /** Answer to dirList: the folders in `path`. On Windows '' lists the drives. */
+  | { type: 'dirListed'; id: number; path: string; parent: string | null; folders: { name: string; path: string }[]; truncated: boolean; error?: string }
   /** Answer to setPassword. On success `token` is the new access token, for this browser to keep. */
   | { type: 'passwordSet'; ok: boolean; error?: string; token?: string; hasPassword: boolean }
   | { type: 'projects'; projects: ProjectView[] }

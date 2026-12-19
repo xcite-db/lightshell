@@ -10,7 +10,7 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from 'react';
-import type { ProjectView } from '../../server/src/protocol.ts';
+import type { ProjectView, ServerMsg } from '../../server/src/protocol.ts';
 import type { AnsiScreen, Style } from './ansi.ts';
 import { BrowserPane } from './Browser.tsx';
 import { ChangesPane } from './Changes.tsx';
@@ -610,12 +610,14 @@ function Editable({ value, onSave, className }: { value: string; onSave: (v: str
 function ProjectForm({ home, onDone, autoFocus }: { home?: string; onDone?: () => void; autoFocus?: boolean }) {
   const [name, setName] = useState('');
   const [root, setRoot] = useState('');
+  const [browsing, setBrowsing] = useState(false);
   const submit = (e: FormEvent) => {
     e.preventDefault();
     if (!name.trim()) return;
     conn.send({ type: 'createProject', name, root: root.trim() || undefined });
     setName('');
     setRoot('');
+    setBrowsing(false);
     onDone?.();
   };
   return (
@@ -626,8 +628,14 @@ function ProjectForm({ home, onDone, autoFocus }: { home?: string; onDone?: () =
       </label>
       <label>
         Directory on the server
-        <input value={root} onChange={(e) => setRoot(e.target.value)} placeholder={home ?? 'home directory'} spellCheck={false} />
+        <span className="dir-row">
+          <input value={root} onChange={(e) => setRoot(e.target.value)} placeholder={home ?? 'home directory'} spellCheck={false} />
+          <button type="button" className="ghost small" aria-expanded={browsing} onClick={() => setBrowsing(!browsing)}>
+            {browsing ? 'Close' : 'Browse…'}
+          </button>
+        </span>
       </label>
+      {browsing && <DirPicker start={root.trim() || undefined} onPick={setRoot} />}
       <div className="actions">
         {onDone && (
           <button type="button" className="ghost" onClick={onDone}>
@@ -639,6 +647,73 @@ function ProjectForm({ home, onDone, autoFocus }: { home?: string; onDone?: () =
         </button>
       </div>
     </form>
+  );
+}
+
+type DirListed = Extract<ServerMsg, { type: 'dirListed' }>;
+let dirAsk = 0;
+
+/** Folders on the server, to walk through; every folder opened becomes the picked one. */
+function DirPicker({ start, onPick }: { start?: string; onPick: (path: string) => void }) {
+  const [list, setList] = useState<DirListed | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const asked = useRef(0);
+
+  const open = (path: string | undefined) => {
+    asked.current = ++dirAsk;
+    conn.send({ type: 'dirList', id: asked.current, path });
+  };
+
+  useEffect(() => {
+    const off = conn.tap((m) => {
+      if (m.type !== 'dirListed' || m.id !== asked.current) return;
+      if (m.error) {
+        setProblem(`${m.path}: ${m.error}`);
+        // Nothing on screen yet (a mistyped start): fall back to the home folder.
+        setList((cur) => {
+          if (!cur) open(undefined);
+          return cur;
+        });
+        return;
+      }
+      setProblem(null);
+      setList(m);
+      if (m.path) onPick(m.path);
+    });
+    open(start);
+    return off;
+  }, []);
+
+  if (!list) return <div className="dir-picker muted">{problem ?? 'Loading…'}</div>;
+  return (
+    <div className="dir-picker">
+      <div className="dir-here" title={list.path}>
+        {list.path || 'Drives'}
+      </div>
+      {problem && (
+        <div className="msg error" role="alert">
+          {problem}
+        </div>
+      )}
+      <ul>
+        {list.parent !== null && (
+          <li>
+            <button type="button" onClick={() => open(list.parent!)}>
+              ↑ Up one folder
+            </button>
+          </li>
+        )}
+        {list.folders.map((f) => (
+          <li key={f.path}>
+            <button type="button" onClick={() => open(f.path)} title={f.path}>
+              {f.name}
+            </button>
+          </li>
+        ))}
+        {!list.folders.length && <li className="muted">No folders inside this one.</li>}
+        {list.truncated && <li className="muted">Only the first part of this folder is listed.</li>}
+      </ul>
+    </div>
   );
 }
 

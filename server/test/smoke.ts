@@ -6,7 +6,7 @@
 import { execFileSync, fork, type ChildProcess } from 'node:child_process';
 import { get as httpsGet } from 'node:https';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocket } from 'ws';
@@ -433,6 +433,20 @@ async function main(): Promise<void> {
   const refused = c.wait<Extract<ServerMsg, { type: 'error' }>>((m) => m.type === 'error');
   c.send({ type: 'fsReveal', proj, path: 'nothing-here.txt', base: filesDir });
   check('a path that does not exist is reported', /No file or folder/.test((await refused).message));
+
+  // ---- Picking a project folder ----
+  type DirMsg = Extract<ServerMsg, { type: 'dirListed' }>;
+  const dirs = async (id: number, path?: string) => {
+    const got = c.wait<DirMsg>((m) => m.type === 'dirListed' && m.id === id);
+    c.send({ type: 'dirList', id, path });
+    return got;
+  };
+  let picked = await dirs(1, filesDir);
+  check('folders are picked for picking a project folder, without the files', picked.folders.some((f) => f.name === 'inner') && !picked.folders.some((f) => f.name === 'a.md') && !!picked.parent, picked);
+  picked = await dirs(2);
+  check('with no folder named, the home folder is picked', picked.path === homedir() && !picked.error, picked.path);
+  picked = await dirs(3, join(filesDir, 'no-such-folder'));
+  check('a folder that does not exist is reported', !!picked.error && picked.folders.length === 0, picked);
 
   // ---- Password set from the web app ----
   // A fresh server: the pause from the wrong guesses above is over.

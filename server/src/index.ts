@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { Auth, readNewPassword } from './auth.js';
 import { BrowserHost } from './browser.js';
-import { receiveUpload, serveFile } from './files.js';
+import { listDir, receiveUpload, serveFile } from './files.js';
 import { Manager, type Viewer } from './manager.js';
 import { isNearby, parseTrusted } from './net.js';
 import type { ClientMsg, ServerMsg } from './protocol.js';
@@ -243,6 +243,17 @@ async function handle(ws: WebSocket, viewer: Viewer, m: ClientMsg): Promise<void
     case 'fsOp':
       for (const out of await manager.fsOp(m.proj, m.tab, m.op, String(m.path), m.name === undefined ? undefined : String(m.name))) send(ws, out);
       return;
+    case 'dirList': {
+      const want = m.path === undefined ? homedir() : String(m.path);
+      try {
+        const list = await listDir(want);
+        const folders = list.entries.filter((e) => e.dir).map((e) => ({ name: e.name, path: e.path }));
+        return send(ws, { type: 'dirListed', id: Number(m.id), path: list.path, parent: list.parent, folders, truncated: list.truncated });
+      } catch (err) {
+        const error = err instanceof Error ? err.message : String(err);
+        return send(ws, { type: 'dirListed', id: Number(m.id), path: want, parent: null, folders: [], truncated: false, error });
+      }
+    }
     case 'setPassword': {
       try {
         await auth.changePassword(m.current, m.password === null ? null : String(m.password));

@@ -746,3 +746,14 @@ button.danger { background: var(--bad); color: #fff; border-radius: 5px; padding
 .password-form .row { display: flex; gap: 6px; }
 .password-closed + .notify, .password-form + .notify { margin-top: 0; }
 .password-closed + .foot, .password-form + .foot { margin-top: 0; }
+
+/* Folder picker in the project form */
+.dir-row { display: flex; gap: 6px; }
+.dir-row input { flex: 1; min-width: 0; }
+.dir-picker { border: 1px solid var(--line); border-radius: 6px; background: var(--bg); font-size: 12px; }
+.dir-picker.muted { padding: 8px; color: var(--muted); }
+.dir-here { padding: 6px 8px; border-bottom: 1px solid var(--line); font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dir-picker ul { list-style: none; margin: 0; padding: 4px; max-height: 220px; overflow-y: auto; }
+.dir-picker li.muted { padding: 4px 6px; color: var(--muted); }
+.dir-picker li button { display: block; width: 100%; text-align: left; padding: 4px 6px; border: 0; background: none; color: inherit; font: inherit; border-radius: 4px; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dir-picker li button:hover, .dir-picker li button:focus-visible { background: var(--raised); }
