@@ -1088,3 +1088,15 @@ button.danger-text { color: var(--bad); }
 @media (hover: none) { .new-item kbd { display: none; } .new-item { padding: 9px 8px; } }
 .empty-new { display: flex; flex-direction: column; align-items: center; gap: 12px; }
 .empty-kinds { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; }
+
+/* ---------- right-to-left text (Hebrew, Arabic) ---------- */
+/* Each line or paragraph takes its direction from its first letter, so a Hebrew line reads from the right and its punctuation lands on the proper side. */
+.ln, .cmd, pre.source, .editor textarea, .prompt textarea, .plain, .msg.user,
+.msg.assistant p, .msg.assistant li, .msg.assistant h3, .msg.assistant h4, .msg.assistant h5, .msg.assistant h6 { unicode-bidi: plaintext; }
+/* The terminal of a full-screen program puts every character in a box of its own, which shows right-to-left words backwards.
+   As plain inline text the browser orders them; rows still start at the left, so what a program lays out in columns stays put. */
+.fullscreen-term .xterm .xterm-rows span { display: inline; }
+/* The space around the terminal is the terminal's own, which is where the fitting of rows and columns looks for it: on the holder, the last row was cut off. */
+.fullscreen-term { padding: 0; }
+.fullscreen-term .xterm { padding: 6px 8px; }
+.fullscreen-term .xterm .xterm-viewport { background-color: transparent !important; }
