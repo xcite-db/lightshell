@@ -11,7 +11,8 @@ browser on the server, which you and Claude can both drive. Everything (tabs, hi
 output, conversations, working directory) is stored in LMDB, so it is still there
 after a restart or from another computer.
 
-lightshell is free and open source ([Apache-2.0](#license)). You run it on your
+lightshell is made by [XCiteDB](https://github.com/xcite-db). It is free and
+open source ([Apache-2.0](#license)). You run it on your
 own machine, for yourself. Before using Claude tabs, read
 [Sign-in and Anthropic's terms](#sign-in-and-anthropics-terms).
 
@@ -603,3 +604,9 @@ knowing about:
 
 "Claude" and "Claude Code" are Anthropic's names. lightshell is an independent
 project.
+
+## From the same team
+
+[Safe Seer](https://github.com/xcite-db/safeseer-plugin) is XCiteDB's static
+analysis for security and correctness, with findings triaged by your coding
+agent.

@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "license": "Apache-2.0",
+  "author": "XCiteDB LLC (https://github.com/xcite-db)",
+  "homepage": "https://github.com/xcite-db/lightshell",
+  "repository": { "type": "git", "url": "git+https://github.com/xcite-db/lightshell.git" },
   "type": "module",
   "workspaces": [
     "server",
