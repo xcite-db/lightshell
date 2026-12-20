@@ -88,7 +88,7 @@ function css(style: Style | null): CSSProperties | undefined {
 
 const VISIBLE_LINES = 2000;
 
-function Output({ screen, clipped, truncated }: { screen: AnsiScreen; clipped: boolean; truncated: boolean; tick: number }) {
+function Output({ screen, clipped, truncated, trimmed }: { screen: AnsiScreen; clipped: boolean; truncated: boolean; trimmed: boolean; tick: number }) {
   const [all, setAll] = useState(false);
   const lines = screen.lines;
   let end = lines.length;
@@ -110,8 +110,10 @@ function Output({ screen, clipped, truncated }: { screen: AnsiScreen; clipped: b
   }
   return (
     <div className="output">
-      {(clipped || screen.dropped > 0) && (
-        <div className="note">Earlier output is not shown.</div>
+      {trimmed ? (
+        <div className="note">This command printed more than is kept: the earliest output is gone, the latest is here.</div>
+      ) : (
+        (clipped || screen.dropped > 0) && <div className="note">Earlier output is not shown.</div>
       )}
       {start > 0 && (
         <button className="link" onClick={() => setAll(true)}>
@@ -185,7 +187,7 @@ const Block = memo(function Block({
         {rec.text}
       </pre>
       <PathContext.Provider value={openPath}>
-        <Output screen={cmd.screen} clipped={cmd.clipped} truncated={!!rec.truncated} tick={tick} />
+        <Output screen={cmd.screen} clipped={cmd.clipped} truncated={!!rec.truncated} trimmed={!!rec.trimmed} tick={tick} />
       </PathContext.Provider>
     </section>
   );

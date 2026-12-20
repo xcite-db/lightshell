@@ -46,6 +46,8 @@ export interface Store {
   listCommands(proj: string, tab: string, before: number, limit: number): CommandRec[];
 
   appendOutput(proj: string, tab: string, seq: number, chunk: number, data: string): void;
+  /** Removes the oldest stored output of one command, about this many characters of it; says how many went. */
+  dropOutput(proj: string, tab: string, seq: number, chars: number): number;
   /** Stored output of one command; only the last maxChars when it is longer. */
   readOutput(
     proj: string,
@@ -187,6 +189,17 @@ export class LmdbStore implements Store {
   appendOutput(proj: string, tab: string, seq: number, chunk: number, data: string): void {
     // Not awaited: lmdb batches these into the next commit.
     void this.output.put(outKey(proj, tab, seq, chunk), data);
+  }
+
+  dropOutput(proj: string, tab: string, seq: number, chars: number): number {
+    const prefix = cmdKey(proj, tab, seq) + SEP;
+    let gone = 0;
+    for (const { key, value } of this.output.getRange({ start: prefix, end: prefix + END })) {
+      if (gone >= chars) break;
+      gone += value.length;
+      void this.output.remove(key);
+    }
+    return gone;
   }
 
   readOutput(

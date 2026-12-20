@@ -90,8 +90,10 @@ import { commitMessage, turnsOf, withIssue, type Turn, type Why } from './sugges
 import { ShellSession, type ShellSpec } from './shell.js';
 import type { Store } from './store.js';
 
-/** Stored output per command stops here; the command itself keeps running. */
+/** About this much of one command's output is kept: past it the oldest goes, so a long session keeps its latest. */
 const OUTPUT_CAP = 8 * 1024 * 1024;
+/** The oldest output is dropped this much at a time, not chunk by chunk. */
+const OUTPUT_SLACK = 1024 * 1024;
 /** Output is written to storage in chunks of at most this size... */
 const CHUNK_CHARS = 16 * 1024;
 /** ...or after this long, whichever comes first. */
@@ -645,10 +647,6 @@ export class Manager {
     if (run.hadScreen && process.platform === 'win32') data = data.replace(START_ECHO, '');
     if (!data) return;
     this.broadcast({ type: 'output', proj, tab, seq: run.rec.seq, data });
-    if (run.stored + run.pending.length >= OUTPUT_CAP) {
-      run.rec.truncated = true;
-      return;
-    }
     run.pending += data;
     if (run.pending.length >= CHUNK_CHARS) this.flushChunk(proj, tab, run);
     else run.timer ??= setTimeout(() => this.flushChunk(proj, tab, run), CHUNK_MS);
@@ -661,6 +659,10 @@ export class Manager {
     this.store.appendOutput(proj, tab, run.rec.seq, run.chunk++, run.pending);
     run.stored += run.pending.length;
     run.pending = '';
+    if (run.stored > OUTPUT_CAP + OUTPUT_SLACK) {
+      run.stored -= this.store.dropOutput(proj, tab, run.rec.seq, run.stored - OUTPUT_CAP);
+      run.rec.trimmed = true;
+    }
   }
 
   private finish(

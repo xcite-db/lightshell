@@ -525,6 +525,20 @@ async function main(): Promise<void> {
   const older = await page;
   check('paging returns older commands', older.commands.map((x) => x.seq).join() === '1,2', older.commands.map((x) => x.seq));
 
+  // A command that prints more than is kept loses its beginning, not its end.
+  if (!isPowerShell) {
+    const big = await c.run(proj, tab1, "head -c 12000000 /dev/zero | tr '\\0' x; echo; echo the-very-end");
+    const after = c.wait<Extract<ServerMsg, { type: 'history' }>>((m) => m.type === 'history' && m.tab === tab1 && m.before === undefined);
+    c.send({ type: 'openTab', proj, tab: tab1 });
+    const last = (await after).commands.at(-1);
+    check('output past the limit keeps its end', big.out.includes('the-very-end') && last?.trimmed === true && !last.truncated && clean(last.output).endsWith('the-very-end'), {
+      trimmed: last?.trimmed,
+      outBytes: last?.outBytes,
+      tail: last?.output.slice(-40),
+    });
+    check('and is kept near the limit', (last?.outBytes ?? 0) > 7_000_000 && (last?.outBytes ?? 0) < 10_000_000, last?.outBytes);
+  }
+
   // ---- Files tab: listing, preview description, file bytes over HTTP ----
   const filesDir = mkdtempSync(join(tmpdir(), 'lightshell-files-'));
   mkdirSync(join(filesDir, 'inner'));

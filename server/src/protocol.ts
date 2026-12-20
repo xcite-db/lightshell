@@ -398,9 +398,12 @@ export interface CommandRec {
   /** null when the command did not finish normally (server stopped, shell died). */
   exit?: number | null;
   interrupted?: boolean;
-  /** Bytes of output stored; storage stops at the per-command cap. */
+  /** Characters of output stored. */
   outBytes?: number;
+  /** From before the oldest output was dropped instead: storage stopped at the cap and the end was lost. */
   truncated?: boolean;
+  /** The output passed the cap for one command, and its oldest part was dropped to keep the latest. */
+  trimmed?: boolean;
 }
 
 export interface CommandWithOutput extends CommandRec {
