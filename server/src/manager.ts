@@ -1,6 +1,6 @@
 // Ties storage and shell sessions together: projects, tabs, running commands.
 
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import type { BrowserHost, BrowserPage, KeyInput, MouseInput } from './browser.js';
@@ -39,6 +39,7 @@ import {
   gitDiscard,
   gitFiles,
   gitIsMerged,
+  gitLastCommitTime,
   gitRange,
   gitRangeDiff,
   gitSnapshot,
@@ -84,7 +85,7 @@ import {
   ghPulls,
   ghPullView,
 } from './github.js';
-import { commitMessage } from './suggest.js';
+import { commitMessage, turnsOf, withIssue, type Turn, type Why } from './suggest.js';
 import { ShellSession, type ShellSpec } from './shell.js';
 import type { Store } from './store.js';
 
@@ -893,11 +894,44 @@ export class Manager {
       .catch(() => undefined);
   }
 
-  /** A commit message for the uncommitted changes, written by Claude. */
-  async gitMessage(proj: string, tab: string | undefined, id: number, paths?: string[]): Promise<ServerMsg> {
+  /**
+   * Why the uncommitted changes of a checkout were made, as far as lightshell knows: the issue its
+   * branch is for, and the turns of Claude tabs since the last commit that changed the files.
+   */
+  private async whyChanged(proj: string, dir: string, paths?: string[]): Promise<Why & { number: number }> {
+    const sum = await gitSummary(dir);
+    const wanted = new Set(paths ?? sum.files.map((f) => f.path));
+    const since = await gitLastCommitTime(dir);
+    const turns: Turn[] = [];
+    for (const t of this.store.listTabs(proj)) {
+      if (t.type !== 'claude') continue;
+      for (const turn of turnsOf(this.store.listEvents(proj, t.id, Infinity, 600), since)) {
+        if (turn.changed.root !== sum.root) continue;
+        // The snapshots may be gone by now; then the turn is taken to count.
+        const files = await gitRange(sum.root, turn.changed.from, turn.changed.to).catch(() => undefined);
+        if (!files || files.some((f) => wanted.has(f.path) || (f.from && wanted.has(f.from)))) turns.push(turn);
+      }
+    }
+    turns.sort((a, b) => a.ts - b.ts);
+    const number = Number(/^issue-(\d+)(?:-|$)/.exec(sum.branch)?.[1] ?? 0);
+    const found = number ? await ghIssue(dir, number).catch(() => undefined) : undefined;
+    return { number, issue: found && { number, title: found.title, body: found.body }, turns: turns.slice(-6) };
+  }
+
+  /**
+   * A commit message for the uncommitted changes, written by Claude. `unless` is the mark of the
+   * changes an earlier message was written for: when they are still the same, none is written.
+   */
+  async gitMessage(proj: string, tab: string | undefined, id: number, paths?: string[], unless?: string): Promise<ServerMsg> {
     try {
       const dir = this.gitDir(proj, tab);
-      return { type: 'gitMessage', id, ok: true, text: await commitMessage(dir, await gitChangesText(dir, paths)) };
+      const snap = await gitSnapshot(dir);
+      const sig = snap && createHash('sha1').update(`${snap.tree}\0${[...(paths ?? [])].sort().join('\0')}`).digest('hex');
+      if (sig && sig === unless) return { type: 'gitMessage', id, ok: true, same: true, sig };
+      const changes = await gitChangesText(dir, paths);
+      const why = await this.whyChanged(proj, dir, paths).catch(() => undefined);
+      const text = withIssue(await commitMessage(dir, changes, why), why?.number ?? 0);
+      return { type: 'gitMessage', id, ok: true, text, sig, from: { issue: why?.issue?.number, turns: why?.turns.length ?? 0 } };
     } catch (err) {
       return { type: 'gitMessage', id, ok: false, error: err instanceof Error ? err.message : String(err) };
     }

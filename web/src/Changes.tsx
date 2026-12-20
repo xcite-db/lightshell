@@ -408,6 +408,11 @@ function PublishBox({ sum, busy, run }: { sum: Summary; busy: boolean; run: (ask
 
 /** Commit messages being written, by proj#tab. */
 const messages = new Map<string, string>();
+/** The message Claude last wrote for a tab: its text, the mark of the changes it was for, and what it was written from. */
+const drafted = new Map<string, { text: string; sig?: string; from?: { issue?: number; turns: number }; failed?: number }>();
+/** Tabs a message is being written for. */
+const drafting = new Set<string>();
+const AUTO_KEY = 'lightshell.autoMessage';
 /** Comments on lines that were not sent to Claude yet, by proj#tab. */
 const reviews = new Map<string, DiffNote[]>();
 
@@ -449,7 +454,11 @@ export function ChangesPane({ proj, tab, onNewTab }: { proj: string; tab: TabVie
   const [histPath, setHistPath] = useState<string | null>(null);
   const [notes, setNotesState] = useState<DiffNote[]>(() => reviews.get(`${proj}#${tab.id}`) ?? []);
   const worktrees = useConn().worktrees.get(proj)?.list;
-  const [writing, setWriting] = useState(false);
+  const [writing, setWriting] = useState(() => drafting.has(`${proj}#${tab.id}`));
+  /** Whether Claude drafts the message by itself when the tab is opened. */
+  const [auto, setAutoState] = useState(() => localStorage.getItem(AUTO_KEY) !== '0');
+  const messageRef = useRef(message);
+  messageRef.current = message;
   const [commits, setCommits] = useState<{ list: GitCommit[]; more: boolean; loading: boolean; error?: string } | null>(null);
   const [shown, setShown] = useState<{ commit: GitCommit; body?: string; diff?: string; clipped?: boolean; error?: string } | null>(null);
   /** Changes with every operation, so the history is read again. */
@@ -489,6 +498,47 @@ export function ChangesPane({ proj, tab, onNewTab }: { proj: string; tab: TabVie
       setView('history');
     }
   });
+
+  /**
+   * Has Claude write the message. Asked for by the person (`asked`) it replaces what is in the box;
+   * otherwise it lands only in a box left as it was, and not at all while the changes are the ones
+   * the last message was written for.
+   */
+  const draftMessage = async (paths: string[] | undefined, asked: boolean) => {
+    if (drafting.has(key)) return undefined;
+    const was = messageRef.current;
+    drafting.add(key);
+    setWriting(true);
+    const r = await conn.gitMessage(proj, tab.id, paths, asked ? undefined : drafted.get(key)?.sig);
+    drafting.delete(key);
+    setWriting(false);
+    if (!r.ok) drafted.set(key, { ...(drafted.get(key) ?? { text: '' }), failed: Date.now() });
+    else if (r.text && (asked || (messages.get(key) ?? '') === was)) {
+      drafted.set(key, { text: r.text, sig: r.sig, from: r.from });
+      // The tab may have been left meanwhile: the message waits there for the next visit.
+      setMessage(r.text);
+    }
+    return r;
+  };
+  const hasFiles = !!sum?.files.length;
+  const merging = !!sum?.merging;
+  /** Claude is in the middle of a turn in this checkout. */
+  const working = !!hub.workingClaude(tab.cwd);
+  useEffect(() => {
+    if (!auto || !hasFiles || merging || working) return;
+    const d = drafted.get(key);
+    const cur = messageRef.current;
+    // Not while Claude is still changing files here: the message would be out of date at once.
+    // The person's own words stay; a draft nobody touched may be replaced by a newer one.
+    if (cur.trim() && cur !== d?.text) return;
+    if (d?.failed && Date.now() - d.failed < 5 * 60_000) return;
+    void draftMessage(undefined, false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key, auto, hasFiles, merging, working]);
+  const setAuto = (on: boolean) => {
+    setAutoState(on);
+    localStorage.setItem(AUTO_KEY, on ? '1' : '0');
+  };
 
   const sumRef = useRef(sum);
   sumRef.current = sum;
@@ -653,12 +703,10 @@ export function ChangesPane({ proj, tab, onNewTab }: { proj: string; tab: TabVie
     });
   };
   const writeMessage = async () => {
-    setWriting(true);
-    const r = await conn.gitMessage(proj, tab.id, chosen.length === sum.files.length ? undefined : chosen.map((f) => f.path));
-    setWriting(false);
-    if (r.ok && r.text) setMessage(r.text);
-    else setNote({ ok: false, error: r.error ?? 'Claude did not write a message.' });
+    const r = await draftMessage(chosen.length === sum.files.length ? undefined : chosen.map((f) => f.path), true);
+    if (r && !r.ok) setNote({ ok: false, error: r.error ?? 'Claude did not write a message.' });
   };
+  const draft = drafted.get(key);
   const askClaudeToResolve = () => {
     const files = sum.files.filter((f) => f.status === 'U').map((f) => f.path);
     onNewTab('claude', tab.cwd, {
@@ -983,9 +1031,9 @@ export function ChangesPane({ proj, tab, onNewTab }: { proj: string; tab: TabVie
           <>
           <div className="commit-box">
             <textarea
-              rows={2}
+              rows={Math.min(8, Math.max(2, message.split('\n').length))}
               value={message}
-              placeholder={sum.files.length ? (sum.merging ? 'Message for the merge commit' : 'What did you change? (commit message)') : 'Nothing to commit'}
+              placeholder={sum.files.length ? (writing ? 'Claude is writing a message…' : sum.merging ? 'Message for the merge commit' : 'What did you change? (commit message)') : 'Nothing to commit'}
               aria-label="Commit message"
               disabled={!sum.files.length}
               onChange={(e) => setMessage(e.target.value)}
@@ -996,6 +1044,13 @@ export function ChangesPane({ proj, tab, onNewTab }: { proj: string; tab: TabVie
                 }
               }}
             />
+            {draft?.text && draft.text === message && (
+              <div className="drafted">
+                Written by Claude from the changes
+                {draft.from?.issue ? `, issue #${draft.from.issue}` : ''}
+                {draft.from?.turns ? ` and ${draft.from.turns === 1 ? 'a Claude turn' : `${draft.from.turns} Claude turns`}` : ''}. Edit it as you like.
+              </div>
+            )}
             <div className="row">
               <label className="all" title="Which files go into the commit">
                 <input
@@ -1014,9 +1069,13 @@ export function ChangesPane({ proj, tab, onNewTab }: { proj: string; tab: TabVie
                   + Fixes #{issue}
                 </button>
               )}
-              <button className="ghost small" disabled={writing || !chosen.length} onClick={() => void writeMessage()} title="Claude reads the ticked changes and writes a message here, for you to edit. It commits nothing.">
+              <button className="ghost small" disabled={writing || !chosen.length} onClick={() => void writeMessage()} title="Claude reads the ticked changes, the issue the branch is for and what it was asked in Claude tabs, and writes a message here, for you to edit. It commits nothing.">
                 {writing ? 'Writing…' : '✳ Write message'}
               </button>
+              <label className="auto" title="Claude writes the message by itself when this tab is opened with changes and an empty message box, from the changes, the issue the branch is for and what Claude was asked. Each message is a small request to Claude.">
+                <input type="checkbox" checked={auto} onChange={(e) => setAuto(e.target.checked)} />
+                auto
+              </label>
               <button className="primary small" disabled={!!busy || !message.trim() || !chosen.length} onClick={() => commit(false)} title="Record the ticked files as a commit (Ctrl+Enter)">
                 {busy === 'commit' ? 'Committing…' : 'Commit'}
               </button>

@@ -616,7 +616,8 @@ export type ClientMsg =
   /** A picture of a Browser tab's page and what it wrote to its console. */
   | { type: 'browserShot'; proj: string; tab: string; id: number }
   /** Asks Claude to write a commit message for the changes in `paths`, or all of them. */
-  | { type: 'gitMessage'; proj: string; tab?: string; id: number; paths?: string[] }
+  /** Asks Claude for a commit message. With `unless`, the mark of the changes an earlier one was written for, nothing is written while they are the same. */
+  | { type: 'gitMessage'; proj: string; tab?: string; id: number; paths?: string[]; unless?: string }
   /** Answered by gitDone, and by a fresh gitStatus. */
   | { type: 'gitOp'; proj: string; tab?: string; id: number; ask: GitAsk }
   /** Answered by ghAnswer. The account question needs no project. */
@@ -682,7 +683,8 @@ export type ServerMsg =
   | { type: 'gitRange'; id: number; ok: boolean; files: GitFile[]; error?: string }
   | { type: 'gitFiles'; id: number; ok: boolean; root?: string; files: string[]; truncated?: boolean; error?: string }
   | { type: 'browserShot'; id: number; ok: boolean; image?: ImageData; console?: string; url?: string; title?: string; error?: string }
-  | { type: 'gitMessage'; id: number; ok: boolean; text?: string; error?: string }
+  /** `sig` marks the changes the message is for; `from` says what besides the changes it was written from. */
+  | { type: 'gitMessage'; id: number; ok: boolean; text?: string; error?: string; sig?: string; same?: boolean; from?: { issue?: number; turns: number } }
   /** Answer to a createProject that had an id. `warning`: the project was made, but not all that was asked. */
   | { type: 'projectMade'; id: number; ok: boolean; proj?: string; error?: string; warning?: string }
   | { type: 'gitDiff'; proj: string; tab: string; path: string; diff: string; clipped: boolean; error?: string }

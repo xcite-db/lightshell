@@ -14,6 +14,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'nod
 import { homedir } from 'node:os';
 import { basename, delimiter, join } from 'node:path';
 import { WebSocket } from 'ws';
+import { toolsBin } from './tools.js';
 
 export interface PageState {
   url: string;
@@ -58,7 +59,8 @@ const DEFAULT_SIZE = { width: 1280, height: 800 };
 export function findBrowser(): string | undefined {
   const override = process.env.LIGHTSHELL_BROWSER;
   if (override) return override;
-  const candidates: string[] = [];
+  // A browser install.sh put there comes first; on macOS nothing else looks at PATH.
+  const candidates: string[] = process.platform === 'win32' ? [] : [join(toolsBin, 'chrome')];
   if (process.platform === 'win32') {
     for (const root of [process.env.PROGRAMFILES, process.env['PROGRAMFILES(X86)'], process.env.LOCALAPPDATA]) {
       if (!root) continue;

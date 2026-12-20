@@ -653,6 +653,12 @@ export async function gitShow(cwd: string, hash: string): Promise<{ body: string
   return diff.length > DIFF_CAP ? { body, diff: diff.slice(0, DIFF_CAP), clipped: true } : { body, diff, clipped: false };
 }
 
+/** When the last commit of the checkout was made, in milliseconds; 0 when there is none yet. */
+export async function gitLastCommitTime(cwd: string): Promise<number> {
+  const out = await git(cwd, ['log', '-1', '--format=%ct']).catch(() => '');
+  return (Number(out.trim()) || 0) * 1000;
+}
+
 /** The uncommitted changes as text, short enough to hand to Claude for a commit message. */
 export async function gitChangesText(cwd: string, paths?: string[]): Promise<string> {
   const sum = await gitSummary(cwd);

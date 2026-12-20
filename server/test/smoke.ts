@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { WebSocket } from 'ws';
 import { findBrowser, profileFor, snapOf } from '../src/browser.js';
 import { gitSnapshot } from '../src/git.js';
+import { commitPrompt, turnsOf, withIssue } from '../src/suggest.js';
 import { Lan, normalMac, parseProcArp, parseProcRoutes, subnetOf, type Found } from '../src/lan.js';
 import { isLoopback, isNearby, parseTrusted } from '../src/net.js';
 import type { Store } from '../src/store.js';
@@ -858,6 +859,33 @@ async function main(): Promise<void> {
       return got;
     };
     const porcelain = () => execFileSync('git', ['status', '--porcelain'], { cwd: filesDir }).toString();
+
+    // What a commit message is written from: the turns of Claude tabs that changed files.
+    {
+      const ch = { root: '/r', from: 'a'.repeat(40), to: 'b'.repeat(40), files: 1 };
+      const res = { k: 'result' as const, ok: true, subtype: 'success', ms: 1, cost: 0, turns: 1 };
+      const said = turnsOf(
+        [
+          { seq: 1, ts: 10, k: 'user', text: 'old request' },
+          { seq: 2, ts: 11, k: 'result', ...res, changed: ch },
+          { seq: 3, ts: 20, k: 'user', text: 'just a question' },
+          { seq: 4, ts: 21, k: 'text', text: 'an answer' },
+          { seq: 5, ts: 22, k: 'result', ...res },
+          { seq: 6, ts: 30, k: 'user', text: 'fix the parser' },
+          { seq: 7, ts: 31, k: 'text', text: 'inside a subagent', parent: 't1' },
+          { seq: 8, ts: 32, k: 'text', text: 'first words' },
+          { seq: 9, ts: 33, k: 'text', text: 'The parser now accepts tabs.' },
+          { seq: 10, ts: 34, k: 'result', ...res, changed: ch },
+        ],
+        15,
+      );
+      check('commit message: only turns since the last commit that changed files', said.length === 1 && said[0].asked === 'fix the parser', said);
+      check('commit message: a turn carries Claude\'s closing words', said[0]?.summary === 'The parser now accepts tabs.', said[0]?.summary);
+      const asked = commitPrompt('DIFF', { issue: { number: 7, title: 'Tabs break parsing', body: 'It fails.' }, turns: said });
+      check('commit message: the request names the issue, the turn and the changes', asked.includes('Tabs break parsing') && asked.includes('Asked: fix the parser') && asked.endsWith('DIFF'), asked);
+      check('commit message: without reasons only the changes are given', commitPrompt('DIFF') === 'Write the commit message for these changes.\n\nDIFF');
+      check('commit message: the issue line is added once', withIssue('Fix it', 7) === 'Fix it\n\nFixes #7' && withIssue('Fix it (#7)', 7) === 'Fix it (#7)' && withIssue('Fix it', 0) === 'Fix it');
+    }
     const snapA = await gitSnapshot(filesDir);
     writeFileSync(join(filesDir, 'b.txt'), 'changed in the turn');
     writeFileSync(join(filesDir, 'fresh.txt'), 'made in the turn');

@@ -15,7 +15,53 @@ lightshell is free and open source ([Apache-2.0](#license)). You run it on your
 own machine, for yourself. Before using Claude tabs, read
 [Sign-in and Anthropic's terms](#sign-in-and-anthropics-terms).
 
+## Install
+
+On Linux and macOS, `install.sh` finds the programs lightshell needs, gets the
+missing ones, installs the npm packages and builds:
+
+```
+./install.sh
+./start.sh
+```
+
+| Program | Needed for | How the script gets it |
+|---|---|---|
+| Node.js 20.19, or 22.12 and later | everything | downloaded into `~/.lightshell/tools` |
+| C++ compiler, `make`, `python3` (Linux) | `npm install`, which compiles `node-pty` | system package manager |
+| `git` | Changes tabs, branches, worktrees | system package manager |
+| `gh` | issues, pull requests, making GitHub repositories | downloaded into `~/.lightshell/tools` |
+| Chrome, Chromium or Edge | Browser tabs | Chrome for Testing in `~/.lightshell/tools`; where that cannot start, a system package |
+| `openssl` | `--https` with a self-made certificate | system package manager |
+
+What goes into `~/.lightshell/tools` needs no administrator rights, and its
+downloads from nodejs.org and github.com are checked against the published
+checksums. The system packages are installed with one `sudo` command (apt,
+dnf, pacman or zypper), which the script shows and asks about first. On macOS
+git and the compiler come with Apple's command line tools
+(`xcode-select --install`).
+
+- `./install.sh --check` only reports what is there and what is missing.
+- `./install.sh --no-sudo` never runs `sudo`; it prints the commands left for
+  you (or an administrator) to run.
+- `./install.sh --yes` does not ask before `sudo`.
+
+`start.sh` is `npm start` that also finds a Node.js the script installed. The
+server looks in `~/.lightshell/tools/bin` by itself, so shell tabs and Claude
+find `gh` there too. Claude Code itself comes with the npm packages.
+
+On Windows, install the programs with `winget`, then build as below (a C++
+compiler is not needed there, and Edge serves as the browser):
+
+```
+winget install OpenJS.NodeJS.LTS
+winget install Git.Git
+winget install GitHub.cli
+```
+
 ## Run
+
+When the programs are already there:
 
 ```
 npm install
@@ -34,6 +80,7 @@ Options (flags or environment variables):
 | `--data` | `LIGHTSHELL_DATA` | `~/.lightshell/data` |
 | | `LIGHTSHELL_SHELL` | bash; on Windows Git Bash, else PowerShell |
 | | `LIGHTSHELL_CLAUDE` | `claude` found on `PATH`, else the copy bundled with the Agent SDK |
+| | `LIGHTSHELL_TOOLS` | `~/.lightshell/tools`, where `install.sh` puts programs |
 
 ### Using it from another computer
 
@@ -245,9 +292,19 @@ while it is open, so you can watch what a command or Claude is changing.
 
 - **Changed files** are listed at the left; pick one to see its differences.
   Write a message and press **Commit** (Ctrl+Enter). Untick a file to leave
-  it out. **Commit and push** does both. **✳ Write message** has Claude read
-  the ticked changes and write the message into the box for you to edit; it
-  gets the changes as text and no tools, and commits nothing.
+  it out. **Commit and push** does both. **✳ Write message** has Claude
+  write the message into the box for you to edit; it gets text and no tools,
+  and commits nothing. Besides the ticked changes it is given why they were
+  made, as far as lightshell knows: the issue, when the branch is named
+  `issue-N-…` (a `Fixes #N` line is added too), and what Claude was asked,
+  with its closing words, in the Claude tabs whose turns changed these files
+  since the last commit.
+- With **auto** ticked (it is at first), the message is written by itself
+  when you open the tab with changes and an empty box. Each message is a
+  small request to Claude, so it is not written again while the changes stay
+  the same, nor while Claude is still working in the checkout. A message you
+  typed or edited is never replaced; one you left untouched is written anew
+  when the changes are different on your next visit.
 - **Discard**, above a file's differences, throws its changes away and goes
   back to the last commit (a new file is deleted). **Stash** puts all
   uncommitted changes aside and leaves the checkout clean; **Unstash** brings
@@ -478,6 +535,7 @@ npm run test:claude -w server   # live Claude tab test; uses the signed-in accou
 ## Layout
 
 - `server/src/protocol.ts`: WebSocket messages and record shapes, shared with the client
+- `install.sh`, `start.sh`: set up a new computer; start with the programs that set-up installed (`server/src/tools.ts` is the server's side of it)
 - `server/src/store.ts`: storage interface and its LMDB implementation (tables and key layout are described at the top)
 - `server/src/shell.ts`: one PTY shell per tab, cut into command blocks by shell-integration markers
 - `server/src/claude.ts`: one agent session per Claude tab

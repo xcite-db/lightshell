@@ -488,8 +488,8 @@ class Conn {
   pullNews = new Map<string, string[]>();
 
   /** Asks Claude for a commit message for these files' changes, or for all of them. */
-  gitMessage(proj: string, tab: string | undefined, paths?: string[]): Promise<GitMessageMsg> {
-    return this.ask((id) => ({ type: 'gitMessage', proj, tab, id, paths }));
+  gitMessage(proj: string, tab: string | undefined, paths?: string[], unless?: string): Promise<GitMessageMsg> {
+    return this.ask((id) => ({ type: 'gitMessage', proj, tab, id, paths, unless }));
   }
 
   /** Asks GitHub something through the server's gh. */

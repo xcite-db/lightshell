@@ -34,8 +34,11 @@ import type { ClientMsg, ServerMsg } from './protocol.js';
 import { selfSigned } from './selfsign.js';
 import { detectShell } from './shell.js';
 import { LmdbStore } from './store.js';
+import { useLocalTools } from './tools.js';
 
 const VERSION = '0.1.0';
+
+useLocalTools();
 
 function arg(name: string, fallback: string): string {
   const i = process.argv.indexOf(`--${name}`);
@@ -470,7 +473,7 @@ async function handle(ws: WebSocket, viewer: Viewer, m: ClientMsg): Promise<void
     case 'browserShot':
       return send(ws, await manager.browserShot(m.proj, m.tab, Number(m.id)));
     case 'gitMessage':
-      return send(ws, await manager.gitMessage(m.proj, m.tab, Number(m.id), Array.isArray(m.paths) ? m.paths.map(String) : undefined));
+      return send(ws, await manager.gitMessage(m.proj, m.tab, Number(m.id), Array.isArray(m.paths) ? m.paths.map(String) : undefined, typeof m.unless === 'string' ? m.unless : undefined));
     case 'gitOp':
       send(ws, await manager.gitOp(m.proj, m.tab, Number(m.id), m.ask ?? ({} as never)));
       return send(ws, await manager.gitStatus(m.proj, m.tab).catch(() => ({ type: 'gitStatus', proj: m.proj, tab: m.tab, files: [], error: 'This tab is gone.' })));
