@@ -396,6 +396,8 @@ async function handle(ws: WebSocket, viewer: Viewer, m: ClientMsg): Promise<void
       return send(ws, { type: 'completed', proj: m.proj, tab: m.tab, id: Number(m.id), ...manager.complete(m.proj, m.tab, String(m.text ?? '').slice(0, 20_000), Number(m.pos)) });
     case 'input':
       return manager.input(m.proj, m.tab, String(m.data ?? ''));
+    case 'keys':
+      return manager.keys(m.proj, m.tab);
     case 'interrupt':
       return manager.interrupt(m.proj, m.tab);
     case 'resize':

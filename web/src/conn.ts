@@ -34,6 +34,10 @@ export interface TabState {
   commands: CmdView[];
   /** The command whose full-screen program has the pane, if any. */
   screen?: number;
+  /** The running command that reads single keys (ssh, a REPL) and so has a terminal, if any. */
+  keys?: number;
+  /** The running command is waiting for a password: what is typed must not be shown. */
+  hidden?: boolean;
   more: boolean;
   loadingMore: boolean;
 }
@@ -295,6 +299,14 @@ class Conn {
     return () => {
       if (this.termListeners.get(k) === fn) this.termListeners.delete(k);
     };
+  }
+
+  /** Hands output to the tab's terminal, or keeps it until the terminal is there. */
+  private toTerm(k: string, data: string): void {
+    if (!data) return;
+    const fn = this.termListeners.get(k);
+    if (fn) fn(data);
+    else this.termBacklog.set(k, ((this.termBacklog.get(k) ?? '') + data).slice(-400_000));
   }
 
   /** The tab on screen, as proj#tab; set by the app. */
@@ -672,6 +684,11 @@ class Conn {
           t.commands = views;
           t.loaded = true;
           t.screen = m.commands.find((c) => c.screen)?.seq;
+          const live = m.commands.find((c) => c.mode);
+          t.keys = live?.mode === 'keys' ? live.seq : undefined;
+          t.hidden = live?.mode === 'hidden';
+          // Its terminal starts from what the command printed so far.
+          if (live?.mode === 'keys' && !this.termListeners.has(tabKey(m.proj, m.tab))) this.termBacklog.set(tabKey(m.proj, m.tab), live.output.slice(-200_000));
         } else {
           t.commands = [...views, ...t.commands];
           t.loadingMore = false;
@@ -690,8 +707,24 @@ class Conn {
         const c = t?.loaded ? t.commands.findLast((x) => x.rec.seq === m.seq) : undefined;
         if (!c) return;
         c.screen.write(m.data);
+        // A command with a terminal of its own is shown there as well.
+        if (t?.keys === m.seq) this.toTerm(tabKey(m.proj, m.tab), m.data);
         this.notifySoon();
         return;
+      }
+      case 'ttyMode': {
+        const k = tabKey(m.proj, m.tab);
+        const t = this.tabs.get(k);
+        if (!t?.loaded || t.commands.at(-1)?.rec.seq !== m.seq || t.commands.at(-1)?.rec.end !== undefined) return;
+        t.hidden = m.mode === 'hidden';
+        if (m.mode === 'keys' && t.keys !== m.seq) {
+          t.keys = m.seq;
+          if (t.screen === undefined) {
+            this.termBacklog.delete(k);
+            this.toTerm(k, m.replay ?? '');
+          }
+        }
+        break;
       }
       case 'completed':
         this.completions.get(m.id)?.(m);
@@ -700,16 +733,14 @@ class Conn {
         const k = tabKey(m.proj, m.tab);
         const t = this.tabs.get(k);
         if (!t?.loaded) return;
-        if (m.open) this.termBacklog.set(k, '');
-        if (m.data) {
-          const fn = this.termListeners.get(k);
-          if (fn) fn(m.data);
-          else this.termBacklog.set(k, ((this.termBacklog.get(k) ?? '') + m.data).slice(-400_000));
-        }
+        // A command that already has a terminal keeps it, and its backlog, through a full-screen program.
+        const kept = t.keys !== undefined;
+        if (m.open && !kept) this.termBacklog.set(k, '');
+        if (m.data) this.toTerm(k, m.data);
         const next = m.close ? undefined : m.open ? m.seq : t.screen;
         if (next === t.screen) return;
         t.screen = next;
-        if (m.close) this.termBacklog.delete(k);
+        if (m.close && !kept) this.termBacklog.delete(k);
         break;
       }
       case 'cmdEnd': {
@@ -721,6 +752,11 @@ class Conn {
           return;
         }
         if (t.screen === m.cmd.seq) t.screen = undefined;
+        if (t.keys === m.cmd.seq) {
+          t.keys = undefined;
+          this.termBacklog.delete(tabKey(m.proj, m.tab));
+        }
+        t.hidden = false;
         t.commands = t.commands.map((c) => (c.rec.seq === m.cmd.seq ? { ...c, rec: m.cmd } : c));
         break;
       }

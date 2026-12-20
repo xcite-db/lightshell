@@ -409,6 +409,8 @@ export interface CommandWithOutput extends CommandRec {
   screen?: boolean;
   /** True when only the tail of the stored output was sent. */
   outputClipped?: boolean;
+  /** How the command reads its keyboard right now, when it runs and that is not a line at a time with echo. */
+  mode?: 'hidden' | 'keys';
 }
 
 /** An image attached to a message, as sent by the client. */
@@ -538,6 +540,8 @@ export type ClientMsg =
   | { type: 'openTab'; proj: string; tab: string; before?: number; limit?: number }
   | { type: 'run'; proj: string; tab: string; text: string }
   | { type: 'input'; proj: string; tab: string; data: string }
+  /** Gives the running command a terminal that takes every key, as if it had asked for one. */
+  | { type: 'keys'; proj: string; tab: string }
   /** Asks what the word before `pos` on a shell tab's command line could be completed to. */
   | { type: 'complete'; proj: string; tab: string; id: number; text: string; pos: number }
   | { type: 'interrupt'; proj: string; tab: string }
@@ -691,6 +695,12 @@ export type ServerMsg =
   | { type: 'completed'; proj: string; tab: string; id: number; from: number; to: number; items: { insert: string; label: string; dir?: boolean }[] }
   /** A full-screen program took over (`open`), drew something (`data`), or gave the screen back (`close`). Not stored. */
   | { type: 'term'; proj: string; tab: string; seq: number; open?: boolean; data?: string; close?: boolean }
+  /**
+   * How the running command reads its keyboard changed. `hidden`: it wants a password, so what is
+   * typed must not be shown. `keys`: it reads single keys (ssh, a REPL), so it gets a terminal, which
+   * starts from `replay`, what the command printed so far; this lasts until the command ends.
+   */
+  | { type: 'ttyMode'; proj: string; tab: string; seq: number; mode: 'line' | 'hidden' | 'keys'; replay?: string }
   | { type: 'tabCwd'; proj: string; tab: string; cwd: string }
   | {
       type: 'claudeHistory';

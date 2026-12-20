@@ -85,6 +85,7 @@ import {
   ghPulls,
   ghPullView,
 } from './github.js';
+import { ttyMode, type TtyMode } from './tty.js';
 import { commitMessage, turnsOf, withIssue, type Turn, type Why } from './suggest.js';
 import { ShellSession, type ShellSpec } from './shell.js';
 import type { Store } from './store.js';
@@ -122,7 +123,15 @@ interface Running {
   carry: string;
   /** A full-screen program has come and gone during this command. */
   hadScreen?: boolean;
+  /** How the command reads its keyboard, as last told to the clients. `keys` stays until it ends. */
+  mode: TtyMode;
+  /** Looks at the terminal again, soon after output and now and then. */
+  look?: NodeJS.Timeout;
+  watch?: NodeJS.Timeout;
 }
+
+/** What a terminal opened in the middle of a command is given of the output so far. */
+const REPLAY_CHARS = 200_000;
 
 /** Windows repaints the normal screen when a full-screen program leaves, which shows the hidden line that started the command. */
 const START_ECHO = / ?__ls_c=\$\(<"\$__LS_CMDFILE"\); __ls_st; eval "\$__ls_c"|^\s*\. __ls_run\s*$/gm;
@@ -432,6 +441,7 @@ export class Manager {
         ...(live ? run.rec : rec),
         output: live ? text + run.pending : text,
         screen: (live && run.screen) || undefined,
+        mode: live && run.mode !== 'line' ? run.mode : undefined,
         outputClipped: clipped || undefined,
       };
     });
@@ -453,11 +463,13 @@ export class Manager {
     if (this.running.has(k)) throw new Error('a command is already running in this tab');
     const s = this.session(proj, tab);
     const rec: CommandRec = { seq: t.nextSeq, text, cwd: s.cwd, start: Date.now() };
-    this.running.set(k, { rec, chunk: 0, pending: '', stored: 0, timer: undefined, screen: false, carry: '' });
+    this.running.set(k, { rec, chunk: 0, pending: '', stored: 0, timer: undefined, screen: false, carry: '', mode: 'line' });
     await this.saveTab({ ...t, nextSeq: t.nextSeq + 1 });
     await this.store.putCommand(proj, tab, rec);
     this.broadcast({ type: 'cmdStart', proj, tab, cmd: rec });
     this.announce();
+    const run = this.running.get(k)!;
+    run.watch = setInterval(() => this.lookAtTty(proj, tab, run), 1000);
     try {
       s.run(text);
     } catch (err) {
@@ -474,6 +486,32 @@ export class Manager {
 
   input(proj: string, tab: string, data: string): void {
     this.sessions.get(key(proj, tab))?.write(data);
+  }
+
+  /** Asks the terminal how the running command reads its keyboard, and tells the clients when that changed. */
+  private lookAtTty(proj: string, tab: string, run: Running): void {
+    if (run.mode === 'keys') return;
+    const k = key(proj, tab);
+    void ttyMode(this.sessions.get(k)?.pts).then((mode) => {
+      // The command may have ended meanwhile; the shell's own prompt reads single keys too.
+      if (!mode || this.running.get(k) !== run || this.sessions.get(k)?.atPrompt !== false) return;
+      this.setTtyMode(proj, tab, run, mode);
+    });
+  }
+
+  private setTtyMode(proj: string, tab: string, run: Running, mode: TtyMode): void {
+    if (mode === run.mode || run.mode === 'keys') return;
+    run.mode = mode;
+    const seq = run.rec.seq;
+    if (mode !== 'keys') return this.broadcast({ type: 'ttyMode', proj, tab, seq, mode });
+    const replay = (this.store.readOutput(proj, tab, seq, REPLAY_CHARS).text + run.pending).slice(-REPLAY_CHARS);
+    this.broadcast({ type: 'ttyMode', proj, tab, seq, mode, replay });
+  }
+
+  /** The person asked for a terminal for the running command. */
+  keys(proj: string, tab: string): void {
+    const run = this.running.get(key(proj, tab));
+    if (run) this.setTtyMode(proj, tab, run, 'keys');
   }
 
   interrupt(proj: string, tab: string): void {
@@ -591,6 +629,11 @@ export class Manager {
         from = end;
       }
     }
+    // A program usually prints its prompt and then changes how it reads: look once it has gone quiet.
+    if (run.mode !== 'keys') {
+      clearTimeout(run.look);
+      run.look = setTimeout(() => this.lookAtTty(proj, tab, run), 80);
+    }
     const rest = data.slice(from);
     if (!rest) return;
     if (run.screen) this.broadcast({ type: 'term', proj, tab, seq, data: rest });
@@ -631,6 +674,8 @@ export class Manager {
     if (!run) return;
     if (run.screen) this.broadcast({ type: 'term', proj, tab, seq: run.rec.seq, close: true });
     this.flushChunk(proj, tab, run);
+    clearTimeout(run.look);
+    clearInterval(run.watch);
     this.running.delete(k);
     const rec: CommandRec = {
       ...run.rec,

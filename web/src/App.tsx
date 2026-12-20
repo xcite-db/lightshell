@@ -16,6 +16,7 @@ import type { AnsiScreen, Style } from './ansi.ts';
 import { BrowserPane } from './Browser.tsx';
 import { ChangesPane } from './Changes.tsx';
 import { addClaudeDraft, ClaudePane } from './Claude.tsx';
+import { NewTabMenu, tabGlyph, TAB_KINDS } from './NewTab.tsx';
 import { hub, want, type ChangesWant, type IssuesWant, type NewTabOptions } from './hub.ts';
 import { IssuesPane } from './Issues.tsx';
 import { Palette } from './Palette.tsx';
@@ -227,11 +228,34 @@ function Terminal({ proj, tab, state, home, tick }: { proj: string; tab: TabView
 
   const running = state.commands.at(-1)?.rec.end === undefined && state.commands.length > 0;
   const fullScreen = useRef(false);
-  fullScreen.current = state.screen !== undefined;
+  /** The running command has a terminal: it draws the whole screen, or reads single keys. */
+  const hasTerm = state.screen !== undefined || state.keys !== undefined;
+  fullScreen.current = hasTerm;
   // Back from a full-screen program: typing goes to the command line again.
   useEffect(() => {
-    if (state.screen === undefined) input.current?.focus();
-  }, [state.screen]);
+    if (!hasTerm) input.current?.focus();
+  }, [hasTerm]);
+
+  // A password is asked for: the terminal says so (echo is off), or, where it cannot be asked
+  // (Windows), the last thing the command printed looks like it.
+  const lastLine = () => {
+    const lines = state.commands.at(-1)?.screen.lines ?? [];
+    let end = lines.length;
+    while (end > 0 && lines[end - 1].c.length === 0) end--;
+    return end ? lines[end - 1].segments().map((s) => s.text).join('') : '';
+  };
+  const secret = running && !hasTerm && (!!state.hidden || /(password|passphrase)[^:]*:\s*$/i.test(lastLine()));
+  /** What is typed for a password: kept out of the draft, which is stored and shared. */
+  const [pass, setPass] = useState('');
+  const passInput = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (secret) passInput.current?.focus();
+    else {
+      setPass('');
+      if (running) input.current?.focus();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [secret]);
 
   const past = useMemo(() => {
     const seen = new Set<string>();
@@ -290,7 +314,8 @@ function Terminal({ proj, tab, state, home, tick }: { proj: string; tab: TabView
       ro.disconnect();
       clearTimeout(timer);
     };
-  }, [proj, tab.id, state.loaded]);
+    // After a program's terminal has gone the shell is told the pane's own width again.
+  }, [proj, tab.id, state.loaded, hasTerm]);
 
   useEffect(() => {
     input.current?.focus();
@@ -427,7 +452,7 @@ function Terminal({ proj, tab, state, home, tick }: { proj: string; tab: TabView
 
   return (
     <div className="terminal">
-      {state.screen !== undefined && <FullScreen proj={proj} tab={tab.id} onStop={stop} />}
+      {hasTerm && <FullScreen proj={proj} tab={tab.id} onStop={stop} keys={state.keys !== undefined} repaint={state.screen !== undefined} />}
       <div
         className="scroll"
         ref={scroller}
@@ -471,6 +496,15 @@ function Terminal({ proj, tab, state, home, tick }: { proj: string; tab: TabView
       <div className={`prompt${running ? ' busy' : ''}`}>
         <div className="where" title={tab.cwd}>
           {running ? 'input to the running command' : shortPath(tab.cwd, home)}
+          {running && !hasTerm && (
+            <button
+              className="link keys"
+              title="Gives the running program a terminal that takes every key: Tab, arrows, Ctrl keys. It happens by itself for ssh and other programs that read single keys."
+              onClick={() => conn.send({ type: 'keys', proj, tab: tab.id })}
+            >
+              ⌨ type straight into it
+            </button>
+          )}
         </div>
         <div className="row">
           {choices && (
@@ -496,7 +530,33 @@ function Terminal({ proj, tab, state, home, tick }: { proj: string; tab: TabView
           <span className="sigil" aria-hidden="true">
             {running ? '›' : '$'}
           </span>
+          {secret && (
+            <input
+              ref={passInput}
+              type="password"
+              className="secret"
+              value={pass}
+              autoComplete="off"
+              aria-label="Password for the running command"
+              placeholder="The command asks for a password · typing is hidden · Enter sends"
+              onChange={(e) => setPass(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  conn.send({ type: 'input', proj, tab: tab.id, data: pass + '\r' });
+                  setPass('');
+                } else if (e.ctrlKey && e.key === 'c') {
+                  e.preventDefault();
+                  stop();
+                } else if (e.ctrlKey && e.key === 'd' && !pass) {
+                  e.preventDefault();
+                  conn.send({ type: 'input', proj, tab: tab.id, data: '\x04' });
+                }
+              }}
+            />
+          )}
           <textarea
+            hidden={secret}
             ref={input}
             rows={1}
             value={text}
@@ -1055,15 +1115,6 @@ function DirPicker({ start, onPick }: { start?: string; onPick: (path: string) =
   );
 }
 
-const NEW_TABS: { kind: TabType; label: string; title: string }[] = [
-  { kind: 'shell', label: 'Shell', title: 'New shell tab' },
-  { kind: 'claude', label: 'Claude', title: 'New Claude tab' },
-  { kind: 'files', label: 'Files', title: 'New Files tab' },
-  { kind: 'browser', label: 'Browser', title: 'New Browser tab' },
-  { kind: 'changes', label: 'Changes', title: 'New Changes tab: what git says has changed, with commit, push, pull, branches and merge' },
-  { kind: 'issues', label: 'Issues', title: "New Issues tab: the GitHub issues of the project's repository" },
-];
-
 // ---------- token screen ----------
 
 function TokenScreen() {
@@ -1401,7 +1452,7 @@ export function App() {
                     <span className="spinner" />
                   ) : (
                     <span className="kind" aria-hidden="true">
-                      {t.type === 'claude' ? '✳' : t.type === 'files' ? '▤' : t.type === 'browser' ? '◎' : t.type === 'changes' ? '±' : t.type === 'issues' ? '◉' : '$'}
+                      {tabGlyph(t.type)}
                     </span>
                   )}
                   <Editable
@@ -1432,16 +1483,12 @@ export function App() {
                 </div>
               ))}
               </div>
+              <NewTabMenu key={`new-${project.id}`} onNewTab={(kind) => newTab(kind)} />
               <div className="tabs-new">
               <button className="ghost new-tab" title="Go to a tab, file, branch or issue (Ctrl+K)" aria-label="Go to a tab, file, branch or issue" onClick={() => setPalette(true)}>
                 ⌕
               </button>
               <GitChip key={`chip-${project.id}`} proj={project.id} onOpen={() => openChanges()} />
-              {NEW_TABS.map((k) => (
-                <button key={k.kind} className="ghost new-tab" title={k.title} onClick={() => newTab(k.kind)}>
-                  + {k.label}
-                </button>
-              ))}
               <Worktrees key={project.id} project={project} windows={windows} short={(p) => shortPath(p, home)} onNewTab={newTab} />
               </div>
             </div>
@@ -1460,14 +1507,26 @@ export function App() {
               <Terminal key={tab.id} proj={project.id} tab={tab} state={state} home={home} tick={c.getVersion()} />
             ) : (
               <div className="center">
-                <div className="hint">This project has no tabs. Open one from the bar above.</div>
+                <div className="hint empty-new">
+                  <div>This project has no tabs. Open one:</div>
+                  <div className="empty-kinds">
+                    {TAB_KINDS.map((k) => (
+                      <button key={k.kind} className="ghost bordered" title={k.about} onClick={() => newTab(k.kind)}>
+                        <span className="new-glyph" aria-hidden="true">
+                          {k.glyph}
+                        </span>{' '}
+                        {k.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </div>
             )}
             </LinksContext.Provider>
           </>
         )}
       </main>
-      {palette && <Palette projects={c.projects} project={project} newTabs={NEW_TABS} onPickTab={pickTab} onClose={() => setPalette(false)} />}
+      {palette && <Palette projects={c.projects} project={project} newTabs={TAB_KINDS} onPickTab={pickTab} onClose={() => setPalette(false)} />}
     </div>
   );
 }

@@ -22,7 +22,8 @@ function colors(): { background: string; foreground: string; cursor: string; sel
   };
 }
 
-export function FullScreen({ proj, tab, onStop }: { proj: string; tab: string; onStop: () => void }) {
+/** `keys`: the terminal is for a program that reads single keys but prints like any other, so what scrolls off is kept. */
+export function FullScreen({ proj, tab, onStop, keys, repaint = true }: { proj: string; tab: string; onStop: () => void; keys?: boolean; repaint?: boolean }) {
   const holder = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -32,7 +33,7 @@ export function FullScreen({ proj, tab, onStop }: { proj: string; tab: string; o
       fontFamily: getComputedStyle(document.documentElement).getPropertyValue('--mono').trim() || 'monospace',
       fontSize: 13,
       cursorBlink: true,
-      scrollback: 0,
+      scrollback: keys ? 5000 : 0,
       allowProposedApi: false,
       theme: colors(),
     });
@@ -59,7 +60,7 @@ export function FullScreen({ proj, tab, onStop }: { proj: string; tab: string; o
     size();
     // A program already on screen when this pane appears repaints when its size changes.
     const nudge = window.setTimeout(() => {
-      if (rows < 3) return;
+      if (rows < 3 || !repaint) return;
       conn.send({ type: 'resize', proj, tab, cols, rows: rows - 1 });
       window.setTimeout(() => conn.send({ type: 'resize', proj, tab, cols, rows }), 60);
     }, 120);
@@ -81,12 +82,14 @@ export function FullScreen({ proj, tab, onStop }: { proj: string; tab: string; o
       binary.dispose();
       term.dispose();
     };
+    // `keys` and `repaint` are read once: a terminal that is there stays as it is.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [proj, tab]);
 
   return (
     <div className="fullscreen">
       <div className="fullscreen-bar">
-        <span>Full-screen program · keys go to it</span>
+        <span>{keys ? 'Interactive program · every key goes straight to it (Tab, arrows, passwords)' : 'Full-screen program · keys go to it'}</span>
         <button className="stop" onClick={onStop} title="Send Ctrl+C">
           Stop
         </button>

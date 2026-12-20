@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { WebSocket } from 'ws';
 import { findBrowser, profileFor, snapOf } from '../src/browser.js';
 import { gitSnapshot } from '../src/git.js';
+import { parseStty } from '../src/tty.js';
 import { commitPrompt, turnsOf, withIssue } from '../src/suggest.js';
 import { Lan, normalMac, parseProcArp, parseProcRoutes, subnetOf, type Found } from '../src/lan.js';
 import { isLoopback, isNearby, parseTrusted } from '../src/net.js';
@@ -216,6 +217,69 @@ async function main(): Promise<void> {
   c.send({ type: 'input', proj, tab: tab1, data: 'typed\r' });
   const readEnd = await readDone;
   check('stdin reaches the command', clean(c.output.get(readEnd.cmd.seq) ?? '').includes('got:typed'), c.output.get(readEnd.cmd.seq));
+
+  // How a running command reads its keyboard is told from its terminal.
+  check('stty: a password prompt', parseStty('speed 38400 baud; rows 40;\nicanon iexten -echo echoe echok') === 'hidden');
+  check('stty: single keys', parseStty('isig -icanon -iexten -echo echoe') === 'keys');
+  check('stty: plain lines', parseStty('isig icanon iexten echo echoe -echoprt') === 'line');
+  if (process.platform !== 'win32' && !isPowerShell) {
+    type Mode = Extract<ServerMsg, { type: 'ttyMode' }>;
+    // A password is asked for: echo goes off, and comes back.
+    const hid = c.wait<Mode>((m) => m.type === 'ttyMode' && m.mode === 'hidden');
+    const passDone = c.wait<Extract<ServerMsg, { type: 'cmdEnd' }>>((m) => m.type === 'cmdEnd');
+    c.send({ type: 'run', proj, tab: tab1, text: 'read -s -p "Password: " pw; echo; echo "len:${#pw}"; read l' });
+    const hidden = await hid;
+    const back = c.wait<Mode>((m) => m.type === 'ttyMode' && m.mode === 'line');
+    c.send({ type: 'input', proj, tab: tab1, data: 'hunter2\r' });
+    await back;
+    c.send({ type: 'input', proj, tab: tab1, data: '\r' });
+    const passEnd = await passDone;
+    const passOut = clean(c.output.get(passEnd.cmd.seq) ?? '');
+    check('a password prompt is noticed, and its end', hidden.seq === passEnd.cmd.seq);
+    check('a hidden password reaches the command and is not echoed', passOut.includes('len:7') && !passOut.includes('hunter2'), passOut);
+
+    // A program that reads single keys gets a terminal, which starts from what it printed.
+    const keyed = c.wait<Mode>((m) => m.type === 'ttyMode' && m.mode === 'keys');
+    const keysDone = c.wait<Extract<ServerMsg, { type: 'cmdEnd' }>>((m) => m.type === 'cmdEnd');
+    c.send({ type: 'run', proj, tab: tab1, text: 'echo banner; read -n 1 -s k; echo "key:$k"' });
+    const keys = await keyed;
+    check('a program reading single keys is noticed', (keys.replay ?? '').includes('banner'), keys.replay);
+    c.send({ type: 'input', proj, tab: tab1, data: 'x' });
+    const keysEnd = await keysDone;
+    check('a single key reaches it without Enter', clean(c.output.get(keysEnd.cmd.seq) ?? '').includes('key:x'));
+
+    // Asked for by the person.
+    const asked = c.wait<Mode>((m) => m.type === 'ttyMode' && m.mode === 'keys');
+    const catDone = c.wait<Extract<ServerMsg, { type: 'cmdEnd' }>>((m) => m.type === 'cmdEnd');
+    const catStart = c.wait((m) => m.type === 'cmdStart');
+    c.send({ type: 'run', proj, tab: tab1, text: 'echo first; cat' });
+    await catStart;
+    await new Promise((r) => setTimeout(r, 400));
+    c.send({ type: 'keys', proj, tab: tab1 });
+    check('a terminal can be asked for', ((await asked).replay ?? '').includes('first'));
+    c.send({ type: 'input', proj, tab: tab1, data: '\x04' });
+    await catDone;
+
+    // A shell inside the tab, as over ssh: its own history and line editing answer the keys.
+    const nested = c.wait<Mode>((m) => m.type === 'ttyMode' && m.mode === 'keys');
+    const nestedDone = c.wait<Extract<ServerMsg, { type: 'cmdEnd' }>>((m) => m.type === 'cmdEnd');
+    c.send({ type: 'run', proj, tab: tab1, text: 'HISTFILE= bash --norc' });
+    await nested;
+    const type = async (data: string) => {
+      c.send({ type: 'input', proj, tab: tab1, data });
+      await new Promise((r) => setTimeout(r, 300));
+    };
+    await type('echo "hist-$((6*7))"\r');
+    await type('true\r');
+    await type('\x1b[A\x1b[A\r'); // up, up, Enter: the first command again
+    await type('\x12hist-\r'); // Ctrl+R finds it too
+    await type('exit\r');
+    const nestedEnd = await nestedDone;
+    const said = clean(c.output.get(nestedEnd.cmd.seq) ?? '').split('\n').filter((l) => l.trim() === 'hist-42').length;
+    check('arrow keys and Ctrl+R reach the inner shell\'s history', said === 3, c.output.get(nestedEnd.cmd.seq));
+    const after = await c.run(proj, tab1, 'echo still-here');
+    check('the shell goes on after a command that had a terminal', clean(c.output.get(after.cmd.seq) ?? '').includes('still-here'));
+  }
 
   // Ctrl+C stops a running command.
   const sleepStart = c.wait((m) => m.type === 'cmdStart');

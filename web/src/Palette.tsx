@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { GhIssue, GitBranch, ProjectView, TabType } from '../../server/src/protocol.ts';
 import { conn } from './conn.ts';
 import { hub, mayDisturb } from './hub.ts';
+import { tabGlyph } from './NewTab.tsx';
 
 interface Item {
   kind: string;
@@ -15,7 +16,7 @@ interface Item {
   run: () => void;
 }
 
-const ICON: Record<TabType, string> = { shell: '$', claude: '✳', files: '▤', browser: '◎', changes: '±', issues: '◉' };
+const ICON = (kind: TabType) => tabGlyph(kind);
 const MAX = 50;
 
 /** Every word typed must be somewhere in the item; earlier and tighter matches come first. */
@@ -69,11 +70,11 @@ export function Palette({
     for (const p of projects) {
       // The project on screen first.
       if (p.id !== proj) continue;
-      for (const t of p.tabs) out.push({ kind: 'Tab', label: `${ICON[t.type]} ${t.title}`, sub: t.cwd === p.root ? undefined : t.cwd.split(/[\\/]/).pop(), also: t.type, run: () => onPickTab(p.id, t.id) });
+      for (const t of p.tabs) out.push({ kind: 'Tab', label: `${ICON(t.type)} ${t.title}`, sub: t.cwd === p.root ? undefined : t.cwd.split(/[\\/]/).pop(), also: t.type, run: () => onPickTab(p.id, t.id) });
     }
     for (const p of projects) {
       if (p.id === proj) continue;
-      for (const t of p.tabs) out.push({ kind: 'Tab', label: `${ICON[t.type]} ${t.title}`, sub: p.name, also: `${p.name} ${t.type}`, run: () => onPickTab(p.id, t.id) });
+      for (const t of p.tabs) out.push({ kind: 'Tab', label: `${ICON(t.type)} ${t.title}`, sub: p.name, also: `${p.name} ${t.type}`, run: () => onPickTab(p.id, t.id) });
     }
     if (proj) {
       for (const k of newTabs) out.push({ kind: 'New tab', label: `New ${k.label} tab`, run: () => hub.newTab(k.kind) });

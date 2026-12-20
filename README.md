@@ -282,6 +282,24 @@ keeps its history and working directory across restarts.
   `git log | less` when you want paging.
 - While a command runs, the line at the bottom sends input to it; Ctrl+C
   stops it and Ctrl+D ends input.
+- **Passwords**: when the running command turns the terminal's echo off, as
+  `sudo`, `ssh` and `git` do to ask for a password, the line at the bottom
+  becomes a field whose typing is hidden. It is not kept in the tab's draft
+  or history. Password windows on the server's own desktop (`SSH_ASKPASS`
+  and the like) are switched off in shell tabs, so the question always comes
+  in the tab, where someone at another computer can answer it.
+- **Programs that read single keys** (`ssh` to another machine, `python`,
+  `mysql`, a nested shell, menus moved through with arrow keys) get a real
+  terminal in the tab as soon as they start reading that way, and keep it
+  until they end. Every key goes straight to the program, so over `ssh` the
+  other machine's own Tab completion, command history, Ctrl keys and
+  password prompts work as in any terminal, and so do `vim` or `less`
+  there. When the program ends the tab is blocks again, with what was
+  printed kept in the command's block. **⌨ type straight into it**, above
+  the line while a command runs, does the same by hand. lightshell asks the
+  terminal itself (`stty`) how the program reads, which Windows cannot
+  answer: there, a password is recognised by its prompt, and the terminal
+  is opened by hand.
 
 ## Changes tabs
 
@@ -538,6 +556,7 @@ npm run test:claude -w server   # live Claude tab test; uses the signed-in accou
 - `install.sh`, `start.sh`: set up a new computer; start with the programs that set-up installed (`server/src/tools.ts` is the server's side of it)
 - `server/src/store.ts`: storage interface and its LMDB implementation (tables and key layout are described at the top)
 - `server/src/shell.ts`: one PTY shell per tab, cut into command blocks by shell-integration markers
+- `server/src/tty.ts`: how the running command reads its keyboard (password, single keys), asked of the terminal
 - `server/src/claude.ts`: one agent session per Claude tab
 - `server/src/complete.ts`: tab completion for shell tabs
 - `server/src/files.ts`: folder listings, file contents, file changes and uploads for Files tabs

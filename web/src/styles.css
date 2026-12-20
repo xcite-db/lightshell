@@ -1053,3 +1053,38 @@ button.danger-text { color: var(--bad); }
 /* --- commit messages written by Claude --- */
 .commit-box .drafted { color: var(--muted); font-size: 11px; }
 .commit-box .auto { display: flex; align-items: center; gap: 4px; color: var(--muted); font-size: 12px; white-space: nowrap; }
+
+/* --- shell tabs: passwords and programs that read single keys --- */
+.prompt .row input.secret { flex: 1; min-width: 0; background: transparent; border: 0; outline: 0; padding: 0; font-family: var(--mono); font-size: inherit; color: inherit; }
+.prompt .where .keys { margin-left: 12px; font-size: 11px; }
+.prompt textarea[hidden] { display: none; }
+
+/* Tab bar: one + after the last tab opens a menu of the kinds of tab; the rest sits at the right */
+.tabs-new { margin-left: auto; padding-left: 8px; }
+.new-menu { position: relative; flex: none; display: flex; align-items: center; }
+.new-plus { font-size: 17px; line-height: 1; width: 26px; height: 26px; padding: 0; border-radius: 6px; color: var(--muted); }
+.new-plus:hover, .new-plus.on { background: var(--raised); color: var(--fg); }
+.new-list {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 20;
+  width: max-content;
+  max-width: min(340px, calc(100vw - 16px));
+  padding: 4px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 6px 24px rgb(0 0 0 / 0.14);
+}
+.new-list.left { left: auto; right: 0; }
+.new-item { display: flex; align-items: center; gap: 10px; width: 100%; padding: 6px 8px; border-radius: 5px; text-align: left; }
+.new-item:hover, .new-item:focus-visible { background: var(--raised); outline: none; }
+.new-glyph { flex: none; width: 14px; text-align: center; color: var(--muted); font: 600 13px var(--mono); }
+.new-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.new-label { color: var(--fg); font-size: 13px; }
+.new-about { color: var(--muted); font-size: 12px; }
+.new-item kbd { flex: none; min-width: 18px; padding: 0 5px; text-align: center; color: var(--muted); font: 11px var(--mono); border: 1px solid var(--line); border-radius: 4px; }
+@media (hover: none) { .new-item kbd { display: none; } .new-item { padding: 9px 8px; } }
+.empty-new { display: flex; flex-direction: column; align-items: center; gap: 12px; }
+.empty-kinds { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; }

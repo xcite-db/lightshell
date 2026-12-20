@@ -56,9 +56,12 @@ export function detectShell(): ShellSpec {
   return { kind: 'bash', path: 'bash' };
 }
 
+/** Variables that send password questions to a window on the desktop. */
+const ASKPASS = ['SSH_ASKPASS', 'SSH_ASKPASS_REQUIRE', 'GIT_ASKPASS', 'SUDO_ASKPASS'];
+
 const BASH_RC = String.raw`# lightshell shell integration (generated)
 if [ -f ~/.bashrc ]; then . ~/.bashrc; fi
-unset HISTFILE
+unset HISTFILE SSH_ASKPASS SSH_ASKPASS_REQUIRE GIT_ASKPASS SUDO_ASKPASS
 __ls_last=0
 __ls_prompt() {
   local __e=$?
@@ -170,6 +173,10 @@ export class ShellSession extends EventEmitter<ShellEvents> {
       GIT_PAGER: 'cat',
     });
 
+    // Programs must ask for passwords in the tab, not in a window on the server's own screen,
+    // which someone at another computer never sees.
+    for (const name of ASKPASS) delete env[name];
+
     let args: string[];
     if (spec.kind === 'bash') {
       const rc = join(dir, 'bashrc').replaceAll('\\', '/');
@@ -194,6 +201,17 @@ export class ShellSession extends EventEmitter<ShellEvents> {
 
   get busy(): boolean {
     return this.state === 'sent' || this.state === 'running' || this.queued !== undefined;
+  }
+
+  /** The device name of the terminal the shell runs on; undefined on Windows. */
+  get pts(): string | undefined {
+    const name = (this.proc as { ptsName?: unknown }).ptsName;
+    return typeof name === 'string' && name.startsWith('/') ? name : undefined;
+  }
+
+  /** False only while a command has the terminal: before and after, the shell itself reads the keyboard. */
+  get atPrompt(): boolean {
+    return this.state !== 'running';
   }
 
   get alive(): boolean {
