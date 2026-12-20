@@ -1,12 +1,12 @@
 // Ties storage and shell sessions together: projects, tabs, running commands.
 
 import { randomBytes } from 'node:crypto';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import type { BrowserHost, BrowserPage, KeyInput, MouseInput } from './browser.js';
 import { BROWSER_READ_ONLY, BROWSER_SERVER, browserTools } from './browsertools.js';
 import { ClaudeSession } from './claude.js';
-import { dirname, resolve, sep } from 'node:path';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { describeFile, fileOp, listDir, resolvePath, writeText, type FileOp } from './files.js';
 import type {
   ClaudeEvent,
@@ -15,7 +15,10 @@ import type {
   ClaudeMode,
   ClaudeQuota,
   ClaudeTask,
+  ClientMsg,
   CommandRec,
+  GhAsk,
+  GitAsk,
   CommandWithOutput,
   ImageData,
   ProjectMeta,
@@ -27,7 +30,61 @@ import type {
   TabType,
 } from './protocol.js';
 import { complete, type Completion } from './complete.js';
-import { addWorktree, gitDiff, gitSummary, listWorktrees, removeWorktree } from './git.js';
+import {
+  addWorktree,
+  gitAddRemote,
+  gitBranches,
+  gitChangesText,
+  gitDeleteBranch,
+  gitDiscard,
+  gitFiles,
+  gitIsMerged,
+  gitRange,
+  gitRangeDiff,
+  gitSnapshot,
+  gitLog,
+  gitShow,
+  gitStash,
+  gitStashPop,
+  gitClone,
+  gitCommit,
+  gitDiff,
+  gitFetch,
+  gitFetchSoon,
+  gitInit,
+  gitMergeAbort,
+  gitMergeFromMain,
+  gitMergeToMain,
+  gitNewBranch,
+  gitPull,
+  gitPush,
+  GitRefusal,
+  gitSummary,
+  gitSwitch,
+  listWorktrees,
+  removeWorktree,
+  type GitResult,
+} from './git.js';
+import {
+  ghAccount,
+  ghClone,
+  ghIssue,
+  ghIssueComment,
+  ghIssueCreate,
+  ghIssues,
+  ghIssueState,
+  ghPublish,
+  ghPull,
+  ghPullCheckout,
+  ghPullComment,
+  ghPullCreate,
+  ghPullDiff,
+  ghPullLog,
+  ghPullMerge,
+  ghPulls,
+  ghPullView,
+} from './github.js';
+import { commitMessage } from './suggest.js';
 import { ShellSession, type ShellSpec } from './shell.js';
 import type { Store } from './store.js';
 
@@ -169,16 +226,47 @@ export class Manager {
     this.broadcast({ type: 'projects', projects: this.projectsView() });
   }
 
-  async createProject(name: string, root?: string): Promise<void> {
+  /**
+   * Makes a project in a folder: one that exists, a new one (optionally a git repository, optionally
+   * on GitHub too), or a clone of a repository. Returns the project's id, and what could not be done
+   * of the optional parts.
+   */
+  async createProject(name: string, root?: string, how: Partial<Pick<Extract<ClientMsg, { type: 'createProject' }>, 'make' | 'git' | 'github' | 'repo'>> = {}): Promise<{ proj: string; warning?: string }> {
     name = name.trim();
     if (!name) throw new Error('project name is empty');
-    const dir = root?.trim() || homedir();
-    if (!existsSync(dir) || !statSync(dir).isDirectory()) {
+    let dir = resolve(root?.trim() || homedir());
+    let warning: string | undefined;
+    if (how.make === 'clone') {
+      const repo = String(how.repo ?? '').trim();
+      const folder = /([^/:\\]+?)(\.git)?\/?$/.exec(repo)?.[1];
+      if (!repo || !folder || folder.startsWith('.') || repo.startsWith('-') || /\s/.test(repo)) throw new Error('Name the repository to clone, as owner/name or as its address.');
+      if (!existsSync(dir) || !statSync(dir).isDirectory()) throw new Error(`not a directory on the server: ${dir}`);
+      dir = join(dir, folder);
+      if (existsSync(dir)) throw new Error(`${dir} already exists.`);
+      // owner/name is a repository on GitHub; gh knows whether to reach it over SSH or HTTPS.
+      if (/^[\w.-]+\/[\w.-]+$/.test(repo) && (await ghAccount(dirname(dir))).login) await ghClone(repo, dir, dirname(dir));
+      else await gitClone(/^[\w.-]+\/[\w.-]+$/.test(repo) ? `https://github.com/${repo}.git` : repo, dir);
+    } else if (how.make === 'folder') {
+      if (!root?.trim()) throw new Error('Say where the new folder goes.');
+      if (existsSync(dir) && (!statSync(dir).isDirectory() || readdirSync(dir).length)) throw new Error(`${dir} already exists and is not empty.`);
+      if (!existsSync(dirname(dir)) && how.github) throw new Error(`not a directory on the server: ${dirname(dir)}`);
+      mkdirSync(dir, { recursive: true });
+      if (how.git || how.github) {
+        try {
+          await gitInit(dir);
+          if (how.github) await ghPublish(dir, basename(dir), how.github !== 'public', false);
+        } catch (err) {
+          // The folder is there and worth keeping; the rest can be done again from a Changes tab.
+          warning = `The folder was made, but ${how.github && existsSync(join(dir, '.git')) ? 'not the repository on GitHub' : 'no git repository was started'}: ${err instanceof Error ? err.message : String(err)}`;
+        }
+      }
+    } else if (!existsSync(dir) || !statSync(dir).isDirectory()) {
       throw new Error(`not a directory on the server: ${dir}`);
     }
     const p: ProjectMeta = { id: newId(), name, root: dir, tabOrder: [], created: Date.now() };
     await this.store.putProject(p);
     await this.createTab(p.id);
+    return { proj: p.id, warning };
   }
 
   async renameProject(proj: string, name: string): Promise<void> {
@@ -197,7 +285,7 @@ export class Manager {
   }
 
   async createTab(proj: string, title?: string, kind: TabType = 'shell', cwd?: string): Promise<TabMeta> {
-    if (!['shell', 'claude', 'files', 'browser', 'changes'].includes(kind)) throw new Error('unknown tab type');
+    if (!['shell', 'claude', 'files', 'browser', 'changes', 'issues'].includes(kind)) throw new Error('unknown tab type');
     const p = this.project(proj);
     if (cwd !== undefined) {
       cwd = resolve(String(cwd));
@@ -577,19 +665,305 @@ export class Manager {
 
   // ---------- Changes tabs ----------
 
-  async gitStatus(proj: string, tab: string): Promise<ServerMsg> {
-    const t = this.tab(proj, tab);
-    if (t.type !== 'changes') throw new Error('not a Changes tab');
+  /** The folder a git or GitHub question is about: a tab's, or the project's. */
+  private gitDir(proj: string, tab?: string): string {
+    return tab ? this.tab(proj, tab).cwd : this.project(proj).root;
+  }
+
+  async gitStatus(proj: string, tab?: string, quiet = false): Promise<ServerMsg> {
+    const dir = this.gitDir(proj, tab);
     try {
-      return { type: 'gitStatus', proj, tab, ...(await gitSummary(t.cwd)) };
+      const { common, ...sum } = await gitSummary(dir);
+      // Someone is looking: keep "behind" true, unless something is being done to the repository.
+      if (!quiet && !this.gitBusy.has(dir)) gitFetchSoon({ ...sum, common });
+      return { type: 'gitStatus', proj, tab, ...sum };
     } catch (err) {
-      return { type: 'gitStatus', proj, tab, files: [], error: err instanceof Error ? err.message : String(err) };
+      return { type: 'gitStatus', proj, tab, files: [], error: err instanceof Error ? err.message : String(err), noRepo: !!(err as { noRepo?: boolean }).noRepo || undefined };
+    }
+  }
+
+  async gitBranches(proj: string, tab: string | undefined, id: number): Promise<ServerMsg> {
+    try {
+      return { type: 'gitBranches', proj, id, list: await gitBranches(this.gitDir(proj, tab)) };
+    } catch (err) {
+      return { type: 'gitBranches', proj, id, list: [], error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  /** Folders something is being done to; a second click waits its turn by being refused. */
+  private gitBusy = new Set<string>();
+
+  async gitOp(proj: string, tab: string | undefined, id: number, ask: GitAsk): Promise<ServerMsg> {
+    const done = (rest: Partial<Extract<ServerMsg, { type: 'gitDone' }>>): ServerMsg => ({ type: 'gitDone', proj, tab, id, op: ask.op, ok: false, ...rest });
+    let dir: string;
+    try {
+      dir = this.gitDir(proj, tab);
+    } catch (err) {
+      // The tab or project was closed meanwhile; whoever asked still waits for an answer.
+      return done({ error: err instanceof Error ? err.message : String(err) });
+    }
+    if (this.gitBusy.has(dir)) return done({ error: 'Something else is still being done to this repository. Try again when it has finished.' });
+    this.gitBusy.add(dir);
+    try {
+      let r: GitResult;
+      let url: string | undefined;
+      let error: string | undefined;
+      switch (ask.op) {
+        case 'init':
+          r = await gitInit(dir);
+          break;
+        case 'fetch': {
+          await gitFetch(await gitSummary(dir));
+          r = { text: 'Checked the remote for news.' };
+          break;
+        }
+        case 'pull':
+          r = await gitPull(dir, ask.how === 'merge' || ask.how === 'rebase' ? ask.how : undefined);
+          break;
+        case 'push':
+          r = await gitPush(dir);
+          break;
+        case 'commit':
+          r = await gitCommit(dir, String(ask.message ?? ''), Array.isArray(ask.paths) ? ask.paths.map(String) : undefined);
+          if (ask.push) {
+            try {
+              r = { text: `${r.text} ${(await gitPush(dir)).text}` };
+            } catch (err) {
+              error = `It was not pushed: ${err instanceof Error ? err.message : String(err)}`;
+            }
+          }
+          break;
+        case 'switch':
+          r = await gitSwitch(dir, String(ask.name ?? ''), ask.remote === undefined ? undefined : String(ask.remote));
+          break;
+        case 'branch':
+          r = await gitNewBranch(dir, String(ask.name ?? ''));
+          break;
+        case 'mergeToMain':
+          r = await gitMergeToMain(dir);
+          break;
+        case 'mergeFromMain':
+          r = await gitMergeFromMain(dir);
+          break;
+        case 'mergeAbort':
+          r = await gitMergeAbort(dir);
+          break;
+        case 'remote':
+          r = await gitAddRemote(dir, String(ask.url ?? ''));
+          break;
+        case 'discard':
+          r = await gitDiscard(dir, Array.isArray(ask.paths) ? ask.paths.map(String) : []);
+          break;
+        case 'stash':
+          r = await gitStash(dir);
+          break;
+        case 'stashPop':
+          r = await gitStashPop(dir);
+          break;
+        case 'deleteBranch':
+          r = await gitDeleteBranch(dir, String(ask.name ?? ''), !!ask.force, !!ask.remote);
+          break;
+        case 'finish':
+          r = await this.finishWorktree(proj, dir, !!ask.force);
+          break;
+        case 'publish': {
+          const sum = await gitSummary(dir);
+          if (sum.remote) throw new Error(`This repository is already connected to ${sum.remoteUrl ?? sum.remote}.`);
+          url = await ghPublish(sum.root, String(ask.name ?? ''), ask.private !== false, !sum.unborn && !!sum.branch);
+          r = { text: `Made ${url || 'the repository'} on GitHub${sum.unborn ? '. Your first commit can be pushed there.' : ' and pushed to it.'}` };
+          break;
+        }
+        default:
+          throw new Error('unknown git operation');
+      }
+      // Branches moved: the worktree list names them.
+      if (['switch', 'branch', 'mergeToMain', 'init', 'deleteBranch'].includes(ask.op)) this.worktreesChanged(proj);
+      return done({ ok: true, text: r.text, url, error });
+    } catch (err) {
+      const more = err instanceof GitRefusal ? err.more : {};
+      return done({ error: err instanceof Error ? err.message : String(err), ...more });
+    } finally {
+      this.gitBusy.delete(dir);
+    }
+  }
+
+  /** Ends the work in the worktree at `dir`: see the `finish` operation. */
+  private async finishWorktree(proj: string, dir: string, force: boolean): Promise<GitResult> {
+    const sum = await gitSummary(dir);
+    const trees = await listWorktrees(sum.root);
+    const w = trees.find((x) => x.path === resolve(sum.root));
+    const main = sum.defaultBranch;
+    if (!w || w.main) throw new Error('This is the main checkout, not a worktree.');
+    if (!sum.branch || !main) throw new Error('No branch is checked out here.');
+    if (sum.branch === main) throw new Error(`This worktree is on ${main}, which is not a branch to finish. Remove the worktree from the Worktrees menu instead.`);
+    if (sum.files.length) throw new Error('There are uncommitted changes here. Commit or discard them first.');
+    if (sum.merging) throw new Error('A merge is under way here. Finish or abort it first.');
+    if (!force && !(await gitIsMerged(sum.root, sum.branch, main))) {
+      throw new GitRefusal(`${sum.branch} has commits that are not in ${main} on this computer. Finishing deletes the branch.`, { unmerged: true });
+    }
+    const inside = (p: string | undefined) => !!p && (p === w.path || p.startsWith(w.path + sep));
+    const mine = this.store.listTabs(proj).map((t) => this.tabCache.get(key(proj, t.id)) ?? t).filter((t) => inside(t.cwd) || inside(t.tree));
+    const removed = (await this.worktreeRemove(proj, w.path, false)) as Extract<ServerMsg, { type: 'worktrees' }>;
+    if (!removed.op?.ok) throw new Error(removed.op?.error ?? 'The worktree could not be removed.');
+    for (const t of mine) await this.closeTab(proj, t.id).catch(() => undefined);
+    const home = trees[0].path;
+    const said = [`Removed the worktree ${sum.branch}.`];
+    said.push(await gitDeleteBranch(home, sum.branch, true, true).then((r) => r.text, (err: unknown) => `The branch was kept: ${err instanceof Error ? err.message : String(err)}`));
+    // What was merged on GitHub is not here until it is pulled.
+    const at = await gitSummary(home);
+    if (at.branch === main && at.upstream && !at.gone && !at.merging) {
+      said.push(await gitPull(home).then((r) => (r.text === 'Already up to date.' ? `${main} is up to date.` : `${main}: ${r.text}`), () => `${main} was not pulled; do it from its Changes tab.`));
+    }
+    this.worktreesChanged(proj);
+    return { text: said.join(' ') };
+  }
+
+  async gitLog(proj: string, tab: string | undefined, id: number, skip?: number, path?: string): Promise<ServerMsg> {
+    try {
+      return { type: 'gitLog', id, ok: true, ...(await gitLog(this.gitDir(proj, tab), skip, path)) };
+    } catch (err) {
+      return { type: 'gitLog', id, ok: false, commits: [], more: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  async gitShow(proj: string, tab: string | undefined, id: number, what: { hash?: string; from?: string; to?: string; path?: string }): Promise<ServerMsg> {
+    try {
+      const dir = this.gitDir(proj, tab);
+      const got = what.hash
+        ? await gitShow(dir, String(what.hash))
+        : what.from && what.to
+          ? await gitRangeDiff(dir, String(what.from), String(what.to), String(what.path ?? ''))
+          : { body: '', ...(await gitDiff(dir, String(what.path ?? ''))) };
+      return { type: 'gitShow', id, ok: true, ...got };
+    } catch (err) {
+      return { type: 'gitShow', id, ok: false, body: '', diff: '', clipped: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  async gitRange(proj: string, tab: string | undefined, id: number, from: string, to: string): Promise<ServerMsg> {
+    try {
+      return { type: 'gitRange', id, ok: true, files: await gitRange(this.gitDir(proj, tab), from, to) };
+    } catch (err) {
+      const text = err instanceof Error ? err.message : String(err);
+      return { type: 'gitRange', id, ok: false, files: [], error: /bad object|unknown revision|not a valid object/i.test(text) ? 'The record of that turn is gone; git has cleaned it up.' : text };
+    }
+  }
+
+  async gitFiles(proj: string, id: number): Promise<ServerMsg> {
+    try {
+      return { type: 'gitFiles', id, ok: true, ...(await gitFiles(this.project(proj).root)) };
+    } catch (err) {
+      return { type: 'gitFiles', id, ok: false, files: [], error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  /** A picture of a Browser tab's page, with the end of its console. */
+  async browserShot(proj: string, tab: string, id: number): Promise<ServerMsg> {
+    try {
+      const page = await this.page(proj, tab);
+      const shot = await page.screenshot(75, true);
+      return { type: 'browserShot', id, ok: true, image: { mime: 'image/jpeg', data: shot.data }, console: page.console.slice(-40).join('\n'), url: page.state.url, title: page.state.title };
+    } catch (err) {
+      return { type: 'browserShot', id, ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  /** Snapshots taken when a Claude turn began, to tell at its end what it changed. */
+  private turnBase = new Map<string, Promise<{ root: string; tree: string } | undefined>>();
+
+  /** Adds to a turn's closing entry what the turn changed in its checkout. */
+  private noteTurnChanges(proj: string, tab: string, e: ClaudeEvent): void {
+    const k = key(proj, tab);
+    const base = this.turnBase.get(k);
+    this.turnBase.delete(k);
+    if (!base || e.k !== 'result') return;
+    void base
+      .then(async (was) => {
+        const t = this.tabCache.get(k) ?? this.store.getTab(proj, tab);
+        if (!was || !t) return;
+        const now = await gitSnapshot(t.tree ?? t.cwd);
+        // Claude moved to another checkout meanwhile: the two cannot be compared.
+        if (!now || now.root !== was.root || now.tree === was.tree) return;
+        const files = (await gitRange(was.root, was.tree, now.tree)).length;
+        if (!files) return;
+        const next: ClaudeEvent = { ...e, changed: { root: was.root, from: was.tree, to: now.tree, files } };
+        this.store.putEvent(proj, tab, next);
+        this.broadcast({ type: 'claudeEvent', proj, tab, event: next });
+      })
+      .catch(() => undefined);
+  }
+
+  /** A commit message for the uncommitted changes, written by Claude. */
+  async gitMessage(proj: string, tab: string | undefined, id: number, paths?: string[]): Promise<ServerMsg> {
+    try {
+      const dir = this.gitDir(proj, tab);
+      return { type: 'gitMessage', id, ok: true, text: await commitMessage(dir, await gitChangesText(dir, paths)) };
+    } catch (err) {
+      return { type: 'gitMessage', id, ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  async gh(proj: string | undefined, tab: string | undefined, id: number, ask: GhAsk): Promise<ServerMsg> {
+    const answer = (rest: Partial<Extract<ServerMsg, { type: 'ghAnswer' }>>): ServerMsg => ({ type: 'ghAnswer', id, ok: true, ...rest });
+    try {
+      if (ask.q === 'account') return answer({ account: await ghAccount(homedir(), true) });
+      if (!proj) throw new Error('no such project');
+      const dir = this.gitDir(proj, tab);
+      switch (ask.q) {
+        case 'issues':
+          return answer({ issues: await ghIssues(dir, ask.open !== false, ask.search === undefined ? undefined : String(ask.search)) });
+        case 'issue':
+          return answer({ issue: await ghIssue(dir, ask.number) });
+        case 'issueCreate': {
+          const made = await ghIssueCreate(dir, String(ask.title ?? ''), String(ask.body ?? ''));
+          return answer({ url: made.url, issue: made.number ? await ghIssue(dir, made.number) : undefined });
+        }
+        case 'issueComment':
+          await ghIssueComment(dir, ask.number, String(ask.body ?? ''));
+          return answer({ issue: await ghIssue(dir, ask.number) });
+        case 'issueState':
+          await ghIssueState(dir, ask.number, !!ask.open);
+          return answer({ issue: await ghIssue(dir, ask.number) });
+        case 'pull':
+          return answer({ pull: await ghPull(dir) });
+        case 'pulls':
+          return answer({ pulls: await ghPulls(dir, ask.open !== false) });
+        case 'pullView':
+          return answer({ pullDetail: await ghPullView(dir, ask.number) });
+        case 'pullDiff':
+          return answer(await ghPullDiff(dir, ask.number));
+        case 'pullLog':
+          return answer({ log: await ghPullLog(dir, ask.number) });
+        case 'pullComment':
+          await ghPullComment(dir, ask.number, String(ask.body ?? ''));
+          return answer({ pullDetail: await ghPullView(dir, ask.number) });
+        case 'pullMerge':
+          await ghPullMerge(dir, ask.number, ask.how);
+          return answer({ pullDetail: await ghPullView(dir, ask.number) });
+        case 'pullCheckout':
+          await ghPullCheckout(dir, ask.number);
+          this.worktreesChanged(proj);
+          return answer({});
+        case 'pullCreate': {
+          const sum = await gitSummary(dir);
+          if (!sum.branch || sum.branch === sum.defaultBranch) throw new Error(`A pull request asks to merge a branch into ${sum.defaultBranch ?? 'the main one'}. Make a branch for your work first.`);
+          // GitHub can only show what it has.
+          if (!sum.upstream || sum.gone || sum.ahead) await gitPush(dir);
+          // A branch made for an issue says so in its name.
+          const issue = Number(/^issue-(\d+)(?:-|$)/.exec(sum.branch)?.[1] ?? 0);
+          const url = await ghPullCreate(dir, !!ask.draft, issue || undefined);
+          return answer({ url, pull: await ghPull(dir).catch(() => null) });
+        }
+        default:
+          throw new Error('unknown GitHub question');
+      }
+    } catch (err) {
+      return answer({ ok: false, error: err instanceof Error ? err.message : String(err) });
     }
   }
 
   async gitDiff(proj: string, tab: string, path: string): Promise<ServerMsg> {
     const t = this.tab(proj, tab);
-    if (t.type !== 'changes') throw new Error('not a Changes tab');
     try {
       return { type: 'gitDiff', proj, tab, path, ...(await gitDiff(t.cwd, path)) };
     } catch (err) {
@@ -599,18 +973,36 @@ export class Manager {
 
   // ---------- Files tabs ----------
 
+  /** Says of each listed file and folder whether git sees changes in it. */
+  private async markChanged(list: { path: string; entries: { path: string; dir: boolean; git?: string }[] }): Promise<boolean> {
+    if (!list.path) return false;
+    const sum = await gitSummary(list.path);
+    if (!sum.files.length) return true;
+    const status = new Map(sum.files.map((f) => [f.path, f.status]));
+    const changed = [...status.keys()];
+    for (const e of list.entries) {
+      const rel = relative(sum.root, e.path).split(sep).join('/');
+      if (!rel || rel.startsWith('..')) continue;
+      if (e.dir) {
+        if (changed.some((p) => p.startsWith(`${rel}/`))) e.git = 'M';
+      } else if (status.has(rel)) e.git = status.get(rel);
+    }
+    return true;
+  }
+
   async fsList(proj: string, tab: string, path?: string): Promise<ServerMsg> {
     const t = this.tab(proj, tab);
     if (t.type !== 'files') throw new Error('not a Files tab');
     const want = path ?? t.cwd;
     try {
       const list = await listDir(want);
+      const repo = await this.markChanged(list).catch(() => false);
       if (list.path !== t.cwd) {
         const cur = this.tab(proj, tab);
         await this.saveTab({ ...cur, cwd: list.path });
         this.announce();
       }
-      return { type: 'fsList', proj, tab, ...list };
+      return { type: 'fsList', proj, tab, ...list, repo };
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err);
       return { type: 'fsList', proj, tab, path: want, parent: null, entries: [], truncated: false, error };
@@ -653,6 +1045,29 @@ export class Manager {
     if (!found.dir) out.push(await this.fsOpen(proj, tab, found.path));
     out.push({ type: 'fsRevealed', proj, tab });
     return out;
+  }
+
+  /** The project's tabs in the order they are shown. */
+  private orderedTabs(proj: string): TabMeta[] {
+    const tabs = new Map(this.store.listTabs(proj).map((t) => [t.id, this.tabCache.get(key(proj, t.id)) ?? t]));
+    return this.project(proj).tabOrder.flatMap((id) => tabs.get(id) ?? []);
+  }
+
+  /** The Browser tab a clicked web address opens in: the project's first, or a new one. */
+  async browserTabFor(proj: string): Promise<string> {
+    return (this.orderedTabs(proj).find((t) => t.type === 'browser') ?? (await this.createTab(proj, undefined, 'browser'))).id;
+  }
+
+  /**
+   * The shell tab a clicked command goes to: one that is not running anything, preferably in
+   * the folder of the tab it was clicked in; a new one in that folder when every shell is busy.
+   */
+  async shellTabFor(proj: string, from?: string): Promise<string> {
+    const cwd = from ? (this.tabCache.get(key(proj, from)) ?? this.store.getTab(proj, from))?.cwd : undefined;
+    const idle = this.orderedTabs(proj).filter((t) => t.type === 'shell' && !this.isBusy(key(proj, t.id)));
+    const tab = idle.find((t) => t.cwd === cwd) ?? idle[0];
+    if (tab) return tab.id;
+    return (await this.createTab(proj, undefined, 'shell', cwd && existsSync(cwd) ? cwd : undefined)).id;
   }
 
   async fsWrite(proj: string, tab: string, path: string, text: string, mtime?: number): Promise<ServerMsg> {
@@ -813,6 +1228,8 @@ export class Manager {
         : undefined,
     });
     if (e) images.forEach((img, n) => this.store.putImage(proj, tab, e.seq, n, img));
+    const t = this.tabCache.get(key(proj, tab)) ?? this.tab(proj, tab);
+    this.turnBase.set(key(proj, tab), gitSnapshot(t.tree ?? t.cwd).catch(() => undefined));
     a.send(text, images);
     this.announce();
   }
@@ -965,7 +1382,8 @@ export class Manager {
           return;
         }
         if (body.k === 'text' && !body.parent) this.live.delete(k);
-        this.addEvent(proj, tab, body);
+        const e = this.addEvent(proj, tab, body);
+        if (e && body.k === 'result') this.noteTurnChanges(proj, tab, e);
       },
       delta: (text) => {
         this.live.set(k, (this.live.get(k) ?? '') + text);

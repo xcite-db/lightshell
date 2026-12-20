@@ -1,0 +1,85 @@
+// What one tab asks of another: a Claude tab with a request written out, the Changes tab on a
+// turn's changes, the Issues tab on an issue. The app fills in the actions; panes call them.
+
+import { useEffect, useSyncExternalStore } from 'react';
+import type { ImageData, ProjectView, TabType } from '../../server/src/protocol.ts';
+
+type TabView = ProjectView['tabs'][number];
+
+export interface NewTabOptions {
+  title?: string;
+  /** Claude tabs: text to put in the message box, not sent until the user sends it. */
+  draft?: string;
+  /** Claude tabs: pictures to attach to that message. */
+  images?: ImageData[];
+  /** Called with the new tab's proj#tab key before it is shown. */
+  then?: (key: string) => void;
+}
+
+/** What a Changes tab is asked to show. */
+export interface ChangesWant {
+  /** What a Claude turn changed, between two snapshots. */
+  turn?: { from: string; to: string };
+  /** The commits that changed this file. */
+  history?: string;
+}
+
+/** What an Issues tab is asked to show. */
+export interface IssuesWant {
+  issue?: number;
+  pull?: number;
+  /** A new issue, filled in. `shot`: a screenshot for it is on the clipboard. */
+  draft?: { title: string; body: string; shot?: boolean };
+}
+
+const wants = new Map<string, unknown>();
+const listeners = new Set<() => void>();
+const subscribe = (fn: () => void) => {
+  listeners.add(fn);
+  return () => void listeners.delete(fn);
+};
+
+/** Leaves a request for the tab with this proj#tab key; it takes it when it is on screen. */
+export function want(key: string, w: ChangesWant | IssuesWant): void {
+  wants.set(key, { ...w });
+  for (const fn of listeners) fn();
+}
+
+/** Calls `take` with each request left for this tab, once. */
+export function useWant<T>(key: string, take: (w: T) => void): void {
+  const w = useSyncExternalStore(subscribe, () => wants.get(key)) as T | undefined;
+  useEffect(() => {
+    if (w === undefined) return;
+    wants.delete(key);
+    take(w);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [w]);
+}
+
+export const hub = {
+  /** Opens a tab in the project on screen. */
+  newTab: (_kind: TabType, _cwd?: string, _options?: NewTabOptions): void => undefined,
+  /**
+   * Writes a request into the message box of a Claude tab working in the checkout of `cwd`,
+   * a new tab when there is none, and shows it. Nothing is sent: the user reads it first.
+   */
+  askClaude: (_text: string, _o: { cwd?: string; title: string; images?: ImageData[] }): void => undefined,
+  /** Shows the Changes tab of the checkout `cwd` is in. */
+  openChanges: (_cwd?: string, _w?: ChangesWant): void => undefined,
+  /** Shows the project's Issues tab. */
+  openIssues: (_w: IssuesWant): void => undefined,
+  showTab: (_tab: string): void => undefined,
+  /** A Claude tab that is in the middle of a turn in the checkout `cwd` is in. */
+  workingClaude: (_cwd: string | undefined): TabView | undefined => undefined,
+  /** The Claude tabs in the checkout `cwd` is in. */
+  claudeTabs: (_cwd: string | undefined): TabView[] => [],
+};
+
+/** Asks before something that changes files under a Claude that is working there. */
+export function mayDisturb(cwd: string | undefined, doing: string): boolean {
+  const t = hub.workingClaude(cwd);
+  return !t || confirm(`Claude is in the middle of a turn in this checkout (tab “${t.title}”). ${doing} now changes files under it. Go on anyway?`);
+}
+
+/** The issue a branch was made for, from a name like issue-12-fix-login; 0 when none. */
+export const issueOf = (branch: string | undefined): number => Number(/^issue-(\d+)(?:-|$)/.exec(branch ?? '')?.[1] ?? 0);

@@ -323,6 +323,14 @@ async function handle(ws: WebSocket, viewer: Viewer, m: ClientMsg): Promise<void
       return manager.browserLeave(viewer, m.proj, m.tab);
     case 'browserNav':
       return manager.browserNav(m.proj, m.tab, m.url === undefined ? undefined : String(m.url), m.action);
+    case 'browserReveal': {
+      const tab = await manager.browserTabFor(m.proj);
+      // Show the tab first: when the browser cannot start, that is where the reason appears.
+      send(ws, { type: 'tabRevealed', proj: m.proj, tab });
+      return manager.browserNav(m.proj, tab, String(m.url ?? ''));
+    }
+    case 'shellReveal':
+      return send(ws, { type: 'shellDraft', proj: m.proj, tab: await manager.shellTabFor(m.proj, m.from), text: String(m.text ?? '').slice(0, 20_000) });
     case 'browserResize':
       return manager.browserResize(m.proj, m.tab, Number(m.width), Number(m.height), m.scale === undefined ? undefined : Number(m.scale));
     case 'browserMouse':
@@ -338,8 +346,16 @@ async function handle(ws: WebSocket, viewer: Viewer, m: ClientMsg): Promise<void
         .catch(() => undefined);
     case 'browserText':
       return manager.browserInput(m.proj, m.tab, { text: String(m.text ?? '') });
-    case 'createProject':
-      return manager.createProject(String(m.name ?? ''), m.root);
+    case 'createProject': {
+      if (m.id === undefined) return void (await manager.createProject(String(m.name ?? ''), m.root, m));
+      // Cloning and GitHub take a while and fail for reasons worth reading: answer the form that asked.
+      try {
+        const made = await manager.createProject(String(m.name ?? ''), m.root, m);
+        return send(ws, { type: 'projectMade', id: Number(m.id), ok: true, ...made });
+      } catch (err) {
+        return send(ws, { type: 'projectMade', id: Number(m.id), ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
     case 'renameProject':
       return manager.renameProject(m.proj, String(m.name ?? ''));
     case 'deleteProject':
@@ -440,7 +456,26 @@ async function handle(ws: WebSocket, viewer: Viewer, m: ClientMsg): Promise<void
       return lan.decide(String(m.id), m.allow === null ? null : !!m.allow);
     }
     case 'gitStatus':
-      return send(ws, await manager.gitStatus(m.proj, m.tab));
+      return send(ws, await manager.gitStatus(m.proj, m.tab, !!m.quiet));
+    case 'gitBranches':
+      return send(ws, await manager.gitBranches(m.proj, m.tab, Number(m.id)));
+    case 'gitLog':
+      return send(ws, await manager.gitLog(m.proj, m.tab, Number(m.id), m.skip === undefined ? undefined : Number(m.skip), m.path === undefined ? undefined : String(m.path)));
+    case 'gitShow':
+      return send(ws, await manager.gitShow(m.proj, m.tab, Number(m.id), m));
+    case 'gitRange':
+      return send(ws, await manager.gitRange(m.proj, m.tab, Number(m.id), String(m.from ?? ''), String(m.to ?? '')));
+    case 'gitFiles':
+      return send(ws, await manager.gitFiles(m.proj, Number(m.id)));
+    case 'browserShot':
+      return send(ws, await manager.browserShot(m.proj, m.tab, Number(m.id)));
+    case 'gitMessage':
+      return send(ws, await manager.gitMessage(m.proj, m.tab, Number(m.id), Array.isArray(m.paths) ? m.paths.map(String) : undefined));
+    case 'gitOp':
+      send(ws, await manager.gitOp(m.proj, m.tab, Number(m.id), m.ask ?? ({} as never)));
+      return send(ws, await manager.gitStatus(m.proj, m.tab).catch(() => ({ type: 'gitStatus', proj: m.proj, tab: m.tab, files: [], error: 'This tab is gone.' })));
+    case 'gh':
+      return send(ws, await manager.gh(m.proj, m.tab, Number(m.id), m.ask ?? ({} as never)));
     case 'gitDiff':
       return send(ws, await manager.gitDiff(m.proj, m.tab, String(m.path)));
     case 'fsOpen':

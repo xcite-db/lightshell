@@ -5,7 +5,8 @@ machine; the web client shows projects, each with its own tabs. A shell tab is a
 real shell whose commands are shown as blocks. A Claude tab is a conversation
 with a Claude agent working in the project directory. A Files tab browses the
 server's files and previews them. A Changes tab shows what git says has
-changed. A Browser tab shows a page running in a
+changed and commits, pushes, pulls and merges it. An Issues tab works with the
+repository's GitHub issues. A Browser tab shows a page running in a
 browser on the server, which you and Claude can both drive. Everything (tabs, history,
 output, conversations, working directory) is stored in LMDB, so it is still there
 after a restart or from another computer.
@@ -164,7 +165,36 @@ file. Set a password before enabling it.
 ## Projects and tabs
 
 A project is a folder on the server with its own row of tabs. Drag a tab to
-move it along the row; the order is kept.
+move it along the row; the order is kept. Tabs that are in a worktree stand
+together, after the project's own. **New project** takes a folder that
+exists, makes a new one (with a git repository, and one on GitHub, if you
+like), or clones a repository; see [GitHub](#github).
+
+In the project list, a project shows ● when it has changes to commit, and
+↑ and ↓ with the number of commits to push and pull.
+
+**Ctrl+K** (or ⌕ beside the tabs) opens a box to type a few letters of a tab
+in any project, a file or a branch of this one, or one of its open issues,
+and go there.
+
+### Tabs working together
+
+- **Comment on changes, and send the comments to Claude.** In a Changes tab,
+  click a line of a difference and write what should change there. The
+  comments collect above the difference; **Send to Claude** writes them, with
+  file and line, into the message box of the Claude tab working in that
+  checkout (a new one when there is none).
+- **Review a turn.** When a Claude turn changed files, its last line has
+  **Review the changed files**: the Changes tab opens on what that turn
+  changed, apart from what was already uncommitted before it.
+- **A warning before pulling the rug.** Switching branch, pulling, stashing,
+  discarding, merging or checking out a pull request in a checkout where a
+  Claude tab is in the middle of a turn asks first.
+- **Ask Claude to fix**, on a failed command in a shell tab, on a pull
+  request's failing checks, and **Send to Claude** in a Browser tab (a
+  screenshot and the page's console errors).
+- Whatever is handed to Claude is written into its message box and not sent:
+  you read it, add to it, and send it.
 
 ### Worktrees
 
@@ -180,6 +210,11 @@ branch, so separate pieces of work do not get in each other's way.
   worktree. Such a tab carries the worktree's name.
 - When Claude moves a conversation into a worktree by itself, its tab gets the
   same label.
+- **Finish…**, in a worktree's Changes tab, is for when its work is in the
+  default branch (its pull request was merged, or you merged it): it removes
+  the worktree, closes its tabs, deletes the branch here and on the remote,
+  and pulls the default branch. It asks again before losing commits that are
+  nowhere else.
 - **Remove** deletes the worktree's folder and keeps the branch and its
   commits. Tabs open in it go back to the project folder. A worktree with
   uncommitted changes is removed only after a second confirmation.
@@ -204,10 +239,85 @@ keeps its history and working directory across restarts.
 ## Changes tabs
 
 A Changes tab shows what git says has changed in the project since the last
-commit: the branch, how far it is ahead or behind, and the changed and new
-files. One opened from the Worktrees menu shows that worktree instead. Pick a file to see its differences. It refreshes by itself while it is
-open, so you can watch what a command or Claude is changing. It only reads:
-staging, committing and discarding are done in a shell tab.
+commit, and has the buttons for what you do with git every day. One opened
+from the Worktrees menu works on that worktree instead. It refreshes by itself
+while it is open, so you can watch what a command or Claude is changing.
+
+- **Changed files** are listed at the left; pick one to see its differences.
+  Write a message and press **Commit** (Ctrl+Enter). Untick a file to leave
+  it out. **Commit and push** does both. **✳ Write message** has Claude read
+  the ticked changes and write the message into the box for you to edit; it
+  gets the changes as text and no tools, and commits nothing.
+- **Discard**, above a file's differences, throws its changes away and goes
+  back to the last commit (a new file is deleted). **Stash** puts all
+  uncommitted changes aside and leaves the checkout clean; **Unstash** brings
+  them back.
+- **History** lists the branch's commits, with ↑ on those not pushed yet;
+  **History** on a file in a Files tab lists only the commits that changed it.
+  Pick one to read its message and what it changed.
+- **The branch button** lists the branches; pick one to switch to it. Type a
+  name that does not exist to create it, as a branch here or as a worktree
+  with a Changes tab of its own. **Delete** removes a branch; one marked
+  *merged* has all its commits in the default branch and is deleted on the
+  remote too, any other is deleted only after a warning and only here.
+- **Fetch**, **Pull** and **Push** show how many commits are waiting each way
+  (↓ to pull, ↑ to push). While a Changes tab or the project is on screen,
+  lightshell asks the remote for news every few minutes, so the counts are
+  true; set `LIGHTSHELL_NO_FETCH=1` to stop that. A push never forces. When
+  both sides have new commits, Pull asks whether to merge or rebase.
+- **Merge into main** adds the branch's commits to the default branch on this
+  computer, wherever that branch is checked out. If the two conflict, nothing
+  is merged; **Update from main** brings the conflict into your branch, where
+  you settle the files marked **U** and commit, or **Abort merge**. **Ask
+  Claude to resolve** opens a Claude tab there with the request written out.
+  After a merge that left you on the default branch, the note offers to
+  delete the merged branch.
+- **Open pull request** pushes the branch and opens one on GitHub; afterwards
+  the bar links to it and says whether its checks pass.
+- **Publish to GitHub** appears when the repository has no remote: it makes a
+  private or public repository on GitHub and pushes to it, or connects to one
+  that exists. A folder that is not a repository yet gets **Start a git
+  repository here**.
+
+The chip beside the tabs (`⑂ main ●3 ↑1 ↓2`) shows the same for the project's
+folder at all times: branch, files not committed, commits to push and to
+pull. Click it to open the Changes tab.
+
+## GitHub
+
+GitHub is reached through the GitHub command line tool, [`gh`](https://cli.github.com),
+on the server: install it and run `gh auth login` once in a shell tab.
+lightshell keeps no GitHub password or token of its own, and acts as whoever
+`gh` is signed in as. Pushing and pulling use git itself, with the SSH key or
+credential helper it is set up with; a key that needs a passphrase has to be
+in an agent the server can reach, because there is nobody to type it.
+
+- **New project** can make a new folder with a git repository and a
+  repository on GitHub in one go, or clone one (`owner/name`, or an address).
+- **Issues tabs** list the repository's issues, open or closed, with search.
+  Read an issue and its comments, comment, close or reopen it, or write a new
+  one. **Ask Claude to work on it** makes a branch named after the issue (in
+  a new worktree, or in the checkout you are in) and opens a Claude tab with
+  the request written out, for you to read and send.
+- **Pull requests**, the other half of an Issues tab, lists them with their
+  checks. Open one to read its description, reviews and the comments made on
+  lines, see what it changes, and comment. **Merge pull request** merges it
+  on GitHub as a merge commit, squashed or rebased (pull afterwards to have
+  it here); **Check out here** switches the checkout to its branch; **Ask
+  Claude to address the review** opens a Claude tab with the request drafted.
+  Each check is listed; when one fails, **Show the failing log** prints what
+  its GitHub Actions run printed, and **Ask Claude to fix the checks** drafts
+  the request. While a project has an Issues tab, your open pull requests are
+  looked at every two minutes, and the tab is marked when one was reviewed,
+  its checks finished, or it was merged or closed.
+- **A branch named for an issue** (`issue-12-…`, as **Ask Claude to work on
+  it** names them) stays tied to it: its Changes tab has a button to the
+  issue and **+ Fixes #12** beside the commit message, a pull request opened
+  from it says “Closes #12”, and the issue shows the branch or worktree, the
+  Claude tabs there and the pull request.
+- **File an issue**, in a Browser tab, starts one with the page's address and
+  console errors. `gh` cannot attach pictures, so the screenshot is copied to
+  your clipboard to paste into the issue on GitHub.
 
 ## Claude tabs
 
@@ -283,6 +393,10 @@ Arrow keys move through it, Enter opens, Backspace goes up a folder. Drag the
 divider between the list and the preview to resize them (double-click resets);
 the project list on the left resizes the same way.
 
+In a git repository, files with uncommitted changes carry git's mark (M, N for
+new) and folders that contain some a ●. The preview of such a file has **Show
+changes**, and **History** opens the Changes tab on the commits that changed it.
+
 Text, Markdown and HTML files have an **Edit** button. Ctrl+S saves; Markdown
 shows a live rendered preview beside the text. Line endings and a byte-order
 mark are kept as they were. If the file changed on disk while you were editing,
@@ -300,6 +414,19 @@ may be relative to the command's folder, carry a `:line` suffix, or be bare
 names printed by a command such as `ls some/dir`. Tool calls that touch a file
 get an "Open file" link. The server checks that the path exists, so text that
 only looks like a path just reports that nothing was found.
+
+The other tabs are linked the same way:
+
+- **Web addresses** in shell output, Claude's replies and Markdown previews
+  open in the project's Browser tab (one is made if needed). Ctrl+click or
+  middle-click opens the address in a new window of your own browser instead.
+- **Commands** in Claude's replies and Markdown previews go to a shell tab's
+  command line: a code block of commands gets an "Open in shell" button, and
+  inline code that reads as a command, such as `npm run build`, can be
+  clicked. The command is not run; it waits for Enter. It goes to a shell tab
+  that is not running anything, preferably one in the same folder, and to a
+  new shell tab when all are busy. In a block with `$ ` prompts only the
+  prompted lines are taken.
 
 File contents are served from `/fs/<ticket>/...`, where the ticket is a random
 name for one folder that is only handed out over the authenticated WebSocket
@@ -356,7 +483,9 @@ npm run test:claude -w server   # live Claude tab test; uses the signed-in accou
 - `server/src/claude.ts`: one agent session per Claude tab
 - `server/src/complete.ts`: tab completion for shell tabs
 - `server/src/files.ts`: folder listings, file contents, file changes and uploads for Files tabs
-- `server/src/git.ts`: changed files and differences for Changes tabs, and worktrees
+- `server/src/git.ts`: what Changes tabs show and do (status, differences, commit, branches, push, pull, merge), and worktrees
+- `server/src/github.ts`: GitHub through `gh`: repositories, issues, pull requests
+- `server/src/suggest.ts`: commit messages written by Claude
 - `server/src/browser.ts`: the server-side browser behind Browser tabs
 - `server/src/browsertools.ts`: the browser tools given to Claude tabs
 - `server/src/auth.ts`: access token, password and wrong-guess limits
@@ -364,7 +493,7 @@ npm run test:claude -w server   # live Claude tab test; uses the signed-in accou
 - `server/src/selfsign.ts`: the certificate made for `--https`
 - `server/src/manager.ts`: projects, tabs, running commands and conversations
 - `server/src/index.ts`: HTTP, WebSocket and authentication
-- `web/src`: React client; `ansi.ts` renders terminal output as text, `Term.tsx` is the terminal for full-screen programs, `Worktrees.tsx` is the Worktrees menu
+- `web/src`: React client; `ansi.ts` renders terminal output as text, `Term.tsx` is the terminal for full-screen programs, `Worktrees.tsx` is the Worktrees menu, `Changes.tsx`, `Issues.tsx` and `Pulls.tsx` are the git and GitHub tabs, `hub.ts` is how one tab asks something of another, `Palette.tsx` is the Ctrl+K box
 - `contrib/lightshell.service`: systemd unit
 - `.github/workflows/test.yml`: runs the smoke test on Linux and Windows
 
@@ -375,7 +504,8 @@ npm run test:claude -w server   # live Claude tab test; uses the signed-in accou
 - Environment variables are not restored after a restart (the working directory is)
 - zsh and fish
 - Files tabs: moving files between folders, downloading folders, PDF preview, live refresh when files change
-- Changes tabs: staging, committing, discarding
+- Changes tabs: staging parts of a file, settling conflicts side by side, choosing which stash to bring back
+- GitHub: writing a review with comments on lines, pull requests from forks in **Open pull request**, attaching pictures to issues, logs of checks that are not GitHub Actions runs
 - Claude tabs: slash commands that need Claude Code's terminal dialogs, attachments other than images
 - Dragging tabs on touch screens
 

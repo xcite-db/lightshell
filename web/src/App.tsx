@@ -11,13 +11,16 @@ import {
   type KeyboardEvent,
 } from 'react';
 import qrcode from 'qrcode-generator';
-import type { NetworkView, ProjectView, ServerMsg, TabType } from '../../server/src/protocol.ts';
+import type { GhAccount, NetworkView, ProjectView, ServerMsg, TabType } from '../../server/src/protocol.ts';
 import type { AnsiScreen, Style } from './ansi.ts';
 import { BrowserPane } from './Browser.tsx';
 import { ChangesPane } from './Changes.tsx';
-import { ClaudePane } from './Claude.tsx';
+import { addClaudeDraft, ClaudePane } from './Claude.tsx';
+import { hub, want, type ChangesWant, type IssuesWant, type NewTabOptions } from './hub.ts';
+import { IssuesPane } from './Issues.tsx';
+import { Palette } from './Palette.tsx';
 import { FilesPane } from './Files.tsx';
-import { PathContext, PathText } from './paths.tsx';
+import { LinksContext, PathContext, PathText, type TabLinks } from './paths.tsx';
 import { Splitter, useStoredWidth } from './Splitter.tsx';
 import { FullScreen } from './Term.tsx';
 import { treeName, treeOf, Worktrees } from './Worktrees.tsx';
@@ -127,7 +130,10 @@ const Block = memo(function Block({
   onReuse,
   onStop,
   onOpenPath,
+  onFix,
 }: {
+  /** Hands a failed command and the end of what it printed to Claude. */
+  onFix: (cmd: CmdView) => void;
   /** Opens a path from the output in the Files tab; relative paths start at the command's folder. */
   onOpenPath: (path: string, base: string, command: string) => void;
   cmd: CmdView;
@@ -161,7 +167,12 @@ const Block = memo(function Block({
               {rec.interrupted ? (
                 <span className="badge warn">interrupted</span>
               ) : failed ? (
-                <span className="badge bad">exit {rec.exit}</span>
+                <>
+                  <button className="link fix" title="Opens a Claude tab with this command and the end of its output written out, for you to read and send" onClick={() => onFix(cmd)}>
+                    ✳ Ask Claude to fix
+                  </button>
+                  <span className="badge bad">exit {rec.exit}</span>
+                </>
               ) : null}
               <span>{duration(rec.end! - rec.start)}</span>
               <span title={new Date(rec.start).toLocaleString()}>{clock(rec.start)}</span>
@@ -182,6 +193,26 @@ const Block = memo(function Block({
 // ---------- terminal pane ----------
 
 const drafts = new Map<string, string>();
+// A command clicked in another tab: it is in the shell tab's command line when that tab is shown.
+conn.tap((m) => {
+  if (m.type === 'shellDraft') drafts.set(`${m.proj}#${m.tab}`, m.text);
+});
+
+let linksKey = '';
+let linksValue: TabLinks = {};
+/** What links to other tabs do from one tab; the same object as long as the tab is the same. */
+function linksFor(proj: string, tab: string | undefined, type: TabType | undefined): TabLinks {
+  const k = `${proj}#${tab}#${type}`;
+  if (k !== linksKey) {
+    linksKey = k;
+    linksValue = {
+      url: (url) => conn.send({ type: 'browserReveal', proj, url }),
+      // In a shell tab the command line is right there.
+      command: type === 'shell' ? undefined : (text) => conn.send({ type: 'shellReveal', proj, text, from: tab }),
+    };
+  }
+  return linksValue;
+}
 
 function Terminal({ proj, tab, state, home, tick }: { proj: string; tab: TabView; state: TabState; home?: string; tick: number }) {
   const draftKey = `${proj}#${tab.id}`;
@@ -274,6 +305,22 @@ function Terminal({ proj, tab, state, home, tick }: { proj: string; tab: TabView
   }, [text]);
 
   const stop = useCallback(() => conn.send({ type: 'interrupt', proj, tab: tab.id }), [proj, tab.id]);
+  const fix = useCallback((cmd: CmdView) => {
+    const lines = cmd.screen.lines;
+    let end = lines.length;
+    while (end > 0 && lines[end - 1].c.length === 0) end--;
+    const tail = lines
+      .slice(Math.max(0, end - 60), end)
+      .map((l) => l.segments().map((s) => s.text).join(''))
+      .join('\n')
+      .slice(-6000);
+    hub.askClaude(
+      `This command failed with exit code ${cmd.rec.exit} in ${cmd.rec.cwd}:\n\n    ${cmd.rec.text.replace(/\n/g, '\n    ')}\n\n` +
+        (tail.trim() ? `The end of what it printed:\n\n\`\`\`\n${tail}\n\`\`\`\n\n` : 'It printed nothing.\n\n') +
+        'Find out why it failed and fix the cause.',
+      { cwd: cmd.rec.cwd, title: 'Fix a failed command' },
+    );
+  }, []);
   const openPath = useCallback(
     (path: string, base: string, command: string) =>
       conn.send({ type: 'fsReveal', proj, path, base, from: tab.id, command }),
@@ -417,6 +464,7 @@ function Terminal({ proj, tab, state, home, tick }: { proj: string; tab: TabView
             onReuse={reuse}
             onStop={stop}
             onOpenPath={openPath}
+            onFix={fix}
           />
         ))}
       </div>
@@ -713,46 +761,230 @@ function Editable({ value, onSave, className }: { value: string; onSave: (v: str
 
 // ---------- project form ----------
 
-function ProjectForm({ home, onDone, autoFocus }: { home?: string; onDone?: () => void; autoFocus?: boolean }) {
+type Where = 'existing' | 'new' | 'clone';
+const WHERE: { id: Where; label: string; title: string }[] = [
+  { id: 'existing', label: 'Existing', title: 'A folder that is on the server already' },
+  { id: 'new', label: 'New folder', title: 'Make a folder, and a git repository if you like' },
+  { id: 'clone', label: 'Clone', title: 'Copy a repository from GitHub or another address' },
+];
+const PARENT_KEY = 'lightshell.projectParent';
+
+/** A folder name for a project name: "My App" becomes my-app. */
+const folderFor = (name: string): string =>
+  name
+    .trim()
+    .replace(/[\\/:*?"<>|\s]+/g, '-')
+    .replace(/^[-.]+|-+$/g, '');
+
+function ProjectForm({ home, windows, onDone, onMade, autoFocus }: { home?: string; windows?: boolean; onDone?: () => void; onMade?: (proj: string) => void; autoFocus?: boolean }) {
+  const [where, setWhere] = useState<Where>('existing');
   const [name, setName] = useState('');
   const [root, setRoot] = useState('');
+  /** The folder a new or cloned project's folder is made in. */
+  const [parent, setParent] = useState(() => localStorage.getItem(PARENT_KEY) ?? '');
+  const [repo, setRepo] = useState('');
+  const [git, setGit] = useState(true);
+  const [github, setGithub] = useState(false);
+  const [priv, setPriv] = useState(true);
   const [browsing, setBrowsing] = useState(false);
-  const submit = (e: FormEvent) => {
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [account, setAccount] = useState<GhAccount | null>(null);
+
+  useEffect(() => {
+    if (where !== 'existing' && !account) void conn.gh(undefined, undefined, { q: 'account' }).then((r) => setAccount(r.account ?? { installed: false }));
+  }, [where]);
+
+  const sep = windows ? '\\' : '/';
+  const into = (parent.trim() || home || '').replace(/[\\/]+$/, '');
+  const repoName = /([^/:\\]+?)(\.git)?\/?$/.exec(repo.trim())?.[1] ?? '';
+  const folder = where === 'clone' ? repoName : folderFor(name);
+  const title = name.trim() || (where === 'clone' ? repoName : '');
+  const ready = !!title && (where === 'existing' || (!!folder && (where === 'new' || !!repo.trim())));
+  const canGithub = !!account?.login;
+
+  const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!name.trim()) return;
-    conn.send({ type: 'createProject', name, root: root.trim() || undefined });
+    if (!ready || busy) return;
+    setBusy(true);
+    setProblem(null);
+    const r = await conn.createProject(
+      where === 'existing'
+        ? { name: title, root: root.trim() || undefined }
+        : where === 'new'
+          ? { name: title, root: `${into}${sep}${folder}`, make: 'folder', git: git || (github && canGithub), github: github && canGithub ? (priv ? 'private' : 'public') : undefined }
+          : { name: title, root: into, make: 'clone', repo: repo.trim() },
+    );
+    setBusy(false);
+    if (!r.ok) return setProblem(r.error ?? 'The project was not made.');
+    if (where !== 'existing' && parent.trim()) localStorage.setItem(PARENT_KEY, parent.trim());
+    if (r.warning) conn.fail(r.warning);
     setName('');
     setRoot('');
+    setRepo('');
     setBrowsing(false);
+    if (r.proj) onMade?.(r.proj);
     onDone?.();
   };
   return (
-    <form className="project-form" onSubmit={submit}>
+    <form className="project-form" onSubmit={(e) => void submit(e)}>
+      <div className="seg" role="group" aria-label="Where the project's folder comes from">
+        {WHERE.map((w) => (
+          <button
+            key={w.id}
+            type="button"
+            aria-pressed={where === w.id}
+            title={w.title}
+            onClick={() => {
+              setWhere(w.id);
+              setBrowsing(false);
+              setProblem(null);
+            }}
+          >
+            {w.label}
+          </button>
+        ))}
+      </div>
+      {where === 'clone' && (
+        <label>
+          Repository
+          <input value={repo} onChange={(e) => setRepo(e.target.value)} autoFocus placeholder="owner/name, or its address" spellCheck={false} autoCapitalize="off" />
+        </label>
+      )}
       <label>
         Name
-        <input value={name} onChange={(e) => setName(e.target.value)} autoFocus={autoFocus} placeholder="my-app" />
+        <input value={name} onChange={(e) => setName(e.target.value)} autoFocus={autoFocus && where !== 'clone'} placeholder={where === 'clone' ? repoName || 'my-app' : 'my-app'} />
       </label>
-      <label>
-        Directory on the server
-        <span className="dir-row">
-          <input value={root} onChange={(e) => setRoot(e.target.value)} placeholder={home ?? 'home directory'} spellCheck={false} />
-          <button type="button" className="ghost small" aria-expanded={browsing} onClick={() => setBrowsing(!browsing)}>
-            {browsing ? 'Close' : 'Browse…'}
-          </button>
-        </span>
-      </label>
-      {browsing && <DirPicker start={root.trim() || undefined} onPick={setRoot} />}
+      {where === 'existing' ? (
+        <label>
+          Directory on the server
+          <span className="dir-row">
+            <input value={root} onChange={(e) => setRoot(e.target.value)} placeholder={home ?? 'home directory'} spellCheck={false} />
+            <button type="button" className="ghost small" aria-expanded={browsing} onClick={() => setBrowsing(!browsing)}>
+              {browsing ? 'Close' : 'Browse…'}
+            </button>
+          </span>
+        </label>
+      ) : (
+        <label>
+          {where === 'clone' ? 'Clone into' : 'Create in'}
+          <span className="dir-row">
+            <input value={parent} onChange={(e) => setParent(e.target.value)} placeholder={home ?? 'home directory'} spellCheck={false} />
+            <button type="button" className="ghost small" aria-expanded={browsing} onClick={() => setBrowsing(!browsing)}>
+              {browsing ? 'Close' : 'Browse…'}
+            </button>
+          </span>
+        </label>
+      )}
+      {browsing && <DirPicker key={where} start={(where === 'existing' ? root : parent).trim() || undefined} onPick={where === 'existing' ? setRoot : setParent} />}
+      {where !== 'existing' && folder && (
+        <div className="muted path" title={`${into}${sep}${folder}`}>
+          {shortPath(`${into}${sep}${folder}`, home)}
+        </div>
+      )}
+      {where === 'new' && (
+        <>
+          <label className="check">
+            <input type="checkbox" checked={git || (github && canGithub)} disabled={github && canGithub} onChange={(e) => setGit(e.target.checked)} />
+            Start a git repository
+          </label>
+          <label className="check" title={canGithub ? `As ${account?.login}` : account ? (account.installed ? 'gh is not signed in on the server: run gh auth login in a shell tab' : 'Needs the GitHub command line tool, gh, on the server') : undefined}>
+            <input type="checkbox" checked={github && canGithub} disabled={!canGithub} onChange={(e) => setGithub(e.target.checked)} />
+            Create it on GitHub too
+          </label>
+          {github && canGithub && (
+            <div className="check choice">
+              <label>
+                <input type="radio" name="project-vis" checked={priv} onChange={() => setPriv(true)} /> Private
+              </label>
+              <label>
+                <input type="radio" name="project-vis" checked={!priv} onChange={() => setPriv(false)} /> Public
+              </label>
+            </div>
+          )}
+          {account && !canGithub && <div className="muted">{account.installed ? 'To use GitHub, run gh auth login in a shell tab.' : 'To use GitHub, install gh (cli.github.com) on the server.'}</div>}
+        </>
+      )}
+      {problem && (
+        <div className="msg error" role="alert">
+          {problem}
+        </div>
+      )}
       <div className="actions">
         {onDone && (
           <button type="button" className="ghost" onClick={onDone}>
             Cancel
           </button>
         )}
-        <button type="submit" className="primary" disabled={!name.trim()}>
-          Create project
+        <button type="submit" className="primary" disabled={!ready || busy}>
+          {busy ? (where === 'clone' ? 'Cloning…' : 'Creating…') : where === 'clone' ? 'Clone' : 'Create project'}
         </button>
       </div>
     </form>
+  );
+}
+
+// ---------- git status in the tab bar ----------
+
+/** The state of the checkout in the project's folder, always in view: branch, changes, commits to push and pull. */
+function GitChip({ proj, onOpen }: { proj: string; onOpen: () => void }) {
+  const st = useConn().repo.get(proj);
+  useEffect(() => {
+    const ask = () => conn.send({ type: 'gitStatus', proj });
+    const off = conn.tap((m) => {
+      // Something was done in one of the project's tabs: do not wait for the next look.
+      if (m.type === 'gitDone' && m.proj === proj) ask();
+    });
+    ask();
+    const timer = window.setInterval(() => {
+      if (!document.hidden && conn.status === 'online') ask();
+    }, 6000);
+    window.addEventListener('focus', ask);
+    return () => {
+      off();
+      clearInterval(timer);
+      window.removeEventListener('focus', ask);
+    };
+  }, [proj]);
+  if (!st || st.error) return null;
+  const n = st.files.length;
+  const said = [
+    `On ${st.branch || `commit ${st.head ?? ''}`}${st.github ? `, ${st.github}` : st.remote ? '' : ', not on a remote yet'}`,
+    n ? `${n} ${n === 1 ? 'file' : 'files'} changed and not committed` : 'Nothing to commit',
+    st.ahead ? `${st.ahead} ${st.ahead === 1 ? 'commit' : 'commits'} to push` : '',
+    st.behind ? `${st.behind} ${st.behind === 1 ? 'commit' : 'commits'} to pull` : '',
+    st.merging ? 'A merge is waiting to be finished' : '',
+    'Click to open the Changes tab',
+  ].filter(Boolean);
+  return (
+    <button className="ghost git-chip" title={said.join('\n')} onClick={onOpen}>
+      ⑂ <span className="branch">{st.branch || st.head || '?'}</span>
+      {n ? <span className="changed">●{n}</span> : null}
+      {st.ahead ? <span>↑{st.ahead}</span> : null}
+      {st.behind ? <span className="behind">↓{st.behind}</span> : null}
+      {st.merging ? <span className="behind">merging</span> : null}
+    </button>
+  );
+}
+
+/** In the project list: whether a project has changes to commit, or commits to push or pull. */
+function RepoMark({ st }: { st: ReturnType<typeof conn.repo.get> }) {
+  if (!st || st.error) return null;
+  const n = st.files.length;
+  if (!n && !st.ahead && !st.behind && !st.merging) return null;
+  const said = [
+    `On ${st.branch || `commit ${st.head ?? ''}`}`,
+    n ? `${n} ${n === 1 ? 'file' : 'files'} changed and not committed` : '',
+    st.ahead ? `${st.ahead} ${st.ahead === 1 ? 'commit' : 'commits'} to push` : '',
+    st.behind ? `${st.behind} ${st.behind === 1 ? 'commit' : 'commits'} to pull` : '',
+    st.merging ? 'A merge is waiting to be finished' : '',
+  ].filter(Boolean);
+  return (
+    <span className="repo-mark" title={said.join('\n')}>
+      {n ? <span className="changed">●</span> : null}
+      {st.ahead ? <span>↑{st.ahead}</span> : null}
+      {st.behind || st.merging ? <span className="behind">{st.merging ? '!' : `↓${st.behind}`}</span> : null}
+    </span>
   );
 }
 
@@ -823,6 +1055,15 @@ function DirPicker({ start, onPick }: { start?: string; onPick: (path: string) =
   );
 }
 
+const NEW_TABS: { kind: TabType; label: string; title: string }[] = [
+  { kind: 'shell', label: 'Shell', title: 'New shell tab' },
+  { kind: 'claude', label: 'Claude', title: 'New Claude tab' },
+  { kind: 'files', label: 'Files', title: 'New Files tab' },
+  { kind: 'browser', label: 'Browser', title: 'New Browser tab' },
+  { kind: 'changes', label: 'Changes', title: 'New Changes tab: what git says has changed, with commit, push, pull, branches and merge' },
+  { kind: 'issues', label: 'Issues', title: "New Issues tab: the GitHub issues of the project's repository" },
+];
+
 // ---------- token screen ----------
 
 function TokenScreen() {
@@ -872,9 +1113,21 @@ export function App() {
   const [adding, setAdding] = useState(false);
   const [sideWidth, setSideWidth] = useStoredWidth('lightshell.sidebar.width', 230);
   /** Set when the user asks for a new tab, so it is selected once it exists. */
-  const awaitingTab = useRef<{ proj: string; count: number } | null>(null);
+  const awaitingTab = useRef<{ proj: string; had: Set<string>; options?: NewTabOptions } | null>(null);
   /** The tab being dragged to a new place in the tab bar, and where it would land. */
   const [drag, setDrag] = useState<{ id: string; over?: string; after?: boolean } | null>(null);
+  const [palette, setPalette] = useState(false);
+  useEffect(() => {
+    const key = (e: globalThis.KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPalette((on) => !on);
+      }
+    };
+    // Before the pane under it sees the key: a browser page or a full-screen program would take it.
+    window.addEventListener('keydown', key, true);
+    return () => window.removeEventListener('keydown', key, true);
+  }, []);
 
   useEffect(() => {
     localStorage.setItem(SEL_KEY, JSON.stringify(sel));
@@ -920,9 +1173,12 @@ export function App() {
   useEffect(() => {
     const want = awaitingTab.current;
     const p = want && c.projects.find((x) => x.id === want.proj);
-    if (!want || !p || p.tabs.length <= want.count) return;
+    // The new tab is the one that was not there; it need not be the last.
+    const id = want && p?.tabs.find((t) => !want.had.has(t.id))?.id;
+    if (!want || !p || !id) return;
     awaitingTab.current = null;
-    const id = p.tabs[p.tabs.length - 1].id;
+    if (want.options?.draft) addClaudeDraft(`${p.id}#${id}`, want.options.draft, want.options.images);
+    want.options?.then?.(`${p.id}#${id}`);
     setSel((s) => ({ proj: p.id, tabs: { ...s.tabs, [p.id]: id } }));
   }, [c.projects]);
 
@@ -938,14 +1194,65 @@ export function App() {
   const home = c.info?.home;
   const windows = c.info?.platform === 'win32';
   const trees = project ? c.worktreesOf(project.id)?.list : undefined;
-  const newTab = (kind: TabType, cwd?: string) => {
-    if (!project) return;
-    awaitingTab.current = { proj: project.id, count: project.tabs.length };
-    conn.send({ type: 'createTab', proj: project.id, kind, cwd });
+  const projectId = project?.id;
+  const newTab = (kind: TabType, cwd?: string, options?: NewTabOptions) => {
+    if (!projectId) return;
+    awaitingTab.current = { proj: projectId, had: new Set(project?.tabs.map((t) => t.id)), options };
+    conn.send({ type: 'createTab', proj: projectId, kind, cwd, title: options?.title });
   };
+  /** The checkout a folder is in: a worktree's folder, or the project's for the main one. */
+  const checkoutOf = (path: string | undefined): string => treeOf(path, trees, windows)?.path ?? project?.root ?? '';
+  /** Shows the Changes tab of a checkout (the project's own without one), making it when there is none. */
+  const openChanges = (cwd?: string, w?: ChangesWant) => {
+    if (!project) return;
+    const at = checkoutOf(cwd);
+    const have = project.tabs.find((t) => t.type === 'changes' && checkoutOf(t.cwd) === at);
+    if (have) {
+      if (w) want(`${project.id}#${have.id}`, w);
+      pickTab(project.id, have.id);
+    } else newTab('changes', at === project.root ? undefined : at, { then: w ? (key) => want(key, w) : undefined });
+  };
+  const openIssues = (w: IssuesWant) => {
+    if (!project) return;
+    const have = project.tabs.find((t) => t.type === 'issues');
+    if (have) {
+      want(`${project.id}#${have.id}`, w);
+      pickTab(project.id, have.id);
+    } else newTab('issues', undefined, { then: (key) => want(key, w) });
+  };
+  const claudeTabs = (cwd: string | undefined): TabView[] => {
+    const at = checkoutOf(cwd);
+    return project ? project.tabs.filter((t) => t.type === 'claude' && checkoutOf(t.tree ?? t.cwd) === at) : [];
+  };
+  hub.newTab = newTab;
+  hub.openChanges = openChanges;
+  hub.openIssues = openIssues;
+  hub.showTab = (id) => project && pickTab(project.id, id);
+  hub.claudeTabs = claudeTabs;
+  hub.workingClaude = (cwd) => claudeTabs(cwd).find((t) => t.busy);
+  hub.askClaude = (text, o) => {
+    if (!project) return;
+    const there = claudeTabs(o.cwd);
+    // The one that is free to listen, and of those the one used last.
+    const t = there.findLast((x) => !x.busy) ?? there[there.length - 1];
+    if (!t) return newTab('claude', o.cwd, { title: o.title, draft: text, images: o.images });
+    addClaudeDraft(`${project.id}#${t.id}`, text, o.images);
+    pickTab(project.id, t.id);
+  };
+
+  // Tabs are shown by checkout: the project's own first, then each worktree's together.
+  const groups: { tree?: ReturnType<typeof treeOf>; tabs: TabView[] }[] = [];
+  for (const t of project?.tabs ?? []) {
+    const tree = treeOf(t.tree ?? t.cwd, trees, windows);
+    const g = groups.find((x) => x.tree?.path === tree?.path);
+    if (g) g.tabs.push(t);
+    else if (tree) groups.push({ tree, tabs: [t] });
+    else groups.unshift({ tabs: [t] });
+  }
+  const shownTabs = groups.flatMap((g) => g.tabs);
   const dropTab = () => {
     if (!project || !drag?.over || drag.over === drag.id) return;
-    const order = project.tabs.map((t) => t.id).filter((id) => id !== drag.id);
+    const order = shownTabs.map((t) => t.id).filter((id) => id !== drag.id);
     order.splice(order.indexOf(drag.over) + (drag.after ? 1 : 0), 0, drag.id);
     if (order.some((id, i) => id !== project.tabs[i].id)) conn.orderTabs(project.id, order);
   };
@@ -970,6 +1277,7 @@ export function App() {
                   value={p.name}
                   onSave={(name) => conn.send({ type: 'renameProject', proj: p.id, name })}
                 />
+                <RepoMark st={c.repo.get(p.id)} />
                 {p.tabs.some((t) => t.busy) && <span className="spinner" title="A command is running" />}
                 {p.tabs.some((t) => c.unread.has(`${p.id}#${t.id}`)) && <span className="unread-dot" title="Something finished or is waiting for you" />}
                 <button
@@ -993,7 +1301,7 @@ export function App() {
           ))}
         </nav>
         {adding ? (
-          <ProjectForm home={home} onDone={() => setAdding(false)} autoFocus />
+          <ProjectForm home={home} windows={windows} onDone={() => setAdding(false)} onMade={(proj) => setSel((x) => ({ ...x, proj }))} autoFocus />
         ) : (
           <button className="ghost add" onClick={() => setAdding(true)}>
             + New project
@@ -1040,7 +1348,7 @@ export function App() {
               <div className="card">
                 <h1>Create your first project</h1>
                 <p>A project is a directory on the server with its own set of tabs. Tabs and their history are kept until you delete them.</p>
-                <ProjectForm home={home} autoFocus />
+                <ProjectForm home={home} windows={windows} autoFocus />
               </div>
             )}
           </div>
@@ -1048,8 +1356,14 @@ export function App() {
           <>
             <div className="tabs">
               <div className="tabs-open" role="tablist">
-              {project.tabs.map((t) => {
-                const tree = treeOf(t.tree ?? t.cwd, trees, windows);
+              {groups.map((g) => (
+                <div key={g.tree?.path ?? ''} className={`tab-group${g.tree ? ' tree' : ''}`} role="presentation">
+                {g.tree && groups.length > 1 && (
+                  <span className="tab-group-name" title={`Tabs in the worktree ${g.tree.path}`}>
+                    ⑂ {treeName(g.tree)}
+                  </span>
+                )}
+                {g.tabs.map((t) => {
                 return (
                 <div
                   key={t.id}
@@ -1087,18 +1401,13 @@ export function App() {
                     <span className="spinner" />
                   ) : (
                     <span className="kind" aria-hidden="true">
-                      {t.type === 'claude' ? '✳' : t.type === 'files' ? '▤' : t.type === 'browser' ? '◎' : t.type === 'changes' ? '±' : '$'}
+                      {t.type === 'claude' ? '✳' : t.type === 'files' ? '▤' : t.type === 'browser' ? '◎' : t.type === 'changes' ? '±' : t.type === 'issues' ? '◉' : '$'}
                     </span>
                   )}
                   <Editable
                     value={t.title}
                     onSave={(title) => conn.send({ type: 'renameTab', proj: project.id, tab: t.id, title })}
                   />
-                  {tree && (
-                    <span className="tree-badge" title={`In the worktree ${tree.path}`}>
-                      ⑂ {treeName(tree)}
-                    </span>
-                  )}
                   {t.bg ? (
                     <span className="bg-badge" title={`${t.bg} background ${t.bg === 1 ? 'task is' : 'tasks are'} running`}>
                       {t.bg}
@@ -1120,23 +1429,27 @@ export function App() {
                 </div>
                 );
               })}
+                </div>
+              ))}
               </div>
               <div className="tabs-new">
-              {(['shell', 'claude', 'files', 'browser', 'changes'] as const).map((kind) => (
-                <button
-                  key={kind}
-                  className="ghost new-tab"
-                  title={kind === 'claude' ? 'New Claude tab' : kind === 'files' ? 'New Files tab' : kind === 'browser' ? 'New Browser tab' : kind === 'changes' ? 'New Changes tab: what git says has changed' : 'New shell tab'}
-                  onClick={() => newTab(kind)}
-                >
-                  + {kind === 'claude' ? 'Claude' : kind === 'files' ? 'Files' : kind === 'browser' ? 'Browser' : kind === 'changes' ? 'Changes' : 'Shell'}
+              <button className="ghost new-tab" title="Go to a tab, file, branch or issue (Ctrl+K)" aria-label="Go to a tab, file, branch or issue" onClick={() => setPalette(true)}>
+                ⌕
+              </button>
+              <GitChip key={`chip-${project.id}`} proj={project.id} onOpen={() => openChanges()} />
+              {NEW_TABS.map((k) => (
+                <button key={k.kind} className="ghost new-tab" title={k.title} onClick={() => newTab(k.kind)}>
+                  + {k.label}
                 </button>
               ))}
               <Worktrees key={project.id} project={project} windows={windows} short={(p) => shortPath(p, home)} onNewTab={newTab} />
               </div>
             </div>
+            <LinksContext.Provider value={linksFor(project.id, tab?.id, tab?.type)}>
             {tab && tab.type === 'changes' ? (
-              <ChangesPane key={tab.id} proj={project.id} tab={tab} />
+              <ChangesPane key={tab.id} proj={project.id} tab={tab} onNewTab={newTab} />
+            ) : tab && tab.type === 'issues' ? (
+              <IssuesPane key={tab.id} proj={project.id} tab={tab} onNewTab={newTab} />
             ) : tab && isBrowser ? (
               <BrowserPane key={tab.id} proj={project.id} tab={tab} />
             ) : tab && isFiles ? (
@@ -1150,9 +1463,11 @@ export function App() {
                 <div className="hint">This project has no tabs. Open one from the bar above.</div>
               </div>
             )}
+            </LinksContext.Provider>
           </>
         )}
       </main>
+      {palette && <Palette projects={c.projects} project={project} newTabs={NEW_TABS} onPickTab={pickTab} onClose={() => setPalette(false)} />}
     </div>
   );
 }

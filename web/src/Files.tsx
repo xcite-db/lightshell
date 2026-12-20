@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import type { FsEntry, ProjectView } from '../../server/src/protocol.ts';
+import { DiffView } from './Changes.tsx';
 import { conn, useConn, type FileInfo, type FilesTabState } from './conn.ts';
+import { hub } from './hub.ts';
 import { PathContext } from './paths.tsx';
 import { Markdown } from './markdown.tsx';
 import { Splitter, useStoredWidth } from './Splitter.tsx';
@@ -142,9 +144,23 @@ interface PreviewProps {
   tab: string;
   saved: FilesTabState['saved'];
   onClose: () => void;
+  /** The file is in a git repository. */
+  repo: boolean;
+  /** How git sees it, when it has uncommitted changes. */
+  git?: string;
 }
 
-function Preview({ file, proj, tab, saved, onClose }: PreviewProps) {
+const GIT_SAYS: Record<string, string> = { M: 'Modified', A: 'Added', D: 'Deleted', R: 'Renamed', '?': 'New', U: 'Conflict' };
+
+function Preview({ file, proj, tab, saved, onClose, repo, git }: PreviewProps) {
+  /** The file's uncommitted changes, when asked for. */
+  const [changes, setChanges] = useState<{ diff?: string; clipped?: boolean; error?: string } | null>(null);
+  const toggleChanges = async () => {
+    if (changes) return setChanges(null);
+    setChanges({});
+    const r = await conn.gitShow(proj, tab, { path: file.path });
+    setChanges((cur) => (cur ? (r.ok ? { diff: r.diff, clipped: r.clipped } : { error: r.error ?? 'The changes could not be read.' }) : cur));
+  };
   const [draft, setDraftState] = useState<Draft | undefined>(() => editing.get(file.path));
   const [saving, setSaving] = useState(false);
   const [problem, setProblem] = useState<{ conflict: boolean; text: string } | null>(null);
@@ -286,6 +302,18 @@ function Preview({ file, proj, tab, saved, onClose }: PreviewProps) {
       </div>
     );
   } else body = <pre className={`source${wrap ? ' wrap' : ''}`}>{text}</pre>;
+  if (changes && !draft) {
+    body = changes.error ? (
+      <div className="hint">{changes.error}</div>
+    ) : changes.diff === undefined ? (
+      <div className="hint">Loading…</div>
+    ) : (
+      <>
+        <DiffView text={changes.diff || 'No differences in content.'} file={file.name} />
+        {changes.clipped && <div className="hint">The rest of this difference is too long to show.</div>}
+      </>
+    );
+  }
 
   const media = file.kind === 'image' || file.kind === 'video' || file.kind === 'audio';
   return (
@@ -310,7 +338,17 @@ function Preview({ file, proj, tab, saved, onClose }: PreviewProps) {
             </button>
           </>
         )}
-        {editable && !draft && (
+        {git && !draft && (
+          <button className="ghost bordered small" aria-pressed={!!changes} title={`${GIT_SAYS[git] ?? git} since the last commit`} onClick={() => void toggleChanges()}>
+            {changes ? 'Show the file' : 'Show changes'}
+          </button>
+        )}
+        {repo && git !== '?' && !draft && (
+          <button className="ghost bordered small" title="The commits that changed this file, in the Changes tab" onClick={() => hub.openChanges(file.path, { history: file.path })}>
+            History
+          </button>
+        )}
+        {editable && !draft && !changes && (
           <button className="ghost bordered small" onClick={startEdit}>
             Edit
           </button>
@@ -740,6 +778,11 @@ export function FilesPane({ proj, tab, root }: { proj: string; tab: TabView; roo
             >
               <Icon kind={iconOf(e)} />
               <span className="entry-name">{e.name}</span>
+              {e.git && (
+                <span className={`st st-${e.git === '?' ? 'new' : e.git}`} title={e.dir ? 'Has uncommitted changes inside' : `${GIT_SAYS[e.git] ?? e.git} since the last commit`}>
+                  {e.dir ? '●' : e.git === '?' ? 'N' : e.git}
+                </span>
+              )}
               <span className="entry-size">{e.dir ? '' : size(e.size)}</span>
               <span className="entry-date">{shortWhen(e.mtime)}</span>
             </button>
@@ -789,7 +832,16 @@ export function FilesPane({ proj, tab, root }: { proj: string; tab: TabView; roo
           </div>
         )}
         {st.file ? (
-          <Preview key={st.file.path} file={st.file} proj={proj} tab={tab.id} saved={st.saved} onClose={() => openFile(null)} />
+          <Preview
+            key={st.file.path}
+            file={st.file}
+            proj={proj}
+            tab={tab.id}
+            saved={st.saved}
+            onClose={() => openFile(null)}
+            repo={!!st.list?.repo}
+            git={st.list?.entries.find((e) => e.path === st.file!.path)?.git}
+          />
         ) : (
           !st.fileError && (
             <div className="hint center-hint">

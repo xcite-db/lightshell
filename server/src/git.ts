@@ -1,61 +1,165 @@
-// What has changed in a project's git repository, for Changes tabs.
-// Read-only: it lists changed files and shows their differences.
+// What git says about a project's repository, and the things a Changes tab can do to it:
+// commit, push, pull, switch and make branches, merge.
 
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, stat } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { copyFile, mkdir, readFile, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
-import type { GitFile, Worktree } from './protocol.js';
+import type { GitBranch, GitCommit, GitFile, RepoStatus, Worktree } from './protocol.js';
 
-export interface GitSummary {
+export interface GitSummary extends RepoStatus {
   root: string;
   branch: string;
   ahead: number;
   behind: number;
-  files: GitFile[];
+  /** The folder all worktrees of the repository share; one fetch serves them all. */
+  common: string;
 }
 
 const DIFF_CAP = 400_000;
+const MINUTE = 60_000;
 
-function git(cwd: string, args: string[], okCodes = [0]): Promise<string> {
+/** A git command that failed, with what it printed. */
+export class GitError extends Error {
+  constructor(
+    message: string,
+    readonly stderr: string,
+    readonly stdout: string,
+  ) {
+    super(message);
+  }
+}
+
+interface RunOpts {
+  okCodes?: number[];
+  /** Stop the command after this long. */
+  timeout?: number;
+  /** Talks to a remote: never stop to ask for a password, there is nobody to answer. */
+  net?: boolean;
+  /** Paths are names, not patterns. */
+  literal?: boolean;
+  /** Report all git said when it fails, not only the first line. */
+  full?: boolean;
+  env?: Record<string, string>;
+}
+
+/** What is worth showing of a failed command's output. */
+function complaint(stderr: string, full: boolean): string {
+  const lines = stderr
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith('hint:'));
+  if (!full) return lines[0] ?? '';
+  const loud = lines.filter((l) => /^(error|fatal):|\[rejected\]|CONFLICT/.test(l));
+  return (loud.length ? loud : lines).slice(0, 6).join('\n');
+}
+
+function git(cwd: string, args: string[], opts: RunOpts | number[] = {}): Promise<string> {
+  const o: RunOpts = Array.isArray(opts) ? { okCodes: opts } : opts;
+  const okCodes = o.okCodes ?? [0];
   return new Promise((resolve, reject) => {
     execFile(
       'git',
       ['-c', 'core.quotepath=off', '-c', 'color.ui=never', ...args],
-      { cwd, maxBuffer: 32 * 1024 * 1024, windowsHide: true, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C' } },
+      {
+        cwd,
+        maxBuffer: 32 * 1024 * 1024,
+        windowsHide: true,
+        timeout: o.timeout,
+        env: {
+          ...process.env,
+          GIT_OPTIONAL_LOCKS: '0',
+          LC_ALL: 'C',
+          ...(o.literal ? { GIT_LITERAL_PATHSPECS: '1' } : {}),
+          ...o.env,
+          ...(o.net ? { GIT_TERMINAL_PROMPT: '0', GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND ?? 'ssh -o BatchMode=yes' } : {}),
+        },
+      },
       (err, stdout, stderr) => {
         const code = err ? ((err as { code?: number | string }).code ?? 1) : 0;
         if (code === 'ENOENT') return reject(new Error('git is not installed on the server.'));
         if (typeof code === 'number' && okCodes.includes(code)) return resolve(stdout);
-        reject(new Error(stderr.trim().split('\n')[0] || `git ${args[0]} failed`));
+        if (err && (err as { killed?: boolean }).killed) return reject(new GitError(`git ${args[0]} took too long and was stopped.`, stderr, stdout));
+        reject(new GitError(complaint(stderr, !!o.full) || complaint(stdout, !!o.full) || `git ${args[0]} failed`, stderr, stdout));
       },
     );
   });
 }
 
+const notARepo = (err: unknown): Error => {
+  const text = err instanceof Error ? err.message : String(err);
+  return Object.assign(new Error(/not a git repository/i.test(text) ? 'This folder is not in a git repository.' : text), {
+    noRepo: /not a git repository/i.test(text),
+  });
+};
+
+/** `owner/name` of a GitHub address, in any of the forms git accepts. */
+export function githubSlug(url: string): string | undefined {
+  const m = /^(?:https?:\/\/(?:[^@/]+@)?github\.com\/|(?:ssh:\/\/)?git@github\.com[:/]|git:\/\/github\.com\/)([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i.exec(url.trim());
+  return m ? `${m[1]}/${m[2]}` : undefined;
+}
+
+/** The remote that is pushed to: the upstream's, else origin, else the only one there is. */
+async function remoteOf(root: string, upstream?: string): Promise<string | undefined> {
+  const names = (await git(root, ['remote'])).split('\n').map((l) => l.trim()).filter(Boolean);
+  if (!names.length) return undefined;
+  const fromUp = upstream && names.filter((n) => upstream.startsWith(`${n}/`)).sort((a, b) => b.length - a.length)[0];
+  return fromUp || (names.includes('origin') ? 'origin' : names[0]);
+}
+
+const hasRef = async (root: string, ref: string): Promise<boolean> => (await git(root, ['rev-parse', '--verify', '-q', ref], [0, 1])).trim() !== '';
+
+/** The branch work is merged into. */
+async function defaultBranch(root: string, remote: string | undefined, current: string): Promise<string | undefined> {
+  if (remote) {
+    const head = (await git(root, ['symbolic-ref', '-q', '--short', `refs/remotes/${remote}/HEAD`], [0, 1, 128])).trim();
+    if (head.startsWith(`${remote}/`)) return head.slice(remote.length + 1);
+  }
+  for (const name of ['main', 'master']) {
+    if (await hasRef(root, `refs/heads/${name}`)) return name;
+    if (remote && (await hasRef(root, `refs/remotes/${remote}/${name}`))) return name;
+  }
+  // A repository without commits has no branch yet, only the name of the one to come.
+  return current || undefined;
+}
+
 export async function gitSummary(cwd: string): Promise<GitSummary> {
   let root: string;
+  let gitDir: string;
+  let common: string;
   try {
-    root = (await git(cwd, ['rev-parse', '--show-toplevel'])).trim();
+    const where = (await git(cwd, ['rev-parse', '--show-toplevel', '--absolute-git-dir', '--git-common-dir'])).split(/\r?\n/);
+    root = where[0];
+    gitDir = where[1];
+    common = resolve(cwd, where[2]);
   } catch (err) {
-    const text = err instanceof Error ? err.message : String(err);
-    throw new Error(/not a git repository/i.test(text) ? 'This folder is not in a git repository.' : text);
+    throw notARepo(err);
   }
   const out = await git(root, ['status', '--porcelain=v1', '-z', '--branch', '--untracked-files=all']);
   const parts = out.split('\0');
   let branch = '';
   let ahead = 0;
   let behind = 0;
+  let upstream: string | undefined;
+  let gone = false;
+  let unborn = false;
   const files: GitFile[] = [];
   for (let i = 0; i < parts.length; i++) {
     const p = parts[i];
     if (!p) continue;
     if (p.startsWith('## ')) {
       const head = p.slice(3);
-      branch = head.startsWith('No commits yet on ') ? head.slice(18) : head.split('...')[0];
+      unborn = head.startsWith('No commits yet on ');
+      const names = (unborn ? head.slice(18) : head).replace(/ \[[^\]]*\]$/, '');
+      branch = names.split('...')[0];
+      upstream = names.split('...')[1];
+      if (branch === 'HEAD (no branch)') branch = '';
       ahead = Number(/ahead (\d+)/.exec(head)?.[1] ?? 0);
       behind = Number(/behind (\d+)/.exec(head)?.[1] ?? 0);
+      gone = / \[gone\]$/.test(head);
       continue;
     }
     const x = p[0];
@@ -73,13 +177,524 @@ export async function gitSummary(cwd: string): Promise<GitSummary> {
     else if (x === 'D' || y === 'D') file.status = 'D';
     files.push(file);
   }
-  return { root, branch, ahead, behind, files };
+  const sum: GitSummary = { root, common, branch, ahead, behind, files };
+  if (upstream) sum.upstream = upstream;
+  if (gone) sum.gone = true;
+  if (unborn) sum.unborn = true;
+  if (!branch && !unborn) sum.head = (await git(root, ['rev-parse', '--short', 'HEAD'], [0, 128])).trim() || undefined;
+  if (existsSync(join(gitDir, 'MERGE_HEAD'))) sum.merging = true;
+  const stashes = Number((await git(root, ['rev-list', '--walk-reflogs', '--count', 'refs/stash'], [0, 128, 129]).catch(() => '0')).trim());
+  if (stashes) sum.stashes = stashes;
+  sum.remote = await remoteOf(root, upstream);
+  if (sum.remote) {
+    sum.remoteUrl = (await git(root, ['remote', 'get-url', sum.remote], [0, 2, 128])).trim() || undefined;
+    sum.github = sum.remoteUrl && githubSlug(sum.remoteUrl);
+  }
+  sum.defaultBranch = await defaultBranch(root, sum.remote, branch);
+  const news = fetches.get(common);
+  if (news?.at) sum.fetched = news.at;
+  if (news?.error) sum.fetchError = news.error;
+  return sum;
+}
+
+// ---------- news from the remote ----------
+
+/** How often a repository that is being looked at asks its remote for news. */
+const FETCH_EVERY = 3 * MINUTE;
+const fetches = new Map<string, { at?: number; tried: number; running?: Promise<void>; error?: string }>();
+
+/** Asks the remote what is new there, so "behind" is true. Changes no branch and no file. */
+export function gitFetch(sum: { root: string; common: string }): Promise<void> {
+  const state = fetches.get(sum.common) ?? { tried: 0 };
+  fetches.set(sum.common, state);
+  if (state.running) return state.running;
+  state.tried = Date.now();
+  state.running = git(sum.root, ['fetch', '--quiet'], { net: true, timeout: 2 * MINUTE, full: true })
+    .then(
+      () => {
+        state.at = Date.now();
+        state.error = undefined;
+      },
+      (err: unknown) => {
+        state.error = err instanceof Error ? err.message : String(err);
+        throw err;
+      },
+    )
+    .finally(() => {
+      state.running = undefined;
+    });
+  return state.running;
+}
+
+function fetchedNow(common: string): void {
+  fetches.set(common, { ...fetches.get(common), at: Date.now(), tried: Date.now(), error: undefined });
+}
+
+/** The same, but only when it was not done lately, and without waiting for it. */
+export function gitFetchSoon(sum: GitSummary): void {
+  if (!sum.remote || process.env.LIGHTSHELL_NO_FETCH) return;
+  const state = fetches.get(sum.common);
+  if (state && (state.running || Date.now() - state.tried < FETCH_EVERY)) return;
+  gitFetch(sum).catch(() => undefined);
+}
+
+// ---------- what a Changes tab can do ----------
+
+export interface GitResult {
+  text: string;
+  diverged?: boolean;
+  conflicts?: string[];
+}
+
+/** An operation that did not work, with what the client needs to offer a way on. */
+export class GitRefusal extends Error {
+  constructor(
+    message: string,
+    readonly more: { diverged?: boolean; conflicts?: string[]; unmerged?: boolean } = {},
+  ) {
+    super(message);
+  }
+}
+
+const SLOW = { timeout: 5 * MINUTE, full: true } as const;
+const NET = { ...SLOW, net: true } as const;
+
+async function branchName(cwd: string, name: string): Promise<string> {
+  name = name.trim();
+  if (!name) throw new Error('Give the branch a name.');
+  if (name.startsWith('-') || (await git(cwd, ['check-ref-format', '--branch', name], [0, 1, 128]).catch(() => '')).trim() === '') {
+    throw new Error(`“${name}” cannot be used as a branch name.`);
+  }
+  return name;
+}
+
+const conflicted = async (root: string): Promise<string[]> =>
+  (await git(root, ['diff', '--name-only', '--diff-filter=U', '-z'])).split('\0').filter(Boolean);
+
+export async function gitInit(cwd: string): Promise<GitResult> {
+  await git(cwd, ['init', '--quiet'], { full: true });
+  return { text: 'Started a git repository here.' };
+}
+
+export async function gitBranches(cwd: string): Promise<GitBranch[]> {
+  const sum = await gitSummary(cwd);
+  const fmt = ['%(refname)', '%(HEAD)', '%(upstream:short)', '%(upstream:track,nobracket)', '%(committerdate:unix)', '%(worktreepath)', '%(subject)'].join('%00');
+  const out = await git(sum.root, ['for-each-ref', '--sort=-committerdate', `--format=${fmt}`, 'refs/heads', 'refs/remotes']);
+  const local: GitBranch[] = [];
+  const far: GitBranch[] = [];
+  for (const line of out.split('\n')) {
+    if (!line) continue;
+    const [ref, head, upstream, track, date, tree, subject] = line.split('\0');
+    if (ref.startsWith('refs/heads/')) {
+      const b: GitBranch = { name: ref.slice(11), date: Number(date) * 1000 || undefined, subject: subject || undefined };
+      if (head === '*') b.current = true;
+      else if (tree && resolve(tree) !== resolve(sum.root)) b.worktree = resolve(tree);
+      if (upstream) b.upstream = upstream;
+      if (track === 'gone') b.gone = true;
+      b.ahead = Number(/ahead (\d+)/.exec(track)?.[1] ?? 0) || undefined;
+      b.behind = Number(/behind (\d+)/.exec(track)?.[1] ?? 0) || undefined;
+      local.push(b);
+    } else {
+      const rest = ref.slice('refs/remotes/'.length);
+      const at = rest.indexOf('/');
+      if (at < 0 || rest.slice(at + 1) === 'HEAD') continue;
+      far.push({ name: rest.slice(at + 1), remote: rest.slice(0, at), date: Number(date) * 1000 || undefined, subject: subject || undefined });
+    }
+  }
+  // A repository without commits has its branch in name only.
+  if (sum.unborn && sum.branch) local.unshift({ name: sum.branch, current: true });
+  const have = new Set(local.map((b) => b.name));
+  const main = sum.defaultBranch;
+  if (main && have.has(main) && !sum.unborn) {
+    const done = new Set((await git(sum.root, ['branch', '--format=%(refname:short)', '--merged', main])).split('\n').filter(Boolean));
+    for (const b of local) if (b.name !== main && done.has(b.name)) b.merged = true;
+  }
+  return [...local, ...far.filter((b) => !have.has(b.name))];
+}
+
+export async function gitSwitch(cwd: string, name: string, remote?: string): Promise<GitResult> {
+  name = await branchName(cwd, name);
+  if (remote) {
+    if (!/^[\w.-]+$/.test(remote)) throw new Error('That is not the name of a remote.');
+    await git(cwd, ['switch', '-c', name, '--track', `${remote}/${name}`], { full: true });
+  } else await git(cwd, ['switch', name], { full: true });
+  return { text: `Now on ${name}.` };
+}
+
+export async function gitNewBranch(cwd: string, name: string): Promise<GitResult> {
+  name = await branchName(cwd, name);
+  await git(cwd, ['switch', '-c', name], { full: true });
+  return { text: `Made the branch ${name} and switched to it.` };
+}
+
+export async function gitCommit(cwd: string, message: string, paths?: string[]): Promise<GitResult> {
+  const sum = await gitSummary(cwd);
+  message = message.trim();
+  if (!message) throw new Error('Write a commit message first.');
+  if (!sum.files.length) throw new Error('There is nothing to commit.');
+  if (paths) {
+    paths = [...new Set(paths.map(String))];
+    if (!paths.length) throw new Error('Pick at least one file to commit.');
+    if (paths.some((p) => !p || p.includes('\0'))) throw new Error('That is not a file name.');
+    // A renamed file is committed with the name it had, or the old one would stay behind.
+    for (const f of sum.files) if (f.from && paths.includes(f.path) && !paths.includes(f.from)) paths.push(f.from);
+  }
+  // A merge is committed whole.
+  const some = paths && !sum.merging && sum.files.some((f) => !paths!.includes(f.path)) ? paths : undefined;
+  const still = sum.merging ? await conflicted(sum.root) : [];
+  if (sum.merging) {
+    // Conflict markers left in a file would be committed as they are.
+    const marked: string[] = [];
+    for (const f of still) {
+      const text = await readFile(join(sum.root, f), 'utf8').catch(() => '');
+      if (/^<{7} /m.test(text) && /^>{7} /m.test(text)) marked.push(f);
+    }
+    if (marked.length) throw new GitRefusal(`These files still have conflict markers (<<<<<<<): ${marked.join(', ')}. Settle them first.`, { conflicts: marked });
+  }
+  if (some) {
+    await git(sum.root, ['add', '-A', '--', ...some], { ...SLOW, literal: true });
+    await git(sum.root, ['commit', '--quiet', '-m', message, '--', ...some], { ...SLOW, literal: true });
+  } else {
+    await git(sum.root, ['add', '-A'], SLOW);
+    await git(sum.root, ['commit', '--quiet', '-m', message], SLOW);
+  }
+  const n = some ? some.length : sum.files.length;
+  return { text: `Committed ${n} ${n === 1 ? 'file' : 'files'}.` };
+}
+
+export async function gitPush(cwd: string): Promise<GitResult> {
+  const sum = await gitSummary(cwd);
+  if (!sum.remote) throw new Error('This repository is not connected to GitHub or another remote yet.');
+  if (!sum.branch) throw new Error('No branch is checked out, so there is nothing to push to.');
+  if (sum.unborn) throw new Error('There is no commit to push yet.');
+  try {
+    // A branch that is not on the remote yet is put there under its own name.
+    await git(sum.root, sum.upstream && !sum.gone ? ['push'] : ['push', '--set-upstream', sum.remote, 'HEAD'], NET);
+  } catch (err) {
+    const said = err instanceof GitError ? err.stderr : '';
+    if (/\[rejected\]|fetch first|non-fast-forward/.test(said)) {
+      void gitFetch(sum).catch(() => undefined);
+      throw new Error(`${sum.remote} has commits on ${sum.branch} that are not here. Pull first, then push again.`);
+    }
+    throw err;
+  }
+  void gitFetch(sum).catch(() => undefined);
+  return { text: sum.upstream && !sum.gone ? `Pushed ${sum.branch}.` : `Pushed ${sum.branch} to ${sum.remote} for the first time.` };
+}
+
+export async function gitPull(cwd: string, how?: 'merge' | 'rebase'): Promise<GitResult> {
+  const sum = await gitSummary(cwd);
+  if (!sum.upstream || sum.gone) throw new Error(`${sum.branch || 'This checkout'} has no branch on a remote to pull from. Push it first.`);
+  if (sum.merging) throw new Error('A merge is under way here. Finish or abort it first.');
+  const before = (await git(sum.root, ['rev-parse', 'HEAD'], [0, 128])).trim();
+  try {
+    await git(sum.root, ['pull', '--no-edit', ...(how === 'rebase' ? ['--rebase'] : how === 'merge' ? ['--no-rebase'] : [])], NET);
+  } catch (err) {
+    const said = err instanceof GitError ? `${err.stderr}\n${err.stdout}` : '';
+    if (/divergent branches|Not possible to fast-forward/i.test(said)) {
+      throw new GitRefusal(`Both this computer and ${sum.remote} have new commits on ${sum.branch}. Choose how to join them.`, { diverged: true });
+    }
+    if (/CONFLICT|could not apply|Automatic merge failed/i.test(said)) {
+      const files = await conflicted(sum.root);
+      fetchedNow(sum.common);
+      // A merge that stopped is left for the user to settle; a rebase that stopped is taken back.
+      if ((await gitSummary(cwd)).merging) {
+        throw new GitRefusal('The pull stopped at conflicts. Settle them in the files marked Conflict, then commit; or abort the merge.', { conflicts: files });
+      }
+      await git(sum.root, ['rebase', '--abort'], [0, 1, 128]).catch(() => undefined);
+      throw new GitRefusal(`Your commits and the ones on ${sum.remote} change the same lines, so nothing was pulled. Pull with a merge to settle them here.`, { conflicts: files, diverged: true });
+    }
+    throw err;
+  }
+  fetchedNow(sum.common);
+  const after = (await git(sum.root, ['rev-parse', 'HEAD'], [0, 128])).trim();
+  if (before === after) return { text: 'Already up to date.' };
+  const n = before ? Number((await git(sum.root, ['rev-list', '--count', `${before}..${after}`], [0, 128])).trim()) : 0;
+  return { text: n ? `Pulled ${n} ${n === 1 ? 'commit' : 'commits'}.` : 'Pulled.' };
+}
+
+/** Merges `from` into the branch checked out in `root`. Conflicts are left for the user unless `undo`. */
+async function mergeIn(root: string, from: string, into: string, undo: boolean): Promise<void> {
+  try {
+    await git(root, ['merge', '--no-edit', from], SLOW);
+  } catch (err) {
+    const files = await conflicted(root).catch(() => []);
+    if (!files.length) throw err;
+    if (!undo) throw new GitRefusal(`${from} and ${into} change the same lines. Settle the files marked Conflict, then commit; or abort the merge.`, { conflicts: files });
+    await git(root, ['merge', '--abort'], SLOW);
+    throw new GitRefusal(`${into} and ${from} change the same lines, so nothing was merged. Merge ${into} into ${from} first and settle the conflicts there.`, { conflicts: files });
+  }
+}
+
+/** Merges the current branch into the default branch, wherever that one is checked out. */
+export async function gitMergeToMain(cwd: string): Promise<GitResult> {
+  const sum = await gitSummary(cwd);
+  const main = sum.defaultBranch;
+  if (!sum.branch) throw new Error('No branch is checked out here.');
+  if (!main || sum.unborn) throw new Error('There is nothing to merge yet.');
+  if (sum.branch === main) throw new Error(`This is ${main} already.`);
+  if (sum.merging) throw new Error('A merge is under way here. Finish or abort it first.');
+  if (sum.files.some((f) => f.status !== '?')) throw new Error('Commit your changes first: only commits are merged.');
+  if (!(await hasRef(sum.root, `refs/heads/${main}`))) {
+    if (!sum.remote || !(await hasRef(sum.root, `refs/remotes/${sum.remote}/${main}`))) throw new Error(`There is no branch ${main} to merge into.`);
+    await git(sum.root, ['branch', '--track', main, `${sum.remote}/${main}`], { full: true });
+  }
+  const home = (await listWorktrees(sum.root)).find((w) => w.branch === main && !w.missing);
+  if (home) {
+    await mergeIn(home.path, sum.branch, main, true);
+    return { text: `Merged ${sum.branch} into ${main}, in ${home.path}.` };
+  }
+  // The only checkout: go to the default branch, and come back if the merge does not work.
+  await git(sum.root, ['switch', main], { full: true });
+  try {
+    await mergeIn(sum.root, sum.branch, main, true);
+  } catch (err) {
+    await git(sum.root, ['switch', sum.branch], { full: true }).catch(() => undefined);
+    throw err;
+  }
+  return { text: `Merged ${sum.branch} into ${main}. You are on ${main} now.` };
+}
+
+/** Brings the default branch's commits into the current branch. */
+export async function gitMergeFromMain(cwd: string): Promise<GitResult> {
+  const sum = await gitSummary(cwd);
+  const main = sum.defaultBranch;
+  if (!sum.branch || !main || sum.unborn) throw new Error('There is nothing to merge yet.');
+  if (sum.branch === main) throw new Error(`This is ${main} already.`);
+  if (sum.merging) throw new Error('A merge is under way here. Finish or abort it first.');
+  const from = (await hasRef(sum.root, `refs/heads/${main}`)) ? main : `${sum.remote}/${main}`;
+  await mergeIn(sum.root, from, sum.branch, false);
+  return { text: `Merged ${from} into ${sum.branch}.` };
+}
+
+export async function gitMergeAbort(cwd: string): Promise<GitResult> {
+  await git(cwd, ['merge', '--abort'], SLOW);
+  return { text: 'The merge was aborted; the files are as they were before it.' };
+}
+
+/** Throws away the uncommitted changes to some files. A file git does not know yet is deleted. */
+export async function gitDiscard(cwd: string, paths: string[]): Promise<GitResult> {
+  const sum = await gitSummary(cwd);
+  const files = sum.files.filter((f) => paths.includes(f.path));
+  if (!files.length) throw new Error('Those files have no changes to discard.');
+  for (const f of files) {
+    const full = resolve(sum.root, f.path);
+    if (!full.startsWith(sum.root + sep)) throw new Error('That is not a file of this repository.');
+    if (f.status === '?') await rm(full, { force: true });
+    else if (f.status === 'A') await git(sum.root, ['rm', '-f', '--quiet', '--', f.path], { full: true, literal: true });
+    else if (f.status === 'R' && f.from) {
+      // A rename goes back to the old name with the old content.
+      await git(sum.root, ['rm', '-f', '--quiet', '--', f.path], { full: true, literal: true });
+      await git(sum.root, ['restore', '--source=HEAD', '--staged', '--worktree', '--', f.from], { full: true, literal: true });
+    } else await git(sum.root, ['restore', '--source=HEAD', '--staged', '--worktree', '--', f.path], { full: true, literal: true });
+  }
+  return { text: files.length === 1 ? `Discarded the changes to ${files[0].path}.` : `Discarded the changes to ${files.length} files.` };
+}
+
+export async function gitStash(cwd: string): Promise<GitResult> {
+  const sum = await gitSummary(cwd);
+  if (!sum.files.length) throw new Error('There are no changes to put aside.');
+  if (sum.unborn) throw new Error('Changes can be put aside once there is a first commit.');
+  if (sum.merging) throw new Error('A merge is under way here. Finish or abort it first.');
+  await git(sum.root, ['stash', 'push', '--include-untracked', '--quiet'], SLOW);
+  return { text: `Put the changes to ${sum.files.length} ${sum.files.length === 1 ? 'file' : 'files'} aside. Unstash brings them back.` };
+}
+
+export async function gitStashPop(cwd: string): Promise<GitResult> {
+  const sum = await gitSummary(cwd);
+  if (!sum.stashes) throw new Error('Nothing is put aside.');
+  try {
+    await git(sum.root, ['stash', 'pop', '--quiet'], SLOW);
+  } catch (err) {
+    const files = await conflicted(sum.root).catch(() => []);
+    if (files.length) throw new GitRefusal('What was put aside conflicts with what changed since. Settle the files marked Conflict; the stash is kept until you drop it with `git stash drop`.', { conflicts: files });
+    throw err;
+  }
+  return { text: 'Brought back the changes that were put aside.' };
+}
+
+/** Deletes a branch here, and with `remote` on the remote too. */
+export async function gitDeleteBranch(cwd: string, name: string, force = false, remote = false): Promise<GitResult> {
+  name = await branchName(cwd, name);
+  const sum = await gitSummary(cwd);
+  if (name === sum.branch) throw new Error('You are on that branch. Switch to another one first.');
+  if (name === sum.defaultBranch) throw new Error(`${name} is the default branch.`);
+  const b = (await gitBranches(cwd)).find((x) => x.name === name && !x.remote);
+  if (!b) throw new Error(`There is no branch ${name}.`);
+  if (b.worktree) throw new Error(`${name} is checked out in the worktree ${b.worktree}. Remove that worktree first.`);
+  // git -d only looks at the upstream or the current branch; what counts here is the default branch.
+  if (!force && !b.merged) {
+    throw new GitRefusal(`${name} has commits that are not in ${sum.defaultBranch ?? 'the default branch'}. Deleting it loses them.`, { unmerged: true });
+  }
+  await git(sum.root, ['branch', '-D', name], { full: true });
+  if (remote && b.upstream && !b.gone && sum.remote && b.upstream === `${sum.remote}/${name}`) {
+    try {
+      await git(sum.root, ['push', sum.remote, '--delete', name], NET);
+    } catch (err) {
+      return { text: `Deleted ${name} here, but not on ${sum.remote}: ${err instanceof Error ? err.message : String(err)}` };
+    }
+    return { text: `Deleted ${name} here and on ${sum.remote}.` };
+  }
+  return { text: `Deleted the branch ${name}.` };
+}
+
+// ---------- history ----------
+
+const LOG_PAGE = 60;
+
+export async function gitLog(cwd: string, skip = 0, path?: string): Promise<{ commits: GitCommit[]; more: boolean }> {
+  const sum = await gitSummary(cwd);
+  if (sum.unborn) return { commits: [], more: false };
+  skip = Math.max(0, Math.floor(Number(skip)) || 0);
+  const fmt = ['%H', '%h', '%an', '%at', '%D', '%s'].join('%x00');
+  const only = path ? ['--follow', '--', repoPath(sum.root, path)] : [];
+  const out = await git(sum.root, ['log', `--format=${fmt}`, '-n', String(LOG_PAGE + 1), `--skip=${skip}`, ...only], { literal: true });
+  const mine = new Set(
+    sum.upstream && !sum.gone
+      ? (await git(sum.root, ['rev-list', '-n', '500', `${sum.upstream}..HEAD`], [0, 128])).split('\n').filter(Boolean)
+      : [],
+  );
+  const commits = out
+    .split('\n')
+    .filter(Boolean)
+    .map((line): GitCommit => {
+      const [hash, short, author, at, refs, subject] = line.split('\0');
+      const c: GitCommit = { hash, short, author, date: Number(at) * 1000, subject: subject ?? '' };
+      const names = (refs ?? '').split(', ').map((r) => r.replace(/^HEAD -> /, '')).filter((r) => r && r !== 'HEAD' && !r.endsWith('/HEAD'));
+      if (names.length) c.refs = names;
+      // Without a branch on the remote, nothing is pushed.
+      if (mine.has(hash) || (sum.remote && (!sum.upstream || sum.gone))) c.unpushed = true;
+      return c;
+    });
+  return { commits: commits.slice(0, LOG_PAGE), more: commits.length > LOG_PAGE };
+}
+
+/** A path as git names it: relative to the repository's folder, with forward slashes. */
+function repoPath(root: string, path: string): string {
+  if (!path || path.includes('\0')) throw new Error('no file given');
+  const rel = isAbsolute(path) ? relative(root, path) : path;
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) throw new Error('That file is not in this repository.');
+  return rel.split(sep).join('/');
+}
+
+// ---------- snapshots: what a Claude turn changed ----------
+
+const TREE = /^[0-9a-f]{40,64}$/;
+
+/**
+ * Records the checkout as it is on disk, new files included, as a git tree. Neither the files nor
+ * what is staged are touched: the tree is built in an index of its own.
+ */
+export async function gitSnapshot(cwd: string): Promise<{ root: string; tree: string } | undefined> {
+  let root: string;
+  let gitDir: string;
+  try {
+    [root, gitDir] = (await git(cwd, ['rev-parse', '--show-toplevel', '--absolute-git-dir'])).split(/\r?\n/);
+  } catch {
+    return undefined;
+  }
+  const index = join(tmpdir(), `lightshell-index-${randomBytes(8).toString('hex')}`);
+  try {
+    // Starting from the real index, only changed files are read again.
+    await copyFile(join(gitDir, 'index'), index).catch(() => undefined);
+    const env = { GIT_INDEX_FILE: index };
+    await git(root, ['add', '-A', '--', '.', `:(exclude)${WORKTREE_DIR}`], { env, timeout: 2 * MINUTE });
+    return { root, tree: (await git(root, ['write-tree'], { env })).trim() };
+  } catch {
+    return undefined;
+  } finally {
+    await rm(index, { force: true });
+    await rm(`${index}.lock`, { force: true });
+  }
+}
+
+/** The files that differ between two snapshots. */
+export async function gitRange(cwd: string, from: string, to: string): Promise<GitFile[]> {
+  if (!TREE.test(from) || !TREE.test(to)) throw new Error('That is not a snapshot.');
+  const parts = (await git(cwd, ['diff', '--name-status', '-M', '-z', from, to])).split('\0');
+  const files: GitFile[] = [];
+  for (let i = 0; i + 1 < parts.length; i++) {
+    const st = parts[i][0];
+    if (st === 'R' || st === 'C') {
+      files.push({ path: parts[i + 2], status: 'R', from: parts[i + 1] });
+      i += 2;
+    } else files.push({ path: parts[++i], status: st === 'A' ? 'A' : st === 'D' ? 'D' : 'M' });
+  }
+  return files;
+}
+
+export async function gitRangeDiff(cwd: string, from: string, to: string, path: string): Promise<{ body: string; diff: string; clipped: boolean }> {
+  if (!TREE.test(from) || !TREE.test(to)) throw new Error('That is not a snapshot.');
+  const root = (await git(cwd, ['rev-parse', '--show-toplevel'])).trim();
+  const diff = await git(root, ['diff', '-M', from, to, '--', repoPath(root, path)], { literal: true });
+  return diff.length > DIFF_CAP ? { body: '', diff: diff.slice(0, DIFF_CAP), clipped: true } : { body: '', diff, clipped: false };
+}
+
+/** The repository's files, tracked or new, for finding one by name. */
+export async function gitFiles(cwd: string): Promise<{ root: string; files: string[]; truncated: boolean }> {
+  const root = (await git(cwd, ['rev-parse', '--show-toplevel'])).trim();
+  const all = (await git(root, ['ls-files', '-z', '--cached', '--others', '--exclude-standard'])).split('\0').filter(Boolean);
+  return { root, files: all.slice(0, 20_000), truncated: all.length > 20_000 };
+}
+
+/** Whether every commit of `branch` is in `into`. */
+export async function gitIsMerged(root: string, branch: string, into: string): Promise<boolean> {
+  return git(root, ['merge-base', '--is-ancestor', `refs/heads/${branch}`, `refs/heads/${into}`]).then(
+    () => true,
+    () => false,
+  );
+}
+
+export async function gitShow(cwd: string, hash: string): Promise<{ body: string; diff: string; clipped: boolean }> {
+  if (!/^[0-9a-f]{7,64}$/i.test(hash)) throw new Error('That is not a commit.');
+  const body = (await git(cwd, ['show', '-s', '--format=%B', hash])).trim();
+  // A merge is shown against its first parent: what it brought into the branch.
+  const diff = await git(cwd, ['show', '--format=', '-M', '--first-parent', '--stat', '--patch', hash]);
+  return diff.length > DIFF_CAP ? { body, diff: diff.slice(0, DIFF_CAP), clipped: true } : { body, diff, clipped: false };
+}
+
+/** The uncommitted changes as text, short enough to hand to Claude for a commit message. */
+export async function gitChangesText(cwd: string, paths?: string[]): Promise<string> {
+  const sum = await gitSummary(cwd);
+  const files = sum.files.filter((f) => !paths || paths.includes(f.path));
+  if (!files.length) throw new Error('There are no changes to describe.');
+  const parts: string[] = [`Branch: ${sum.branch}`, 'Changed files:', ...files.map((f) => `  ${f.status === '?' ? 'new' : f.status} ${f.from ? `${f.from} -> ` : ''}${f.path}`), ''];
+  let room = 60_000;
+  for (const f of files) {
+    if (room <= 0) {
+      parts.push('(more changes not shown)');
+      break;
+    }
+    const d = (await gitDiff(cwd, f.path).catch(() => ({ diff: '' }))).diff.slice(0, Math.min(room, 12_000));
+    room -= d.length;
+    parts.push(d, '');
+  }
+  return parts.join('\n');
+}
+
+export async function gitAddRemote(cwd: string, url: string): Promise<GitResult> {
+  url = url.trim();
+  if (!url || url.startsWith('-') || /\s/.test(url)) throw new Error('That is not the address of a repository.');
+  // `owner/name` is a repository on GitHub.
+  if (/^[\w.-]+\/[\w.-]+$/.test(url)) url = `https://github.com/${url}.git`;
+  const sum = await gitSummary(cwd);
+  if (sum.remote) throw new Error(`This repository is already connected to ${sum.remoteUrl ?? sum.remote}.`);
+  await git(sum.root, ['remote', 'add', 'origin', url], { full: true });
+  await gitFetch(sum).catch(() => undefined);
+  return { text: `Connected to ${url}.` };
+}
+
+/** Copies a repository into `dir`, which must not exist. */
+export async function gitClone(url: string, dir: string): Promise<void> {
+  if (!url || url.startsWith('-')) throw new Error('That is not the address of a repository.');
+  await mkdir(dirname(dir), { recursive: true });
+  await git(dirname(dir), ['clone', '--quiet', '--', url, dir], { net: true, timeout: 15 * MINUTE, full: true });
 }
 
 /** The difference between the last commit and what is on disk now, for one file. */
 export async function gitDiff(cwd: string, path: string): Promise<{ diff: string; clipped: boolean }> {
   const root = (await git(cwd, ['rev-parse', '--show-toplevel'])).trim();
-  if (!path || path.includes('\0')) throw new Error('no file given');
+  path = repoPath(root, path);
   const tracked = (await git(root, ['ls-files', '--error-unmatch', '--', path], [0, 1])).trim() !== '';
   let diff: string;
   if (tracked) {

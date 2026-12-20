@@ -1,6 +1,7 @@
 import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import type { ClaudeEvent, ClaudeMode, ClaudeTask, ProjectView, QuotaWindow } from '../../server/src/protocol.ts';
+import type { ClaudeEvent, ClaudeMode, ClaudeTask, ImageData, ProjectView, QuotaWindow } from '../../server/src/protocol.ts';
 import { conn, useConn, type ClaudeTabState } from './conn.ts';
+import { hub } from './hub.ts';
 import { Markdown } from './markdown.tsx';
 import { PathContext } from './paths.tsx';
 
@@ -345,6 +346,15 @@ const Entry = memo(function Entry({ e, proj, tab }: { e: ClaudeEvent; proj: stri
           {' · '}
           {seconds(e.ms)}
           {e.errors?.length ? ` · ${e.errors.join('; ')}` : ''}
+          {e.changed && (
+            <button
+              className="review-chip"
+              title="Opens the Changes tab on what this turn changed, where you can comment on lines and send the comments back"
+              onClick={() => hub.openChanges(e.changed!.root, { turn: { from: e.changed!.from, to: e.changed!.to } })}
+            >
+              Review {e.changed.files === 1 ? 'the changed file' : `the ${e.changed.files} changed files`}
+            </button>
+          )}
         </div>
       );
     case 'note':
@@ -673,7 +683,17 @@ function resetText(w: QuotaWindow): string {
 const kTokens = (n: number): string => (n >= 1000 ? `${Math.round(n / 1000)}k` : String(n));
 
 const drafts = new Map<string, string>();
+/** Puts text in a Claude tab's message box before the tab is shown. `key` is proj#tab. */
+export const setClaudeDraft = (key: string, text: string): void => void drafts.set(key, text);
 const draftImages = new Map<string, Attachment[]>();
+/** Adds to what is in a Claude tab's message box, with pictures to attach. The tab must not be on screen. */
+export function addClaudeDraft(key: string, text: string, images?: ImageData[]): void {
+  const had = drafts.get(key)?.trimEnd();
+  drafts.set(key, had ? `${had}\n\n${text}` : text);
+  if (!images?.length) return;
+  const more = images.map((i, n) => ({ mime: i.mime, data: i.data, url: `data:${i.mime};base64,${i.data}`, name: `screenshot-${n + 1}` }));
+  draftImages.set(key, [...(draftImages.get(key) ?? []), ...more].slice(0, MAX_IMAGES));
+}
 
 /** A readable name for a tool; lightshell's own browser tools arrive as mcp__browser__click. */
 function toolLabel(name: string): string {

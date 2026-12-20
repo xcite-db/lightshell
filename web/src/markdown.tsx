@@ -1,13 +1,35 @@
 // A small Markdown renderer for assistant replies. It builds React elements
 // directly, so nothing from the text is ever interpreted as HTML.
 
-import { Fragment, type ReactNode } from 'react';
-import { looksLikePath, PathLink } from './paths.tsx';
+import { Fragment, useContext, type ReactNode } from 'react';
+import { commandText, CommandLink, LinksContext, looksLikeCommand, looksLikePath, PathLink, trimUrl, UrlLink } from './paths.tsx';
 
 const SAFE_URL = /^(https?:|mailto:)/i;
 
 // Order matters: code first so its content is not styled further.
-const INLINE = /(`+)([\s\S]+?)\1|\*\*([^*\n][\s\S]*?)\*\*|__([^_\n][\s\S]*?)__|\*([^*\s][^*\n]*?)\*|\b_([^_\s][^_\n]*?)_\b|\[([^\]\n]+)\]\(([^)\s]+)\)/g;
+const INLINE = /(`+)([\s\S]+?)\1|\*\*([^*\n][\s\S]*?)\*\*|__([^_\n][\s\S]*?)__|\*([^*\s][^*\n]*?)\*|\b_([^_\s][^_\n]*?)_\b|\[([^\]\n]+)\]\(([^)\s]+)\)|(https?:\/\/[^\s<>"'`]+)/g;
+
+/** Languages a code block is labelled with when it holds commands to type. */
+const SHELL = /^(sh|bash|shell|zsh|fish|console|shellsession|terminal|cmd|bat|powershell|ps1|pwsh)$/i;
+
+/** A fenced code block; one that holds commands can be sent to a shell tab's command line. */
+function CodeBlock({ lang, text }: { lang: string; text: string }) {
+  const open = useContext(LinksContext).command;
+  // An unlabelled block is as often output as a command; offer it only when it is short.
+  const command = open && text.trim() && (SHELL.test(lang) || (!lang && text.split('\n').length <= 5)) ? commandText(text) : '';
+  return (
+    <div className="code-wrap">
+      {open && command && (
+        <button className="ghost small to-shell" title="Put this in a shell tab's command line. It is not run until you press Enter there." onClick={() => open(command)}>
+          Open in shell
+        </button>
+      )}
+      <pre className="code" data-lang={lang || undefined}>
+        <code>{text}</code>
+      </pre>
+    </div>
+  );
+}
 
 function inline(text: string): ReactNode[] {
   const out: ReactNode[] = [];
@@ -18,19 +40,40 @@ function inline(text: string): ReactNode[] {
     const key = n++;
     if (m[2] !== undefined) {
       const code = <code key={key}>{m[2]}</code>;
+      const said = m[2].trim();
       out.push(
-        looksLikePath(m[2].trim()) ? (
-          <PathLink key={key} path={m[2].trim()}>
+        looksLikePath(said) ? (
+          <PathLink key={key} path={said}>
             {code}
           </PathLink>
+        ) : looksLikeCommand(said) ? (
+          <CommandLink key={key} text={said}>
+            {code}
+          </CommandLink>
         ) : (
           code
         ),
       );
     }
+    else if (m[9] !== undefined) {
+      const url = trimUrl(m[9]);
+      out.push(
+        <UrlLink key={key} url={url}>
+          {url}
+        </UrlLink>,
+      );
+      // What was trimmed off is the sentence's punctuation.
+      if (url.length < m[9].length) out.push(m[9].slice(url.length));
+    }
     else if (m[3] !== undefined || m[4] !== undefined) out.push(<strong key={key}>{inline(m[3] ?? m[4])}</strong>);
     else if (m[5] !== undefined || m[6] !== undefined) out.push(<em key={key}>{inline(m[5] ?? m[6])}</em>);
-    else if (SAFE_URL.test(m[8])) {
+    else if (/^https?:/i.test(m[8])) {
+      out.push(
+        <UrlLink key={key} url={m[8]}>
+          {inline(m[7])}
+        </UrlLink>,
+      );
+    } else if (SAFE_URL.test(m[8])) {
       out.push(
         <a key={key} href={m[8]} target="_blank" rel="noreferrer noopener">
           {inline(m[7])}
@@ -108,11 +151,7 @@ export function Markdown({ text }: { text: string }) {
       i++;
       while (i < lines.length && !lines[i].startsWith(fence[1])) body.push(lines[i++]);
       i++; // closing fence, or the end of a reply still being written
-      out.push(
-        <pre key={key++} className="code" data-lang={fence[2] || undefined}>
-          <code>{body.join('\n')}</code>
-        </pre>,
-      );
+      out.push(<CodeBlock key={key++} lang={fence[2]} text={body.join('\n')} />);
       continue;
     }
 

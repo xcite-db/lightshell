@@ -4,6 +4,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import type { ProjectView } from '../../server/src/protocol.ts';
 import { conn, useConn } from './conn.ts';
+import { hub } from './hub.ts';
 
 type TabView = ProjectView['tabs'][number];
 
@@ -132,6 +133,45 @@ export function BrowserPane({ proj, tab }: { proj: string; tab: TabView }) {
   };
   const nav = (action: 'back' | 'forward' | 'reload' | 'stop') => send({ type: 'browserNav', proj, tab: tab.id, action });
 
+  /** Handing the page to another tab: a picture of it and what it wrote to its console. */
+  const [handing, setHanding] = useState<'claude' | 'issue' | null>(null);
+  const hand = async (to: 'claude' | 'issue') => {
+    setHanding(to);
+    const r = await conn.browserShot(proj, tab.id);
+    setHanding(null);
+    if (!r.ok || !r.image) return conn.fail(r.error ?? 'The page could not be pictured.');
+    const lines = (r.console ?? '').split('\n').filter(Boolean);
+    const errors = lines.filter((l) => /^\[(error|uncaught|warning)/i.test(l));
+    const fence = '```';
+    const said = (which: string[], title: string) => (which.length ? `${title}:\n\n${fence}\n${which.join('\n').slice(-4000)}\n${fence}\n\n` : '');
+    const page = `${r.url ?? 'the page'}${r.title ? ` (“${r.title}”)` : ''}`;
+    if (to === 'claude') {
+      hub.askClaude(`This is ${page} as it looks now; a screenshot is attached.\n\n${said(errors.length ? errors : lines.slice(-15), errors.length ? 'Its console shows' : 'The end of its console')}What I want: `, {
+        cwd: tab.cwd,
+        title: 'About a page',
+        images: [r.image],
+      });
+      return;
+    }
+    // GitHub's command line cannot attach pictures; the clipboard can carry one to the issue's page.
+    let shot = false;
+    try {
+      const bitmap = await createImageBitmap(await (await fetch(`data:${r.image.mime};base64,${r.image.data}`)).blob());
+      const canvas = document.createElement('canvas');
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      canvas.getContext('2d')!.drawImage(bitmap, 0, 0);
+      const png = await new Promise<Blob | null>((done) => canvas.toBlob(done, 'image/png'));
+      if (png) {
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]);
+        shot = true;
+      }
+    } catch {
+      /* no clipboard here (it needs HTTPS or localhost, and the window in front) */
+    }
+    hub.openIssues({ draft: { title: '', body: `Page: ${page}\n\n${said(errors, 'Console')}What goes wrong:\n\n`, shot } });
+  };
+
   const state = st.state;
   const address = state && state.url !== 'about:blank' ? state.url : '';
   const blank = !!state && state.url === 'about:blank';
@@ -172,6 +212,24 @@ export function BrowserPane({ proj, tab }: { proj: string; tab: TabView }) {
         />
         <button className="primary small" disabled={!typed?.trim()}>
           Go
+        </button>
+        <button
+          type="button"
+          className="ghost bordered small"
+          disabled={!state || blank || !!handing}
+          title="Writes a message for Claude with a screenshot of this page and its console errors, for you to finish and send"
+          onClick={() => void hand('claude')}
+        >
+          {handing === 'claude' ? '…' : '✳ Send to Claude'}
+        </button>
+        <button
+          type="button"
+          className="ghost bordered small"
+          disabled={!state || blank || !!handing}
+          title="Starts a GitHub issue with this page's address and console errors, and copies a screenshot for you to paste on GitHub"
+          onClick={() => void hand('issue')}
+        >
+          {handing === 'issue' ? '…' : 'File an issue'}
         </button>
       </form>
       {state?.loading && <div className="browser-loading" aria-hidden="true" />}

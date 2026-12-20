@@ -11,6 +11,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocket } from 'ws';
 import { findBrowser, profileFor, snapOf } from '../src/browser.js';
+import { gitSnapshot } from '../src/git.js';
 import { Lan, normalMac, parseProcArp, parseProcRoutes, subnetOf, type Found } from '../src/lan.js';
 import { isLoopback, isNearby, parseTrusted } from '../src/net.js';
 import type { Store } from '../src/store.js';
@@ -140,6 +141,13 @@ function clean(s: string): string {
 }
 
 async function main(): Promise<void> {
+  // GitHub is played by a script, so nothing here reaches the real one.
+  const fakeGh = process.platform !== 'win32';
+  if (fakeGh) {
+    process.env.LIGHTSHELL_GH = join(here, 'fake-gh.mjs');
+    process.env.FAKE_GH_DIR = join(dataDir, 'github');
+  }
+  process.env.LIGHTSHELL_NO_FETCH = '1';
   let server = await startServer();
   let c = new Client();
 
@@ -721,6 +729,308 @@ async function main(): Promise<void> {
       check('it is removed when asked to anyway', !!tl.op?.ok && tl.list.length === 1 && !existsSync(side.path), tl);
       check('its tab goes back to the project folder', await back, c.projects.at(-1)!.tabs);
     }
+    // ---- Changes tab: commit, branches, push, pull, merge ----
+    type Status = Extract<ServerMsg, { type: 'gitStatus' }>;
+    type GitDone = Extract<ServerMsg, { type: 'gitDone' }>;
+    let asks = 100;
+    const statusOf = async (tab?: string) => {
+      const got = c.wait<Status>((m) => m.type === 'gitStatus' && m.proj === repo && m.tab === tab);
+      c.send({ type: 'gitStatus', proj: repo, tab });
+      return got;
+    };
+    /** In the Changes tab of the repository, or in the folder of another project. */
+    const gitOp = async (ask: Extract<ClientMsg, { type: 'gitOp' }>['ask'], inProj?: string) => {
+      const id = ++asks;
+      const got = c.wait<GitDone>((m) => m.type === 'gitDone' && m.id === id, 60_000);
+      c.send({ type: 'gitOp', proj: inProj ?? repo, tab: inProj ? undefined : gtab, id, ask });
+      return got;
+    };
+    for (const [k, v] of [['user.name', 't'], ['user.email', 't@example.invalid'], ['commit.gpgsign', 'false']]) gitIn('config', k, v);
+    let whole = await statusOf();
+    const mainName = whole.defaultBranch ?? '';
+    check('git status is told for the project as a whole', whole.branch === mainName && !!mainName && whole.files.length === 3 && !whole.remote, whole);
+    let did = await gitOp({ op: 'commit', message: '  ' });
+    check('a commit needs a message', !did.ok && /message/.test(did.error ?? ''), did);
+    did = await gitOp({ op: 'commit', message: 'change the title', paths: ['a.md'] });
+    whole = await statusOf();
+    check('the picked files are committed, the others stay', did.ok && whole.files.length === 2 && !whole.files.some((f) => f.path === 'a.md'), [did, whole.files]);
+    did = await gitOp({ op: 'branch', name: 'topic' });
+    whole = await statusOf();
+    check('a branch is made and switched to', did.ok && whole.branch === 'topic' && whole.defaultBranch === mainName, [did, whole.branch]);
+    did = await gitOp({ op: 'branch', name: 'bad..name' });
+    check('a branch name git refuses is reported', !did.ok && /cannot be used/.test(did.error ?? ''), did);
+    did = await gitOp({ op: 'commit', message: 'the rest' });
+    check('everything is committed when no files are named', did.ok && (await statusOf()).files.length === 0, did);
+    const listId = ++asks;
+    const listed = c.wait<Extract<ServerMsg, { type: 'gitBranches' }>>((m) => m.type === 'gitBranches' && m.id === listId);
+    c.send({ type: 'gitBranches', proj: repo, tab: gtab, id: listId });
+    const branches = (await listed).list;
+    check('branches are listed, the current one marked', branches.length >= 2 && branches.find((b) => b.current)?.name === 'topic' && branches.some((b) => b.name === mainName), branches);
+
+    const far = join(dataDir, 'far.git');
+    execFileSync('git', ['init', '-q', '--bare', far]);
+    did = await gitOp({ op: 'push' });
+    check('pushing needs a remote', !did.ok && /not connected/.test(did.error ?? ''), did);
+    did = await gitOp({ op: 'remote', url: far });
+    check('a repository is connected to a remote', did.ok && (await statusOf()).remote === 'origin', did);
+    did = await gitOp({ op: 'push' });
+    whole = await statusOf();
+    check('a branch is pushed and then follows the remote one', did.ok && whole.upstream === 'origin/topic' && whole.ahead === 0, [did, whole.upstream]);
+    // Someone else pushes a commit to the same branch.
+    const other = join(dataDir, 'other');
+    execFileSync('git', ['clone', '-q', '-b', 'topic', far, other]);
+    writeFileSync(join(other, 'theirs.txt'), 'from elsewhere');
+    for (const a of [['add', '-A'], ['-c', 'user.name=o', '-c', 'user.email=o@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'theirs'], ['push', '-q']]) execFileSync('git', a, { cwd: other, stdio: 'ignore' });
+    did = await gitOp({ op: 'fetch' });
+    whole = await statusOf();
+    check('after a fetch, the commits to pull are counted', did.ok && whole.behind === 1 && !!whole.fetched, [did, whole.behind]);
+    writeFileSync(join(filesDir, 'mine.txt'), 'from here');
+    await gitOp({ op: 'commit', message: 'mine' });
+    did = await gitOp({ op: 'push' });
+    check('a push is refused when the remote has more', !did.ok && /Pull first/.test(did.error ?? ''), did);
+    did = await gitOp({ op: 'pull', how: 'rebase' });
+    whole = await statusOf();
+    check('a pull brings the commits here', did.ok && whole.behind === 0 && whole.ahead === 1 && existsSync(join(filesDir, 'theirs.txt')), [did, whole]);
+    did = await gitOp({ op: 'commit', message: 'and push', push: true });
+    check('there is nothing to commit when nothing changed', !did.ok && /nothing to commit/i.test(did.error ?? ''), did);
+    did = await gitOp({ op: 'mergeToMain' });
+    whole = await statusOf();
+    check('a branch is merged into the default one', did.ok && whole.branch === mainName && existsSync(join(filesDir, 'mine.txt')), [did, whole.branch]);
+    // Both branches change the same line: nothing is merged, and the files are left as they were.
+    writeFileSync(join(filesDir, 'b.txt'), 'main says');
+    await gitOp({ op: 'commit', message: 'main side' });
+    await gitOp({ op: 'switch', name: 'topic' });
+    writeFileSync(join(filesDir, 'b.txt'), 'topic says');
+    await gitOp({ op: 'commit', message: 'topic side' });
+    did = await gitOp({ op: 'mergeToMain' });
+    whole = await statusOf();
+    check('a merge that conflicts is taken back', !did.ok && did.conflicts?.join() === 'b.txt' && whole.branch === 'topic' && !whole.merging && whole.files.length === 0, [did, whole]);
+    did = await gitOp({ op: 'mergeFromMain' });
+    whole = await statusOf();
+    check('merging the default branch in leaves the conflict to settle', !did.ok && !!whole.merging && whole.files.some((f) => f.path === 'b.txt' && f.status === 'U'), [did, whole]);
+    did = await gitOp({ op: 'commit', message: 'merged' });
+    check('conflict markers are not committed', !did.ok && /conflict markers/.test(did.error ?? ''), did);
+    did = await gitOp({ op: 'mergeAbort' });
+    check('a merge can be aborted', did.ok && !(await statusOf()).merging, did);
+
+    // ---- Changes tab: discard, stash, history, deleting branches ----
+    writeFileSync(join(filesDir, 'b.txt'), 'scribble');
+    writeFileSync(join(filesDir, 'junk.txt'), 'junk');
+    did = await gitOp({ op: 'discard', paths: ['b.txt', 'junk.txt'] });
+    check('changes are discarded and a new file deleted', did.ok && (await statusOf()).files.length === 0 && !existsSync(join(filesDir, 'junk.txt')) && readFileSync(join(filesDir, 'b.txt'), 'utf8') === 'topic says', did);
+    writeFileSync(join(filesDir, 'b.txt'), 'work in progress');
+    writeFileSync(join(filesDir, 'junk.txt'), 'junk');
+    did = await gitOp({ op: 'stash' });
+    whole = await statusOf();
+    check('changes are put aside', did.ok && whole.files.length === 0 && whole.stashes === 1 && !existsSync(join(filesDir, 'junk.txt')), [did, whole]);
+    did = await gitOp({ op: 'stashPop' });
+    whole = await statusOf();
+    check('and brought back', did.ok && whole.files.length === 2 && !whole.stashes && readFileSync(join(filesDir, 'b.txt'), 'utf8') === 'work in progress', [did, whole]);
+    await gitOp({ op: 'discard', paths: ['b.txt', 'junk.txt'] });
+    const logId = ++asks;
+    const logged = c.wait<Extract<ServerMsg, { type: 'gitLog' }>>((m) => m.type === 'gitLog' && m.id === logId);
+    c.send({ type: 'gitLog', proj: repo, tab: gtab, id: logId });
+    const log = await logged;
+    check('the history lists the commits, newest first, and which are not pushed', log.ok && log.commits[0]?.subject === 'topic side' && log.commits[0].unpushed === true && log.commits.at(-1)?.subject === 'first' && !log.commits.at(-1)?.unpushed && !log.more, log.commits.map((x) => [x.subject, x.unpushed]));
+    const showId = ++asks;
+    const showed = c.wait<Extract<ServerMsg, { type: 'gitShow' }>>((m) => m.type === 'gitShow' && m.id === showId);
+    c.send({ type: 'gitShow', proj: repo, tab: gtab, id: showId, hash: log.commits[0]?.hash ?? '' });
+    const one = await showed;
+    check('a commit shows its message and what it changed', one.ok && one.body === 'topic side' && /^\+topic says$/m.test(one.diff), one);
+    await gitOp({ op: 'branch', name: 'scratch' });
+    writeFileSync(join(filesDir, 'junk.txt'), 'kept on scratch');
+    await gitOp({ op: 'commit', message: 'scratch work' });
+    await gitOp({ op: 'switch', name: 'topic' });
+    did = await gitOp({ op: 'deleteBranch', name: 'scratch' });
+    check('a branch with commits that are nowhere else is not deleted unasked', !did.ok && did.unmerged === true, did);
+    did = await gitOp({ op: 'deleteBranch', name: 'scratch', force: true });
+    check('it is deleted when asked to anyway', did.ok, did);
+    did = await gitOp({ op: 'deleteBranch', name: 'side/work' });
+    check('a merged branch is deleted', did.ok, did);
+    did = await gitOp({ op: 'deleteBranch', name: 'topic' });
+    check('the branch you are on is not deleted', !did.ok && /Switch to another/.test(did.error ?? ''), did);
+
+    // ---- What a Claude turn changed, a file's history, marks in Files ----
+    const askFor = <T extends ServerMsg['type']>(type: T, m: object) => {
+      const id = ++asks;
+      const got = c.wait<Extract<ServerMsg, { type: T }>>((x) => x.type === type && (x as { id?: number }).id === id);
+      c.send({ ...m, type, id } as ClientMsg);
+      return got;
+    };
+    const porcelain = () => execFileSync('git', ['status', '--porcelain'], { cwd: filesDir }).toString();
+    const snapA = await gitSnapshot(filesDir);
+    writeFileSync(join(filesDir, 'b.txt'), 'changed in the turn');
+    writeFileSync(join(filesDir, 'fresh.txt'), 'made in the turn');
+    const staged = porcelain();
+    const snapB = await gitSnapshot(filesDir);
+    check('a checkout is recorded without touching what is staged', !!snapA && !!snapB && snapA.tree !== snapB.tree && porcelain() === staged && /^\?\? fresh.txt$/m.test(staged), [snapA, snapB, staged]);
+    const range = await askFor('gitRange', { proj: repo, tab: gtab, from: snapA!.tree, to: snapB!.tree });
+    check('two records say which files a turn changed', range.ok && range.files.length === 2 && range.files.some((f) => f.path === 'b.txt' && f.status === 'M') && range.files.some((f) => f.path === 'fresh.txt' && f.status === 'A'), range);
+    let part = await askFor('gitShow', { proj: repo, tab: gtab, from: snapA!.tree, to: snapB!.tree, path: 'fresh.txt' });
+    check('and what changed in one of them', part.ok && /^\+made in the turn$/m.test(part.diff), part);
+    part = await askFor('gitShow', { proj: repo, tab: gtab, path: join(filesDir, 'b.txt') });
+    check("a file's uncommitted changes are shown by its full path", part.ok && /^\+changed in the turn$/m.test(part.diff), part);
+    const badRange = await askFor('gitRange', { proj: repo, tab: gtab, from: 'HEAD; rm -rf', to: snapB!.tree });
+    check('only records are compared', !badRange.ok && !!badRange.error, badRange);
+    const pathLog = await askFor('gitLog', { proj: repo, tab: gtab, path: join(filesDir, 'b.txt') });
+    check('the history of one file lists only its commits', pathLog.ok && pathLog.commits.length >= 1 && pathLog.commits.length < log.commits.length, [pathLog.commits.map((x) => x.subject), log.commits.length]);
+    const found = await askFor('gitFiles', { proj: repo });
+    check('the files of a repository are listed, new ones too', found.ok && found.files.includes('b.txt') && found.files.includes('fresh.txt') && !found.files.some((f) => f.startsWith('.git/')), found.files.slice(0, 20));
+    const quiet = c.wait<Extract<ServerMsg, { type: 'gitStatus' }>>((m) => m.type === 'gitStatus' && m.proj === repo && m.tab === undefined);
+    c.send({ type: 'gitStatus', proj: repo, quiet: true });
+    check('a quiet look at a project says what changed', (await quiet).files.length === 2);
+    c.send({ type: 'createTab', proj: repo, kind: 'files' });
+    const ftabs = await c.wait<Extract<ServerMsg, { type: 'projects' }>>((m) => m.type === 'projects' && !!m.projects.find((p) => p.id === repo)?.tabs.some((t) => t.type === 'files'));
+    const ftab = ftabs.projects.find((p) => p.id === repo)!.tabs.find((t) => t.type === 'files')!.id;
+    const dirShown = c.wait<Extract<ServerMsg, { type: 'fsList' }>>((m) => m.type === 'fsList' && m.tab === ftab);
+    c.send({ type: 'fsList', proj: repo, tab: ftab, path: filesDir });
+    const marks = await dirShown;
+    const markOf = (n: string) => marks.entries.find((e) => e.name === n)?.git;
+    check('a folder listing marks the files git sees as changed', marks.repo === true && markOf('b.txt') === 'M' && markOf('fresh.txt') === '?' && markOf('a.md') === undefined, marks.entries.map((e) => [e.name, e.git]));
+    c.send({ type: 'closeTab', proj: repo, tab: ftab });
+    await gitOp({ op: 'discard', paths: ['b.txt', 'fresh.txt'] });
+
+    // ---- Finishing a worktree ----
+    {
+      const added = c.wait<Extract<ServerMsg, { type: 'worktrees' }>>((m) => m.type === 'worktrees' && !!m.op);
+      c.send({ type: 'worktreeAdd', proj: repo, name: 'issue-3-done' });
+      const where = (await added).op?.added ?? '';
+      c.send({ type: 'createTab', proj: repo, kind: 'changes', cwd: where });
+      const tabsNow = await c.wait<Extract<ServerMsg, { type: 'projects' }>>((m) => m.type === 'projects' && !!m.projects.find((p) => p.id === repo)?.tabs.some((t) => t.cwd === where));
+      const wtab = tabsNow.projects.find((p) => p.id === repo)!.tabs.find((t) => t.cwd === where)!.id;
+      const inTree = async (ask: Extract<ClientMsg, { type: 'gitOp' }>['ask']) => {
+        const id = ++asks;
+        const done = c.wait<Extract<ServerMsg, { type: 'gitDone' }>>((m) => m.type === 'gitDone' && m.id === id, 30_000);
+        c.send({ type: 'gitOp', proj: repo, tab: wtab, id, ask });
+        return done;
+      };
+      let fin = await gitOp({ op: 'finish' });
+      check('the main checkout is not something to finish', !fin.ok && /main checkout/.test(fin.error ?? ''), fin);
+      writeFileSync(join(where, 'done.txt'), 'the work');
+      fin = await inTree({ op: 'finish' });
+      check('a worktree with uncommitted changes is not finished', !fin.ok && /uncommitted/.test(fin.error ?? ''), fin);
+      await inTree({ op: 'commit', message: 'the work' });
+      fin = await inTree({ op: 'finish' });
+      check('nor one whose commits are nowhere else, unasked', !fin.ok && fin.unmerged === true && existsSync(where), fin);
+      const closed = c.wait<Extract<ServerMsg, { type: 'projects' }>>((m) => m.type === 'projects' && !m.projects.find((p) => p.id === repo)?.tabs.some((t) => t.id === wtab));
+      fin = await inTree({ op: 'finish', force: true });
+      await closed;
+      const left = execFileSync('git', ['branch', '--list', 'issue-3-done'], { cwd: filesDir }).toString();
+      check('finishing removes the worktree, its tabs and its branch', fin.ok && !existsSync(where) && left.trim() === '', [fin, left]);
+    }
+
+    // ---- New projects: a new folder, on GitHub, and a clone ----
+    type Made = Extract<ServerMsg, { type: 'projectMade' }>;
+    const make = async (m: Omit<Extract<ClientMsg, { type: 'createProject' }>, 'type' | 'id'>) => {
+      const id = ++asks;
+      const got = c.wait<Made>((x) => x.type === 'projectMade' && x.id === id, 60_000);
+      c.send({ type: 'createProject', id, ...m });
+      return got;
+    };
+    const fresh = join(dataDir, 'made', 'fresh');
+    let made = await make({ name: 'fresh', root: fresh, make: 'folder', git: true });
+    check('a project is made in a new folder with a git repository', made.ok && existsSync(join(fresh, '.git')) && c.projects.some((p) => p.id === made.proj && p.root === fresh), made);
+    made = await make({ name: 'again', root: filesDir, make: 'folder' });
+    check('a folder with files in it is not taken for a new one', !made.ok && /not empty/.test(made.error ?? ''), made);
+    made = await make({ name: 'gone', root: join(dataDir, 'no-such-folder') });
+    check('a project in a folder that does not exist is refused', !made.ok && /not a directory/.test(made.error ?? ''), made);
+    if (fakeGh) {
+      type Gh = Extract<ServerMsg, { type: 'ghAnswer' }>;
+      const gh = async (ask: Extract<ClientMsg, { type: 'gh' }>['ask'], inProj?: string) => {
+        const id = ++asks;
+        const got = c.wait<Gh>((m) => m.type === 'ghAnswer' && m.id === id, 60_000);
+        c.send({ type: 'gh', proj: inProj, id, ask });
+        return got;
+      };
+      const who = await gh({ q: 'account' });
+      check('the GitHub account is known', who.ok && who.account?.installed === true && who.account.login === 'tester', who);
+      const hub = join(dataDir, 'made', 'hub');
+      made = await make({ name: 'hub', root: hub, make: 'folder', github: 'private' });
+      const hubProj = made.proj!;
+      let hubSt = c.wait<Status>((m) => m.type === 'gitStatus' && m.proj === hubProj);
+      c.send({ type: 'gitStatus', proj: hubProj });
+      check('a new project can be put on GitHub', made.ok && !made.warning && (await hubSt).remote === 'origin' && existsSync(join(process.env.FAKE_GH_DIR!, 'hub.git')), made);
+      did = await gitOp({ op: 'publish', name: 'fresh', private: true }, c.projects.find((p) => p.root === fresh)!.id);
+      check('an existing project can be put on GitHub', did.ok && /github\.com\/tester\/fresh/.test(did.url ?? ''), did);
+      did = await gitOp({ op: 'publish', name: 'fresh', private: true }, c.projects.find((p) => p.root === fresh)!.id);
+      check('a repository is not published twice', !did.ok && /already connected/.test(did.error ?? ''), did);
+      // First commit in the new project, pushed, then cloned as another project.
+      writeFileSync(join(hub, 'readme.md'), '# hub');
+      for (const [k, v] of [['user.name', 't'], ['user.email', 't@example.invalid'], ['commit.gpgsign', 'false']]) execFileSync('git', ['config', k, v], { cwd: hub });
+      did = await gitOp({ op: 'commit', message: 'first', push: true }, hubProj);
+      hubSt = c.wait<Status>((m) => m.type === 'gitStatus' && m.proj === hubProj);
+      c.send({ type: 'gitStatus', proj: hubProj });
+      check('the first commit is pushed to the new repository', did.ok && !did.error && !!(await hubSt).upstream, did);
+      mkdirSync(join(dataDir, 'made', 'copies'));
+      made = await make({ name: 'copy', root: join(dataDir, 'made', 'copies'), make: 'clone', repo: 'tester/hub' });
+      check('a repository is cloned into a new project', made.ok && existsSync(join(dataDir, 'made', 'copies', 'hub', 'readme.md')), made);
+
+      // ---- Issues ----
+      let ans = await gh({ q: 'issueCreate', title: 'The title is wrong', body: 'It says **demo**.' }, hubProj);
+      check('an issue is created', ans.ok && ans.issue?.number === 1 && ans.issue.open && ans.issue.body.includes('demo') && ans.issue.labels[0]?.name === 'bug', ans);
+      await gh({ q: 'issueCreate', title: 'Another', body: '' }, hubProj);
+      ans = await gh({ q: 'issues', open: true }, hubProj);
+      check('open issues are listed', ans.ok && ans.issues?.length === 2 && ans.issues.every((i) => i.author === 'tester' && i.updated > 0), ans);
+      ans = await gh({ q: 'issueComment', number: 1, body: 'On it.' }, hubProj);
+      check('a comment is added to an issue', ans.ok && ans.issue?.comments.length === 1 && ans.issue.comments[0].body === 'On it.', ans);
+      ans = await gh({ q: 'issueState', number: 1, open: false }, hubProj);
+      const closedList = await gh({ q: 'issues', open: false }, hubProj);
+      check('an issue is closed', ans.ok && ans.issue?.open === false && closedList.issues?.length === 1, [ans, closedList]);
+      ans = await gh({ q: 'issue', number: 99 }, hubProj);
+      check('an issue that does not exist is reported', !ans.ok && !!ans.error, ans);
+
+      // ---- Pull requests ----
+      ans = await gh({ q: 'pullCreate' }, hubProj);
+      check('a pull request is not opened from the default branch', !ans.ok && /Make a branch/.test(ans.error ?? ''), ans);
+      await gitOp({ op: 'branch', name: 'work' }, hubProj);
+      writeFileSync(join(hub, 'readme.md'), '# hub\nmore');
+      await gitOp({ op: 'commit', message: 'say more' }, hubProj);
+      ans = await gh({ q: 'pull' }, hubProj);
+      check('a branch starts without a pull request', ans.ok && ans.pull === null, ans);
+      ans = await gh({ q: 'pullCreate' }, hubProj);
+      check('a pull request is opened, after pushing the branch', ans.ok && ans.pull?.number === 7 && ans.pull.title === 'say more' && ans.pull.checks === 'passing' && /pull\/7/.test(ans.url ?? ''), ans);
+      ans = await gh({ q: 'pulls', open: true }, hubProj);
+      check('open pull requests are listed', ans.ok && ans.pulls?.length === 1 && ans.pulls[0].head === 'work' && ans.pulls[0].author === 'tester', ans);
+      ans = await gh({ q: 'pullView', number: 7 }, hubProj);
+      check('a pull request shows its reviews and the comments on lines', ans.ok && ans.pullDetail?.reviews.length === 1 && ans.pullDetail.reviews[0].state === 'changes_requested' && ans.pullDetail.lineComments[0]?.path === 'readme.md' && ans.pullDetail.mergeable === 'yes' && ans.pullDetail.decision === 'changes_requested', ans);
+      ans = await gh({ q: 'pullDiff', number: 7 }, hubProj);
+      check('a pull request shows what it changes', ans.ok && /^\+more$/m.test(ans.diff ?? ''), ans);
+      ans = await gh({ q: 'pullComment', number: 7, body: 'Renamed.' }, hubProj);
+      check('a comment is added to a pull request', ans.ok && ans.pullDetail?.comments[0]?.body === 'Renamed.', ans);
+      ans = await gh({ q: 'pullMerge', number: 7, how: 'squash' }, hubProj);
+      const closedPulls = await gh({ q: 'pulls', open: false }, hubProj);
+      check('a pull request is merged', ans.ok && ans.pullDetail?.state === 'merged' && closedPulls.pulls?.length === 1, [ans, closedPulls]);
+      ans = await gh({ q: 'pullMerge', number: 7, how: 'squash' }, hubProj);
+      check('merging it twice is reported', !ans.ok && !!ans.error, ans);
+      await gitOp({ op: 'switch', name: 'main' }, hubProj);
+      await gitOp({ op: 'branch', name: 'issue-1-say-even-more' }, hubProj);
+      writeFileSync(join(hub, 'readme.md'), '# hub\nmore\nand more');
+      await gitOp({ op: 'commit', message: 'say even more' }, hubProj);
+      ans = await gh({ q: 'pullCreate' }, hubProj);
+      const ghState = join(process.env.FAKE_GH_DIR!, 'state.json');
+      const onHub = JSON.parse(readFileSync(ghState, 'utf8')) as { pull: { body: string; statusCheckRollup: unknown[] } };
+      check("a pull request from an issue's branch says which issue it closes", ans.ok && onHub.pull.body === 'Closes #1', [ans, onHub.pull.body]);
+      check('a pull request says when someone else reviewed it', (ans.pull?.reviewed ?? 0) > 0 && ans.pull?.decision === 'changes_requested', ans.pull);
+      ans = await gh({ q: 'pullLog', number: 7 }, hubProj);
+      check('there is no failing log while the checks pass', !ans.ok && /No check/.test(ans.error ?? ''), ans);
+      onHub.pull.statusCheckRollup = [
+        { name: 'test', workflowName: 'CI', status: 'COMPLETED', conclusion: 'FAILURE', detailsUrl: 'https://github.com/tester/repo/actions/runs/55/job/9' },
+        { name: 'lint', workflowName: 'CI', status: 'IN_PROGRESS' },
+      ];
+      writeFileSync(ghState, JSON.stringify(onHub));
+      ans = await gh({ q: 'pullView', number: 7 }, hubProj);
+      const runs = ans.pullDetail?.checkRuns ?? [];
+      check('a pull request lists its checks', ans.pullDetail?.checks === 'failing' && runs.length === 2 && runs[0].name === 'CI / test' && runs[0].state === 'failing' && runs[0].run === '55' && runs[1].state === 'pending', runs);
+      ans = await gh({ q: 'pullLog', number: 7 }, hubProj);
+      check('and what the failing ones printed', ans.ok && /boom in run 55/.test(ans.log ?? ''), ans);
+      for (const p of c.projects.filter((x) => x.root.startsWith(join(dataDir, 'made')))) c.send({ type: 'deleteProject', proj: p.id });
+    } else {
+      c.send({ type: 'deleteProject', proj: c.projects.find((p) => p.root === fresh)!.id });
+    }
+    await c.wait((m) => m.type === 'projects' && m.projects.length === before + 1);
+    for (const f of ['theirs.txt', 'mine.txt', 'junk.txt']) rmSync(join(filesDir, f), { force: true });
+    writeFileSync(join(filesDir, 'b.txt'), 'forced');
+
     const bad = c.wait<Extract<ServerMsg, { type: 'error' }>>((m) => m.type === 'error');
     c.send({ type: 'createTab', proj: repo, cwd: join(filesDir, 'nowhere') });
     check('a tab is not opened in a folder that does not exist', /not a directory/.test((await bad).message));
@@ -740,6 +1050,29 @@ async function main(): Promise<void> {
   c.send({ type: 'closeTab', proj, tab: shown.tab });
   await c.wait((m) => m.type === 'projects' && m.projects[0].tabs.length === 2);
   rmSync(filesDir, { recursive: true, force: true });
+
+  // ---- a command clicked in another tab lands in a shell tab's command line ----
+  {
+    type Draft = Extract<ServerMsg, { type: 'shellDraft' }>;
+    const before = c.projects[0].tabs;
+    const shells = before.filter((t) => t.type === 'shell');
+    const from = shells[shells.length - 1];
+    const draft = c.wait<Draft>((m) => m.type === 'shellDraft');
+    c.send({ type: 'shellReveal', proj, text: 'npm run build', from: from.id });
+    const d = await draft;
+    const want = shells.find((t) => !t.busy && t.cwd === from.cwd);
+    check('a clicked command goes to a free shell tab in the same folder', d.text === 'npm run build' && d.tab === want?.id && c.projects[0].tabs.length === before.length, [d.tab, shells.map((t) => [t.id, t.cwd, t.busy])]);
+    // While every shell is running something, the command gets a shell tab of its own.
+    for (const t of shells) c.send({ type: 'run', proj, tab: t.id, text: isPowerShell ? 'Start-Sleep 3' : 'sleep 3' });
+    await c.wait((m) => m.type === 'projects' && m.projects[0].tabs.filter((t) => t.type === 'shell').every((t) => t.busy));
+    const second = c.wait<Draft>((m) => m.type === 'shellDraft');
+    c.send({ type: 'shellReveal', proj, text: 'git status' });
+    const d2 = await second;
+    const fresh = c.projects[0].tabs.find((t) => t.id === d2.tab);
+    check('busy shells are left alone and a new shell tab is made', !shells.some((t) => t.id === d2.tab) && fresh?.type === 'shell' && c.projects[0].tabs.length === before.length + 1, c.projects[0].tabs.map((t) => t.type));
+    c.send({ type: 'closeTab', proj, tab: d2.tab });
+    await c.wait((m) => m.type === 'projects' && m.projects[0].tabs.length === before.length && m.projects[0].tabs.every((t) => !t.busy), 15_000);
+  }
 
   // ---- Browser tab: a page on the server, streamed and driven ----
   {
@@ -776,6 +1109,12 @@ async function main(): Promise<void> {
     check('it opens a local address typed without http', (await arrived).state?.title === 'lightshell');
     await c.wait((m) => m.type === 'projects' && m.projects[0]?.tabs[2]?.url === own, 3000).catch(() => undefined);
     check('the tab remembers its address', c.projects[0].tabs[2].url === own, c.projects[0].tabs[2]);
+    // A web address clicked in another tab opens in the Browser tab that is already there.
+    const clicked = `http://127.0.0.1:${port}/?clicked`;
+    const shown = c.wait<Extract<ServerMsg, { type: 'tabRevealed' }>>((m) => m.type === 'tabRevealed');
+    const landed = c.wait<StateMsg>((m) => m.type === 'browserState' && m.state?.url === clicked, 30_000);
+    c.send({ type: 'browserReveal', proj, url: clicked });
+    check('a clicked web address opens in the Browser tab', (await shown).tab === btab && (await landed).tab === btab && c.projects[0].tabs.filter((t) => t.type === 'browser').length === 1);
     // Type into the sign-in box and submit: the page then shows the server's refusal.
     await new Promise((r) => setTimeout(r, 800));
     for (const key of ['n', 'o', 'p', 'e', 'Enter']) {
@@ -784,6 +1123,10 @@ async function main(): Promise<void> {
     }
     const changed = await c.wait((m) => m.type === 'browserFrame', 10_000).then(() => true, () => false);
     check('typing into the page changes it', changed);
+    const shot = c.wait<Extract<ServerMsg, { type: 'browserShot' }>>((m) => m.type === 'browserShot' && m.id === 9001, 20_000);
+    c.send({ type: 'browserShot', proj, tab: btab, id: 9001 });
+    const pic = await shot;
+    check('a picture of the page is taken for another tab, with its address', pic.ok && !!pic.url?.startsWith(own) && Buffer.from(pic.image?.data ?? '', 'base64').subarray(0, 2).toString('hex') === 'ffd8' && typeof pic.console === 'string', { ...pic, image: undefined });
     const refusedNav = c.wait<Extract<ServerMsg, { type: 'error' }>>((m) => m.type === 'error');
     c.send({ type: 'browserNav', proj, tab: btab, url: 'file:///etc/passwd' });
     check('only http and https addresses are opened', /only http/.test((await refusedNav).message));

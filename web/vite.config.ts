@@ -2,12 +2,12 @@ import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
 
 // In development the client runs on Vite's port and proxies the WebSocket
-// to a lightshell server on its default port.
+// to a lightshell server on its default port, or the one named in LIGHTSHELL_PORT.
 export default defineConfig({
   plugins: [react()],
   server: {
     proxy: {
-      '/ws': { target: 'ws://127.0.0.1:7433', ws: true },
+      '/ws': { target: `ws://127.0.0.1:${process.env.LIGHTSHELL_PORT ?? 7433}`, ws: true },
     },
   },
 });

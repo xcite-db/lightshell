@@ -12,6 +12,8 @@ import type {
   ClaudeQuota,
   ClaudeTask,
   ClientMsg,
+  GhAsk,
+  GitAsk,
   Worktree,
   CommandRec,
   ProjectView,
@@ -63,6 +65,17 @@ export interface WorktreeState {
 }
 
 type FsListMsg = Extract<ServerMsg, { type: 'fsList' }>;
+export type GitDone = Extract<ServerMsg, { type: 'gitDone' }>;
+export type GhAnswer = Extract<ServerMsg, { type: 'ghAnswer' }>;
+export type GitBranchList = Extract<ServerMsg, { type: 'gitBranches' }>;
+export type GitLogMsg = Extract<ServerMsg, { type: 'gitLog' }>;
+export type GitShowMsg = Extract<ServerMsg, { type: 'gitShow' }>;
+export type GitRangeMsg = Extract<ServerMsg, { type: 'gitRange' }>;
+export type GitFilesMsg = Extract<ServerMsg, { type: 'gitFiles' }>;
+export type BrowserShotMsg = Extract<ServerMsg, { type: 'browserShot' }>;
+export type GitMessageMsg = Extract<ServerMsg, { type: 'gitMessage' }>;
+export type ProjectMade = Extract<ServerMsg, { type: 'projectMade' }>;
+export type GitStatusMsg = Extract<ServerMsg, { type: 'gitStatus' }>;
 export type { FileInfo };
 
 export interface BrowserTabState {
@@ -208,6 +221,9 @@ class Conn {
       this.files.clear();
       this.browsers.clear();
       this.worktreesAsked.clear();
+      // Whoever waits for an answer on this connection will not get one.
+      for (const [id, fn] of this.asks) fn({ id, ok: false, error: 'The connection was lost before the server answered.', list: [], commits: [], files: [] });
+      this.asks.clear();
       this.notify();
       const delay = Math.min(5000, 300 * 2 ** this.retry++);
       setTimeout(() => this.connect(), delay);
@@ -374,6 +390,117 @@ class Conn {
     return () => void this.taps.delete(fn);
   }
 
+  /** Questions waiting for the answer with their id. */
+  private asks = new Map<number, (m: { id: number; ok: boolean; error?: string; list: never[]; commits: never[]; files: never[] }) => void>();
+  private askId = 0;
+
+  private ask<T>(make: (id: number) => ClientMsg): Promise<T> {
+    const id = ++this.askId;
+    return new Promise((resolve) => {
+      if (this.ws?.readyState !== WebSocket.OPEN) return resolve({ id, ok: false, error: 'Not connected to the server.', list: [], commits: [], files: [] } as T);
+      this.asks.set(id, resolve as (m: unknown) => void);
+      this.send(make(id));
+    });
+  }
+
+  /** Does something to a checkout: a tab's, or without a tab the project's. */
+  gitOp(proj: string, tab: string | undefined, ask: GitAsk): Promise<GitDone> {
+    return this.ask((id) => ({ type: 'gitOp', proj, tab, id, ask }));
+  }
+
+  gitBranches(proj: string, tab: string | undefined): Promise<GitBranchList> {
+    return this.ask((id) => ({ type: 'gitBranches', proj, tab, id }));
+  }
+
+  /** A page of the current branch's commits, newest first. */
+  gitLog(proj: string, tab: string | undefined, skip?: number, path?: string): Promise<GitLogMsg> {
+    return this.ask((id) => ({ type: 'gitLog', proj, tab, id, skip, path }));
+  }
+
+  /** One commit, or a file's changes between two snapshots, or a file's uncommitted changes. */
+  gitShow(proj: string, tab: string | undefined, what: { hash: string } | { from: string; to: string; path: string } | { path: string }): Promise<GitShowMsg> {
+    return this.ask((id) => ({ type: 'gitShow', proj, tab, id, ...what }));
+  }
+
+  /** The files that differ between two snapshots of a checkout. */
+  gitRange(proj: string, tab: string | undefined, from: string, to: string): Promise<GitRangeMsg> {
+    return this.ask((id) => ({ type: 'gitRange', proj, tab, id, from, to }));
+  }
+
+  gitFiles(proj: string): Promise<GitFilesMsg> {
+    return this.ask((id) => ({ type: 'gitFiles', proj, id }));
+  }
+
+  browserShot(proj: string, tab: string): Promise<BrowserShotMsg> {
+    return this.ask((id) => ({ type: 'browserShot', proj, tab, id }));
+  }
+
+  /** The state of the checkout in each project's folder, kept current for the sidebar and the tab bar. */
+  repo = new Map<string, GitStatusMsg>();
+  private repoTimer = 0;
+  private pullTimer = 0;
+
+  /** Asks how every project's repository stands, without asking their remotes. */
+  private askRepos(): void {
+    for (const p of this.projects) this.send({ type: 'gitStatus', proj: p.id, quiet: true });
+  }
+
+  /** The signed-in GitHub login; undefined until asked, null when there is none. */
+  private ghLogin: string | null | undefined;
+  /** Open pull requests of the user as last seen, by project: number to what was seen. */
+  private pullsSeen = new Map<string, Map<number, { checks?: string; decision?: string; reviewed?: number }>>();
+
+  /**
+   * Looks at the user's open pull requests in projects that have an Issues tab, and marks that tab
+   * when a review arrived, checks finished, or one was merged or closed.
+   */
+  private async watchPulls(): Promise<void> {
+    if (this.status !== 'online') return;
+    for (const p of this.projects) {
+      const tab = p.tabs.find((t) => t.type === 'issues');
+      if (!tab || !this.repo.get(p.id)?.github) continue;
+      if (this.ghLogin === undefined) this.ghLogin = (await this.gh(undefined, undefined, { q: 'account' })).account?.login ?? null;
+      if (!this.ghLogin) return;
+      const r = await this.gh(p.id, undefined, { q: 'pulls', open: true });
+      if (!r.ok || !r.pulls) continue;
+      const now = new Map(r.pulls.filter((x) => x.author === this.ghLogin).map((x) => [x.number, { checks: x.checks, decision: x.decision, reviewed: x.reviewed }]));
+      const was = this.pullsSeen.get(p.id);
+      this.pullsSeen.set(p.id, now);
+      // The first look only records how things stand.
+      if (!was) continue;
+      const news: string[] = [];
+      for (const [n, a] of now) {
+        const b = was.get(n);
+        if (!b) continue;
+        if ((a.reviewed ?? 0) > (b.reviewed ?? 0)) news.push(`#${n} was reviewed`);
+        else if (a.decision !== b.decision && a.decision) news.push(`#${n}: ${a.decision.replaceAll('_', ' ')}`);
+        if (a.checks !== b.checks && a.checks && a.checks !== 'pending') news.push(`#${n}: checks ${a.checks === 'passing' ? 'pass' : 'fail'}`);
+      }
+      for (const n of was.keys()) if (!now.has(n)) news.push(`#${n} was merged or closed`);
+      if (news.length) {
+        this.attention(p.id, tab.id, 'Pull request news', news.join(', '));
+        this.pullNews.set(p.id, news);
+        this.notify();
+      }
+    }
+  }
+  /** What the last look at the pull requests found new, by project; shown in the Issues tab. */
+  pullNews = new Map<string, string[]>();
+
+  /** Asks Claude for a commit message for these files' changes, or for all of them. */
+  gitMessage(proj: string, tab: string | undefined, paths?: string[]): Promise<GitMessageMsg> {
+    return this.ask((id) => ({ type: 'gitMessage', proj, tab, id, paths }));
+  }
+
+  /** Asks GitHub something through the server's gh. */
+  gh(proj: string | undefined, tab: string | undefined, ask: GhAsk): Promise<GhAnswer> {
+    return this.ask((id) => ({ type: 'gh', proj, tab, id, ask }));
+  }
+
+  createProject(m: Omit<Extract<ClientMsg, { type: 'createProject' }>, 'type' | 'id'>): Promise<ProjectMade> {
+    return this.ask((id) => ({ type: 'createProject', id, ...m }));
+  }
+
   private completions = new Map<number, (m: Extract<ServerMsg, { type: 'completed' }>) => void>();
   private completionId = 0;
 
@@ -463,9 +590,31 @@ class Conn {
   private onMessage(m: ServerMsg): void {
     for (const fn of this.taps) fn(m);
     switch (m.type) {
-      case 'gitStatus':
+      case 'gitStatus': {
+        if (m.tab !== undefined) return;
+        const was = this.repo.get(m.proj);
+        this.repo.set(m.proj, m);
+        const sig = (s: GitStatusMsg | undefined) => (s ? [s.branch, s.head, s.files.length, s.ahead, s.behind, s.merging, s.error, s.github].join('|') : '');
+        if (sig(was) === sig(m)) return;
+        break;
+      }
       case 'gitDiff':
         return;
+      case 'gitRange':
+      case 'gitFiles':
+      case 'browserShot':
+      case 'gitDone':
+      case 'ghAnswer':
+      case 'gitBranches':
+      case 'gitLog':
+      case 'gitShow':
+      case 'gitMessage':
+      case 'projectMade': {
+        const fn = this.asks.get(m.id);
+        this.asks.delete(m.id);
+        fn?.(m as never);
+        return;
+      }
       case 'authOk':
         this.status = 'online';
         this.info = m.info;
@@ -496,9 +645,21 @@ class Conn {
       case 'lan':
         this.lan = { networks: m.networks, port: m.port };
         break;
-      case 'projects':
+      case 'projects': {
+        const first = !this.projects.length || !this.repoTimer;
+        const fresh = m.projects.some((p) => !this.projects.some((x) => x.id === p.id));
         this.projects = m.projects;
+        if (first || fresh) this.askRepos();
+        if (!this.repoTimer) {
+          this.repoTimer = window.setInterval(() => {
+            if (this.status === 'online' && !document.hidden) this.askRepos();
+          }, 20_000);
+          // Also while the window is not looked at: that is when news is worth a mark.
+          this.pullTimer = window.setInterval(() => void this.watchPulls(), 120_000);
+          window.setTimeout(() => void this.watchPulls(), 5000);
+        }
         break;
+      }
       case 'history': {
         const t = this.tab(m.proj, m.tab);
         const views = m.commands.map((c) => {
@@ -645,6 +806,8 @@ class Conn {
       case 'browserState':
         this.browsers.set(tabKey(m.proj, m.tab), { loaded: true, state: m.state, error: m.error });
         break;
+      case 'tabRevealed':
+      case 'shellDraft':
       case 'fsRevealed':
         this.revealed = { proj: m.proj, tab: m.tab };
         break;

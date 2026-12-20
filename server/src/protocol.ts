@@ -1,7 +1,7 @@
 // Wire protocol and record shapes shared by the server and the web client.
 // Everything travels as JSON over a single WebSocket, so a relay can carry it later.
 
-export type TabType = 'shell' | 'claude' | 'files' | 'browser' | 'changes';
+export type TabType = 'shell' | 'claude' | 'files' | 'browser' | 'changes' | 'issues';
 
 /** A file git reports as changed. */
 export interface GitFile {
@@ -11,6 +11,223 @@ export interface GitFile {
   /** For a rename, the old path. */
   from?: string;
 }
+
+/** What git says about one checkout: the answer to gitStatus. */
+export interface RepoStatus {
+  root?: string;
+  /** Short branch name; empty when no branch is checked out. */
+  branch?: string;
+  /** Short commit id, when no branch is checked out. */
+  head?: string;
+  /** The branch this one pushes to and pulls from, such as `origin/main`. */
+  upstream?: string;
+  /** The upstream was deleted on the remote. */
+  gone?: boolean;
+  ahead?: number;
+  behind?: number;
+  /** The repository has no commit yet. */
+  unborn?: boolean;
+  /** The remote that is pushed to; unset when the repository has none. */
+  remote?: string;
+  remoteUrl?: string;
+  /** `owner/name`, when the remote is on github.com. */
+  github?: string;
+  /** The branch work is merged into: the remote's default, else main or master. */
+  defaultBranch?: string;
+  /** A merge was started and is waiting for its conflicts to be settled. */
+  merging?: boolean;
+  /** How many sets of changes are put aside with Stash. */
+  stashes?: number;
+  /** When the remote was last asked for news by lightshell, in ms since 1970. */
+  fetched?: number;
+  /** Why the last such check failed. */
+  fetchError?: string;
+  files: GitFile[];
+  error?: string;
+  /** With `error`: the folder is not in a git repository at all. */
+  noRepo?: boolean;
+}
+
+export interface GitBranch {
+  name: string;
+  /** Set when the branch exists only on this remote; switching to it makes a local one. */
+  remote?: string;
+  current?: boolean;
+  upstream?: string;
+  gone?: boolean;
+  ahead?: number;
+  behind?: number;
+  /** When its last commit was made, in ms since 1970. */
+  date?: number;
+  subject?: string;
+  /** The other checkout it is checked out in; it cannot be switched to here. */
+  worktree?: string;
+  /** All its commits are in the default branch, so deleting it loses nothing. */
+  merged?: boolean;
+}
+
+/** One commit in a History list. */
+export interface GitCommit {
+  hash: string;
+  short: string;
+  subject: string;
+  author: string;
+  /** In ms since 1970. */
+  date: number;
+  /** Branches and tags that point at it. */
+  refs?: string[];
+  /** Not on the remote yet. */
+  unpushed?: boolean;
+}
+
+/** Something to do to a checkout. Each is one click in a Changes tab. */
+export type GitAsk =
+  | { op: 'init' }
+  | { op: 'fetch' }
+  /** `how` is needed only when both sides have new commits. */
+  | { op: 'pull'; how?: 'merge' | 'rebase' }
+  | { op: 'push' }
+  /** Commits `paths` (as git status names them), or every change when left out. */
+  | { op: 'commit'; message: string; paths?: string[]; push?: boolean }
+  /** Checks a branch out; with `remote`, a new local branch following that remote's. */
+  | { op: 'switch'; name: string; remote?: string }
+  /** Makes a branch at the current commit and checks it out. */
+  | { op: 'branch'; name: string }
+  /** Merges the current branch into the default branch. */
+  | { op: 'mergeToMain' }
+  /** Merges the default branch into the current one, to settle conflicts here. */
+  | { op: 'mergeFromMain' }
+  | { op: 'mergeAbort' }
+  /** Throws away the uncommitted changes to these files; a new file is deleted. */
+  | { op: 'discard'; paths: string[] }
+  /** Puts every uncommitted change aside, new files too, leaving the checkout clean. */
+  | { op: 'stash' }
+  /** Brings back what was put aside last. */
+  | { op: 'stashPop' }
+  /**
+   * Ends the work in a worktree: removes it, closes its tabs, deletes its branch here and on the remote,
+   * and pulls the default branch. Without `force`, only when the branch's commits are in the default branch.
+   */
+  | { op: 'finish'; force?: boolean }
+  /** Deletes a branch. Without `force`, only one whose commits are all elsewhere. `remote` deletes it there too. */
+  | { op: 'deleteBranch'; name: string; force?: boolean; remote?: boolean }
+  /** Makes a repository on GitHub for this one and pushes to it. `name` may be `owner/name`. */
+  | { op: 'publish'; name: string; private: boolean }
+  /** Connects the repository to one that exists already. */
+  | { op: 'remote'; url: string };
+
+export interface GhAccount {
+  /** Whether the `gh` program is on the server. */
+  installed: boolean;
+  /** The signed-in user; unset when gh is not signed in. */
+  login?: string;
+}
+
+export interface GhLabel {
+  name: string;
+  /** Six hex digits. */
+  color?: string;
+}
+
+export interface GhIssue {
+  number: number;
+  title: string;
+  open: boolean;
+  author: string;
+  labels: GhLabel[];
+  assignees: string[];
+  created: number;
+  updated: number;
+  url: string;
+}
+
+export interface GhComment {
+  author: string;
+  body: string;
+  created: number;
+}
+
+export interface GhIssueDetail extends GhIssue {
+  body: string;
+  comments: GhComment[];
+}
+
+export interface GhPull {
+  number: number;
+  title: string;
+  state: 'open' | 'closed' | 'merged';
+  draft: boolean;
+  url: string;
+  /** What the checks on its last commit say, when it has any. */
+  checks?: 'passing' | 'failing' | 'pending';
+  author?: string;
+  /** approved, changes_requested or review_required, when the repository asks for reviews. */
+  decision?: string;
+  /** When someone other than its author last reviewed it. */
+  reviewed?: number;
+  /** The branch it asks to merge, and the one it would go into. */
+  head?: string;
+  base?: string;
+  updated?: number;
+  labels?: GhLabel[];
+}
+
+export interface GhReview {
+  author: string;
+  /** approved, changes_requested, commented, dismissed or pending */
+  state: string;
+  body: string;
+  created: number;
+}
+
+/** A review comment on a line of the changes. */
+export interface GhLineComment {
+  author: string;
+  body: string;
+  path: string;
+  line?: number;
+  created: number;
+  /** The lines of the diff it is about. */
+  hunk?: string;
+}
+
+export interface GhPullDetail extends GhPull {
+  body: string;
+  created: number;
+  comments: GhComment[];
+  reviews: GhReview[];
+  lineComments: GhLineComment[];
+  /** Whether GitHub can merge it without conflicts. */
+  mergeable?: 'yes' | 'no' | 'unknown';
+  /** Each check on its last commit. `run` is the id of its GitHub Actions run, when it is one. */
+  checkRuns?: { name: string; state: 'passing' | 'failing' | 'pending'; url?: string; run?: string }[];
+  additions?: number;
+  deletions?: number;
+  files?: number;
+}
+
+/** A question for GitHub, asked through the server's `gh`. */
+export type GhAsk =
+  | { q: 'account' }
+  | { q: 'issues'; open: boolean; search?: string }
+  | { q: 'issue'; number: number }
+  | { q: 'issueCreate'; title: string; body: string }
+  | { q: 'issueComment'; number: number; body: string }
+  | { q: 'issueState'; number: number; open: boolean }
+  | { q: 'pulls'; open: boolean }
+  | { q: 'pullView'; number: number }
+  /** What the pull request changes, as a diff. */
+  | { q: 'pullDiff'; number: number }
+  | { q: 'pullComment'; number: number; body: string }
+  /** What the failing checks printed. */
+  | { q: 'pullLog'; number: number }
+  | { q: 'pullMerge'; number: number; how: 'merge' | 'squash' | 'rebase' }
+  /** Checks the pull request's branch out in the tab's checkout. */
+  | { q: 'pullCheckout'; number: number }
+  /** The pull request of the current branch. */
+  | { q: 'pull' }
+  /** Pushes the current branch and opens a pull request for it, titled from its commits. */
+  | { q: 'pullCreate'; draft?: boolean };
 
 /** What a Browser tab's page is showing. */
 export interface BrowserState {
@@ -41,6 +258,8 @@ export interface FsEntry {
   dir: boolean;
   size: number;
   mtime: number;
+  /** In a git repository: the file's status as in GitFile, or for a folder `M` when something inside changed. */
+  git?: string;
 }
 
 /** A git worktree of a project's repository: another checkout of it, on its own branch. */
@@ -242,6 +461,8 @@ export type ClaudeEventBody =
       cost: number;
       turns: number;
       errors?: string[];
+      /** What the turn changed in the checkout: two snapshots of it, and how many files differ. */
+      changed?: { root: string; from: string; to: string; files: number };
     }
   /** Something that happened to the conversation itself, such as being compacted or cleared. */
   | { k: 'note'; text: string }
@@ -285,7 +506,12 @@ export interface NetworkView {
 export type ClientMsg =
   /** The stored access token, or what the user typed in the sign-in box (password or token). */
   | { type: 'auth'; token?: string; password?: string }
-  | { type: 'createProject'; name: string; root?: string }
+  /**
+   * `root` is the project's folder. With `make: 'folder'` it is created (it must not exist, or be empty);
+   * with `make: 'clone'` it is the folder to clone `repo` into, under its own name. `git` starts a
+   * repository in a new folder, `github` also makes one on GitHub. With `id`, projectMade answers.
+   */
+  | { type: 'createProject'; name: string; root?: string; id?: number; make?: 'folder' | 'clone'; git?: boolean; github?: 'private' | 'public'; repo?: string }
   | { type: 'renameProject'; proj: string; name: string }
   | { type: 'deleteProject'; proj: string }
   /** `cwd`: the folder the tab starts in, such as a worktree; the project's folder when left out. */
@@ -360,14 +586,41 @@ export type ClientMsg =
    * then the folders named in `command` (so the names `ls some/dir` prints can be opened).
    */
   | { type: 'fsReveal'; proj: string; path: string; base?: string; from?: string; command?: string }
+  /** Opens a web address in the project's Browser tab, making one when there is none. */
+  | { type: 'browserReveal'; proj: string; url: string }
+  /** Puts a command in a shell tab's command line without running it. `from` is the tab it was clicked in. */
+  | { type: 'shellReveal'; proj: string; text: string; from?: string }
   /** Saves a text file. With `mtime`, only if the file still has that modification time. */
   | { type: 'fsWrite'; proj: string; tab: string; path: string; text: string; mtime?: number }
   /** `model: null` goes back to Claude Code's default. */
   | { type: 'claudeModel'; proj: string; tab: string; model: string | null }
   /** Files tabs: `path` is the folder for mkdir and create, the item for rename and delete; `name` the new name. */
   | { type: 'fsOp'; proj: string; tab: string; op: 'mkdir' | 'create' | 'rename' | 'delete'; path: string; name?: string }
-  | { type: 'gitStatus'; proj: string; tab: string }
+  /** Without a tab, the checkout in the project's folder. `quiet`: do not ask the remote for news on this account. */
+  | { type: 'gitStatus'; proj: string; tab?: string; quiet?: boolean }
   | { type: 'gitDiff'; proj: string; tab: string; path: string }
+  | { type: 'gitBranches'; proj: string; tab?: string; id: number }
+  /** The commits of the current branch, newest first; `skip` leaves out that many for the next page. */
+  /** `path`: only the commits that changed this file. */
+  | { type: 'gitLog'; proj: string; tab?: string; id: number; skip?: number; path?: string }
+  /**
+   * A difference to read. With `hash`, one commit: its message and what it changed. With `from` and
+   * `to` (snapshots of a Claude turn) and `path`, what changed in that file between them. With `path`
+   * alone, the file's uncommitted changes.
+   */
+  | { type: 'gitShow'; proj: string; tab?: string; id: number; hash?: string; from?: string; to?: string; path?: string }
+  /** The files that differ between two snapshots. */
+  | { type: 'gitRange'; proj: string; tab?: string; id: number; from: string; to: string }
+  /** The files of the project's repository, for finding one by name. */
+  | { type: 'gitFiles'; proj: string; id: number }
+  /** A picture of a Browser tab's page and what it wrote to its console. */
+  | { type: 'browserShot'; proj: string; tab: string; id: number }
+  /** Asks Claude to write a commit message for the changes in `paths`, or all of them. */
+  | { type: 'gitMessage'; proj: string; tab?: string; id: number; paths?: string[] }
+  /** Answered by gitDone, and by a fresh gitStatus. */
+  | { type: 'gitOp'; proj: string; tab?: string; id: number; ask: GitAsk }
+  /** Answered by ghAnswer. The account question needs no project. */
+  | { type: 'gh'; proj?: string; tab?: string; id: number; ask: GhAsk }
   /** Lists the folders inside a folder, for picking a project directory. No path means the home folder. */
   | { type: 'dirList'; id: number; path?: string }
   /** Sets or changes the password, or removes it with `password: null`. `current` is needed when one is set. */
@@ -399,7 +652,39 @@ export type ServerMsg =
   | { type: 'cmdStart'; proj: string; tab: string; cmd: CommandRec }
   | { type: 'output'; proj: string; tab: string; seq: number; data: string }
   | { type: 'cmdEnd'; proj: string; tab: string; cmd: CommandRec }
-  | { type: 'gitStatus'; proj: string; tab: string; root?: string; branch?: string; ahead?: number; behind?: number; files: GitFile[]; error?: string }
+  | ({ type: 'gitStatus'; proj: string; tab?: string } & RepoStatus)
+  | { type: 'gitBranches'; proj: string; id: number; list: GitBranch[]; error?: string }
+  /**
+   * How a gitOp went. `text` says what was done. `diverged`: a pull needs to be told how to join the
+   * two sides. `conflicts`: the files both sides changed. `url`: the repository or pull request made.
+   * `unmerged`: the branch was not deleted because it has commits that are nowhere else.
+   */
+  | { type: 'gitDone'; proj: string; tab?: string; id: number; op: GitAsk['op']; ok: boolean; text?: string; error?: string; diverged?: boolean; conflicts?: string[]; url?: string; unmerged?: boolean }
+  | {
+      type: 'ghAnswer';
+      id: number;
+      ok: boolean;
+      error?: string;
+      account?: GhAccount;
+      issues?: GhIssue[];
+      issue?: GhIssueDetail;
+      /** null: the branch has no pull request. */
+      pull?: GhPull | null;
+      pulls?: GhPull[];
+      pullDetail?: GhPullDetail;
+      diff?: string;
+      clipped?: boolean;
+      log?: string;
+      url?: string;
+    }
+  | { type: 'gitLog'; id: number; ok: boolean; commits: GitCommit[]; more: boolean; error?: string }
+  | { type: 'gitShow'; id: number; ok: boolean; body: string; diff: string; clipped: boolean; error?: string }
+  | { type: 'gitRange'; id: number; ok: boolean; files: GitFile[]; error?: string }
+  | { type: 'gitFiles'; id: number; ok: boolean; root?: string; files: string[]; truncated?: boolean; error?: string }
+  | { type: 'browserShot'; id: number; ok: boolean; image?: ImageData; console?: string; url?: string; title?: string; error?: string }
+  | { type: 'gitMessage'; id: number; ok: boolean; text?: string; error?: string }
+  /** Answer to a createProject that had an id. `warning`: the project was made, but not all that was asked. */
+  | { type: 'projectMade'; id: number; ok: boolean; proj?: string; error?: string; warning?: string }
   | { type: 'gitDiff'; proj: string; tab: string; path: string; diff: string; clipped: boolean; error?: string }
   | { type: 'completed'; proj: string; tab: string; id: number; from: number; to: number; items: { insert: string; label: string; dir?: boolean }[] }
   /** A full-screen program took over (`open`), drew something (`data`), or gave the screen back (`close`). Not stored. */
@@ -448,6 +733,8 @@ export type ServerMsg =
       entries: FsEntry[];
       /** True when the folder has more entries than were sent. */
       truncated: boolean;
+      /** The folder is in a git repository; its entries then say what changed. */
+      repo?: boolean;
       error?: string;
     }
   | {
@@ -463,6 +750,10 @@ export type ServerMsg =
   | { type: 'browserFrame'; proj: string; tab: string; data: string; width: number; height: number }
   /** Answers fsReveal: the Files tab that now shows the path. */
   | { type: 'fsRevealed'; proj: string; tab: string }
+  /** Answers browserReveal: the Browser tab that is opening the address. */
+  | { type: 'tabRevealed'; proj: string; tab: string }
+  /** Answers shellReveal: the shell tab to show, and what to put in its command line. */
+  | { type: 'shellDraft'; proj: string; tab: string; text: string }
   | {
       type: 'fsSaved';
       proj: string;
