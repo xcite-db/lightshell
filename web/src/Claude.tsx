@@ -1,5 +1,5 @@
 import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import type { ClaudeEvent, ClaudeMode, ClaudeTask, ImageData, ProjectView, QuotaWindow } from '../../server/src/protocol.ts';
+import type { ClaudeEvent, ClaudeTask, ImageData, ProjectView, QuotaWindow } from '../../server/src/protocol.ts';
 import { conn, useConn, type ClaudeTabState } from './conn.ts';
 import { hub } from './hub.ts';
 import { Markdown } from './markdown.tsx';
@@ -8,12 +8,8 @@ import { PathContext } from './paths.tsx';
 type TabView = ProjectView['tabs'][number];
 type ToolEvent = Extract<ClaudeEvent, { k: 'tool' }>;
 
-const MODES: { value: ClaudeMode; label: string; hint: string }[] = [
-  { value: 'default', label: 'Ask first', hint: 'Claude asks before it edits files or runs commands' },
-  { value: 'acceptEdits', label: 'Accept edits', hint: 'File edits are applied without asking; commands still ask' },
-  { value: 'plan', label: 'Plan only', hint: 'Claude investigates and proposes a plan without changing anything' },
-  { value: 'auto', label: 'Auto', hint: 'A safety check approves routine actions by itself; Claude asks only when the check cannot decide' },
-];
+/** What the agent of a tab is called. */
+const nameOf = (proj: string, tab: string): string => conn.agentOf(proj, tab).name;
 
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
 
@@ -136,7 +132,7 @@ const Questions = memo(function Questions({ e, proj, tab }: { e: ToolEvent; proj
 
   return (
     <div className={`tool questions${asking ? ' asking' : ''}${e.parent ? ' nested' : ''}`}>
-      <div className="q-title">{asking ? 'Claude needs your answer' : 'Claude asked'}</div>
+      <div className="q-title">{asking ? `${nameOf(proj, tab)} needs your answer` : `${nameOf(proj, tab)} asked`}</div>
       {qs.map((q, i) => (
         <fieldset key={i} className="q">
           <legend>
@@ -186,7 +182,7 @@ const Questions = memo(function Questions({ e, proj, tab }: { e: ToolEvent; proj
           <button className="primary" disabled={!ready} onClick={submit}>
             Send answers
           </button>
-          <button className="ghost bordered" onClick={skip} title="Tell Claude you would rather not answer">
+          <button className="ghost bordered" onClick={skip} title={`Tell ${nameOf(proj, tab)} you would rather not answer`}>
             Skip
           </button>
         </div>
@@ -284,7 +280,7 @@ const Tool = memo(function Tool({ e, proj, tab }: { e: ToolEvent; proj: string; 
       )}
       {asking && (
         <div className="ask" role="group" aria-label="Approval needed">
-          <span className="ask-text">{e.permTitle || `Claude wants to use ${toolLabel(e.name)}`}</span>
+          <span className="ask-text">{e.permTitle || `${nameOf(proj, tab)} wants to use ${toolLabel(e.name)}`}</span>
           <button className="primary" onClick={() => decide('allow')}>
             Allow
           </button>
@@ -482,10 +478,10 @@ const sideChoice = new Map<string, 'open' | Set<string>>();
 /** Tasks whose work is shown in the sidebar, by tab and task. */
 const openWork = new Set<string>();
 
-function taskStatus(t: ClaudeTask, child: boolean): string {
+function taskStatus(t: ClaudeTask, child: boolean, who: string): string {
   if (t.status !== 'running') return t.status;
   if (t.paused) return t.held ? 'paused' : 'pausing';
-  return t.background ? 'in the background' : child ? 'its agent is waiting' : 'Claude is waiting';
+  return t.background ? 'in the background' : child ? 'its agent is waiting' : `${who} is waiting`;
 }
 
 function TaskCard({ t, child, work, proj, tab, onShow }: { t: ClaudeTask; child: boolean; work: ClaudeEvent[]; proj: string; tab: string; onShow: (toolId: string) => void }) {
@@ -525,7 +521,7 @@ function TaskCard({ t, child, work, proj, tab, onShow }: { t: ClaudeTask; child:
           {live ? t.paused && t.held ? '‖' : <span className="spinner" /> : t.status === 'completed' ? '✓' : t.status === 'failed' ? '✕' : '■'}
         </span>
         <span className="badge">{t.kind === 'agent' ? t.agent || 'Agent' : t.kind === 'shell' ? 'Shell' : t.kind}</span>
-        <span className="task-state">{taskStatus(t, child)}</span>
+        <span className="task-state">{taskStatus(t, child, nameOf(proj, tab))}</span>
         <button className="x" onClick={remove} aria-label={`Delete this ${what}`} title={live ? 'Stop it and take it off this list' : 'Take it off this list'}>
           ×
         </button>
@@ -547,7 +543,7 @@ function TaskCard({ t, child, work, proj, tab, onShow }: { t: ClaudeTask; child:
           </button>
         )}
         {live && !t.background && t.tool && (
-          <button className="ghost bordered small" onClick={() => act('claudeTaskBackground')} title="Let Claude go on while this keeps running">
+          <button className="ghost bordered small" onClick={() => act('claudeTaskBackground')} title={`Let ${nameOf(proj, tab)} go on while this keeps running`}>
             Background
           </button>
         )}
@@ -711,7 +707,10 @@ export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; s
   const lastHeight = useRef(0);
   const firstSeq = useRef<number | undefined>(undefined);
   const busy = tab.busy;
-  const quota = useConn().quota;
+  const c = useConn();
+  const agent = c.agentOf(proj, tab.id);
+  const who = agent.name;
+  const quota = c.quotas.get(agent.id);
 
   const [atts, setAtts] = useState<Attachment[]>(() => draftImages.get(draftKey) ?? []);
   const picker = useRef<HTMLInputElement>(null);
@@ -728,6 +727,7 @@ export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; s
   const addFiles = async (files: Iterable<File>) => {
     const images = [...files].filter((f) => f.type.startsWith('image/'));
     if (!images.length) return;
+    if (!agent.images) return conn.fail(`${who} does not take pictures.`);
     const room = MAX_IMAGES - (draftImages.get(draftKey)?.length ?? 0);
     if (images.length > room) conn.fail(`A message can carry at most ${MAX_IMAGES} images.`);
     const added: Attachment[] = [];
@@ -869,7 +869,8 @@ export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; s
   );
   const background = state.tasks.filter((t) => t.status === 'running' && t.background).length;
 
-  const mode = tab.mode ?? 'default';
+  const modes = agent.modes;
+  const mode = modes.some((m) => m.id === tab.mode) ? tab.mode! : (modes[0]?.id ?? '');
   const openPath = useCallback(
     (path: string) => conn.send({ type: 'fsReveal', proj, path, base: tab.cwd, from: tab.id }),
     [proj, tab.id, tab.cwd],
@@ -895,8 +896,9 @@ export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; s
           )}
           {state.loaded && state.events.length === 0 && (
             <div className="hint">
-              Ask Claude to work on this project. It runs on the server, in <code>{tab.cwd}</code>, with the Claude Code
-              setup of that machine.
+              Ask {who} to work on this project. It runs on the server, in <code>{tab.cwd}</code>
+              {agent.id === 'claude' ? ', with the Claude Code setup of that machine' : ''}.
+              {agent.unavailable && <div className="q-note">{agent.unavailable}</div>}
             </div>
           )}
           <PathContext.Provider value={openPath}>
@@ -917,19 +919,19 @@ export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; s
           )}
           {busy && !state.live && (
             <div className="working">
-              <span className="spinner" /> Claude is working…
+              <span className="spinner" /> {who} is working…
             </div>
           )}
           {!busy && background > 0 && (
             <div className="working">
-              <span className="spinner" /> {background === 1 ? 'A background task is' : `${background} background tasks are`} still running. Claude
+              <span className="spinner" /> {background === 1 ? 'A background task is' : `${background} background tasks are`} still running. {who}
               reports back when {background === 1 ? 'it finishes' : 'they finish'}.
             </div>
           )}
           {state.queued.map((m) => (
             <div key={m.id} className="msg user queued">
               <div className="who">
-                Queued · sent when Claude finishes
+                Queued · sent when {who} finishes
                 <button
                   className="x"
                   aria-label="Remove queued message"
@@ -999,8 +1001,8 @@ export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; s
               ref={input}
               rows={1}
               value={text}
-              aria-label="Message to Claude"
-              placeholder={busy ? 'Queue a message for when Claude finishes · Esc stops it' : 'Message Claude, or type / for commands'}
+              aria-label={`Message to ${who}`}
+              placeholder={busy ? `Queue a message for when ${who} finishes · Esc stops it` : `Message ${who}${agent.commands ? ', or type / for commands' : ''}`}
               onChange={(e) => change(e.target.value)}
               onKeyDown={onKey}
               onPaste={(e) => {
@@ -1021,13 +1023,15 @@ export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; s
                 e.target.value = '';
               }}
             />
-            <button
-              className="ghost bordered attach"
-              onClick={() => picker.current?.click()}
-              title="Attach images. You can also paste or drop them here."
-            >
-              Image
-            </button>
+            {agent.images && (
+              <button
+                className="ghost bordered attach"
+                onClick={() => picker.current?.click()}
+                title="Attach images. You can also paste or drop them here."
+              >
+                Image
+              </button>
+            )}
             {busy && (
               <button className="stop" onClick={stop}>
                 Stop
@@ -1037,26 +1041,29 @@ export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; s
               className="primary send"
               onClick={send}
               disabled={!text.trim() && !atts.length}
-              title={busy ? 'Sent when Claude finishes the current turn' : undefined}
+              title={busy ? `Sent when ${who} finishes the current turn` : undefined}
             >
               {busy ? 'Queue' : 'Send'}
             </button>
           </div>
           <div className="controls">
-            <label>
-              Mode
-              <select
-                value={mode}
-                title={MODES.find((m) => m.value === mode)?.hint}
-                onChange={(e) => conn.send({ type: 'claudeMode', proj, tab: tab.id, mode: e.target.value as ClaudeMode })}
-              >
-                {MODES.map((m) => (
-                  <option key={m.value} value={m.value} title={m.hint}>
-                    {m.label}
-                  </option>
-                ))}
-              </select>
-            </label>
+            {modes.length > 0 && (
+              <label>
+                Mode
+                <select
+                  value={mode}
+                  title={modes.find((m) => m.id === mode)?.hint}
+                  onChange={(e) => conn.send({ type: 'claudeMode', proj, tab: tab.id, mode: e.target.value })}
+                >
+                  {modes.map((m) => (
+                    <option key={m.id} value={m.id} title={m.hint}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            {agent.models && (
             <label>
               Model
               <select
@@ -1073,6 +1080,7 @@ export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; s
                 ))}
               </select>
             </label>
+            )}
             {tab.model && <span className="model" title="The model the last reply came from">{tab.model}</span>}
             {tab.sessionId && <span title={`Session ${tab.sessionId}`}>resumable</span>}
             {state.tasks.length > 0 && (

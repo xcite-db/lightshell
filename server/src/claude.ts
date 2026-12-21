@@ -22,7 +22,9 @@ import {
   type SDKUserMessage,
   type SlashCommand,
 } from '@anthropic-ai/claude-agent-sdk';
-import type { ClaudeContext, ClaudeEventBody, ClaudeMode, ClaudeQuota, ClaudeTask, ImageData, ModelChoice, SlashCmd } from './protocol.js';
+import type { AgentCallbacks, AgentKind, AgentSession } from './agents.js';
+import { BROWSER_READ_ONLY, BROWSER_SERVER, browserTools } from './browsertools.js';
+import type { ClaudeMode, ClaudeTask, ImageData, SlashCmd } from './protocol.js';
 
 /** The tool Claude uses to ask the user multiple-choice questions. */
 const QUESTION_TOOL = 'AskUserQuestion';
@@ -91,47 +93,6 @@ class Inbox<T> implements AsyncIterable<T> {
   }
 }
 
-export interface PermissionAsk {
-  id: string;
-  tool: string;
-  input: unknown;
-  title?: string;
-  /** Whether "always allow" can be offered for this call. */
-  always: boolean;
-}
-
-export interface ClaudeCallbacks {
-  /** A new conversation entry. */
-  event(body: ClaudeEventBody): void;
-  /** A piece of the reply being written. */
-  delta(text: string): void;
-  toolResult(id: string, result: string, isError: boolean): void;
-  permission(ask: PermissionAsk): void;
-  permissionDone(id: string, decision: 'allow' | 'always' | 'deny' | 'expired', answers?: Record<string, string>): void;
-  started(info: { sessionId: string; model: string }): void;
-  /** The slash commands this session can run. */
-  commands(list: SlashCmd[]): void;
-  /** The models this session can be switched to. */
-  models(list: ModelChoice[]): void;
-  /** The current turn is over; the session is ready for the next message. */
-  idle(): void;
-  /** How full the context window is now. */
-  context(c: ClaudeContext): void;
-  /** What is used of the plan's limits; null when the account has none. */
-  quota(q: ClaudeQuota | null): void;
-  /** Claude started a turn by itself, for example to report what a background task found. */
-  woke(): void;
-  /** The subagents and background commands changed. */
-  tasks(list: ClaudeTask[]): void;
-  /**
-   * Claude moved its work into a worktree (its path) or back out of one (undefined).
-   * null: where Claude works is unchanged, but the repository's worktrees may have changed.
-   */
-  worktree(path: string | undefined | null): void;
-  /** The process is gone. `error` is set when it did not end on request. */
-  closed(error?: string): void;
-}
-
 interface Pending {
   tool: string;
   input: Record<string, unknown>;
@@ -167,7 +128,7 @@ function trimInput(input: unknown): unknown {
   return out;
 }
 
-export class ClaudeSession {
+export class ClaudeSession implements AgentSession {
   busy = false;
   private inbox = new Inbox<SDKUserMessage>();
   private q: Query;
@@ -192,7 +153,7 @@ export class ClaudeSession {
     cwd: string,
     resume: string | undefined,
     mode: ClaudeMode,
-    private cb: ClaudeCallbacks,
+    private cb: AgentCallbacks,
     /** Extra tools for this session, and the names among them that need no approval. */
     extra: { mcpServers?: Record<string, McpServerConfig>; allow?: Set<string>; model?: string } = {},
   ) {
@@ -300,8 +261,8 @@ export class ClaudeSession {
     if (!this.dead) await this.q.setModel(model);
   }
 
-  async setMode(mode: ClaudeMode): Promise<void> {
-    if (!this.dead) await this.q.setPermissionMode(mode).catch(() => undefined);
+  async setMode(mode: string): Promise<void> {
+    if (!this.dead) await this.q.setPermissionMode(mode as ClaudeMode).catch(() => undefined);
   }
 
   /** The plan's limits are read from Anthropic; one read serves every tab for this long. */
@@ -731,3 +692,41 @@ return [
       return `Claude reported an error: ${code}`;
   }
 }
+
+/** Claude Code, through Anthropic's Agent SDK. */
+export const claudeAgent: AgentKind = {
+  id: 'claude',
+  name: 'Claude',
+  glyph: '✳',
+  about: 'Ask Claude to work on the project',
+  images: true,
+  models: true,
+  commands: true,
+  modes: [
+    { id: 'default', label: 'Ask first', hint: 'Claude asks before it edits files or runs commands' },
+    { id: 'acceptEdits', label: 'Accept edits', hint: 'File edits are applied without asking; commands still ask' },
+    { id: 'plan', label: 'Plan only', hint: 'Claude investigates and proposes a plan without changing anything' },
+    { id: 'auto', label: 'Auto', hint: 'A safety check approves routine actions by itself; Claude asks only when the check cannot decide' },
+  ],
+  start: (opts, cb) =>
+    new ClaudeSession(opts.cwd, opts.resume, opts.mode as ClaudeMode, cb, {
+      mcpServers: { [BROWSER_SERVER]: browserTools(opts.browser) },
+      allow: BROWSER_READ_ONLY,
+      model: opts.model,
+    }),
+  async ask({ cwd, system, prompt, signal }) {
+    const stop = new AbortController();
+    signal.addEventListener('abort', () => stop.abort());
+    const q = query({
+      prompt,
+      options: { cwd, abortController: stop, systemPrompt: system, tools: [], maxTurns: 1, persistSession: false, settingSources: [], pathToClaudeCodeExecutable: findClaude() },
+    });
+    let text = '';
+    for await (const m of q) {
+      if (m.type !== 'result') continue;
+      if (m.subtype !== 'success') throw new Error('Claude did not answer.');
+      text = m.result;
+    }
+    return text;
+  },
+};

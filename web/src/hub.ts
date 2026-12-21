@@ -8,6 +8,8 @@ type TabView = ProjectView['tabs'][number];
 
 export interface NewTabOptions {
   title?: string;
+  /** Agent tabs: which agent; the server's default one when left out. */
+  agent?: string;
   /** Claude tabs: text to put in the message box, not sent until the user sends it. */
   draft?: string;
   /** Claude tabs: pictures to attach to that message. */
@@ -71,14 +73,16 @@ export const hub = {
   showTab: (_tab: string): void => undefined,
   /** A Claude tab that is in the middle of a turn in the checkout `cwd` is in. */
   workingClaude: (_cwd: string | undefined): TabView | undefined => undefined,
-  /** The Claude tabs in the checkout `cwd` is in. */
+  /** What the agent of an agent tab is called. */
+  agentName: (_tab: TabView): string => 'Claude',
+  /** The agent tabs in the checkout `cwd` is in. */
   claudeTabs: (_cwd: string | undefined): TabView[] => [],
 };
 
 /** Asks before something that changes files under a Claude that is working there. */
 export function mayDisturb(cwd: string | undefined, doing: string): boolean {
   const t = hub.workingClaude(cwd);
-  return !t || confirm(`Claude is in the middle of a turn in this checkout (tab “${t.title}”). ${doing} now changes files under it. Go on anyway?`);
+  return !t || confirm(`${hub.agentName(t)} is in the middle of a turn in this checkout (tab “${t.title}”). ${doing} now changes files under it. Go on anyway?`);
 }
 
 /** The issue a branch was made for, from a name like issue-12-fix-login; 0 when none. */

@@ -42,7 +42,7 @@ export function Palette({
 }: {
   projects: ProjectView[];
   project: ProjectView | undefined;
-  newTabs: { kind: TabType; label: string }[];
+  newTabs: { kind: TabType; label: string; agent?: string }[];
   onPickTab: (proj: string, tab: string) => void;
   onClose: () => void;
 }) {
@@ -77,7 +77,7 @@ export function Palette({
       for (const t of p.tabs) out.push({ kind: 'Tab', label: `${ICON(t.type)} ${t.title}`, sub: p.name, also: `${p.name} ${t.type}`, run: () => onPickTab(p.id, t.id) });
     }
     if (proj) {
-      for (const k of newTabs) out.push({ kind: 'New tab', label: `New ${k.label} tab`, run: () => hub.newTab(k.kind) });
+      for (const k of newTabs) out.push({ kind: 'New tab', label: `New ${k.label} tab`, run: () => hub.newTab(k.kind, undefined, { agent: k.agent }) });
       for (const i of issues) out.push({ kind: 'Issue', label: `#${i.number} ${i.title}`, sub: i.author, run: () => hub.openIssues({ issue: i.number }) });
       for (const b of branches) {
         if (b.current || b.worktree) continue;

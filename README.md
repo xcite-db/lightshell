@@ -82,6 +82,8 @@ Options (flags or environment variables):
 | | `LIGHTSHELL_SHELL` | bash; on Windows Git Bash, else PowerShell |
 | | `LIGHTSHELL_CLAUDE` | `claude` found on `PATH`, else the copy bundled with the Agent SDK |
 | | `LIGHTSHELL_TOOLS` | `~/.lightshell/tools`, where `install.sh` puts programs |
+| | `LIGHTSHELL_CODEX` | `codex` found on `PATH`; for [Codex tabs](#codex-tabs) |
+| | `LIGHTSHELL_AGENTS` | none; files of [other agents](#other-agents) to offer beside Claude |
 
 ### Using it from another computer
 
@@ -457,6 +459,74 @@ Whichever you use:
   hosted service on a subscription. Sharing an account breaks Anthropic's terms.
 - Plan limits assume ordinary use by one person.
 
+### Codex tabs
+
+**+ → Codex** opens a tab that talks to Codex, OpenAI's coding agent.
+lightshell does not bundle it (the program is several hundred megabytes):
+it uses the `codex` installed on the server, with the sign-in that has.
+
+```
+npm install -g @openai/codex
+codex login
+```
+
+Until then the menu entry says "Not installed on this server". Set
+`LIGHTSHELL_CODEX` to use a `codex` that is not on `PATH`. As with Claude,
+lightshell never sees the sign-in, and OpenAI's terms apply to its use.
+
+Each turn runs `codex exec`, the way OpenAI's own SDK drives it, and the
+conversation is a Codex thread that the next turn, or the next start of
+the server, takes up again. Replies, reasoning, commands with their output,
+file changes, web searches and its to-do list show as in a Claude tab;
+pictures can be attached; **Stop**, queued messages, **Review** of what a
+turn changed and requests from other tabs work the same.
+
+What is different:
+
+- **No approval buttons.** Run this way Codex cannot stop and ask, so what
+  it may do is chosen up front, in **Mode**: *Edit the project* (it changes
+  files in the project folder and runs commands there, inside Codex's own
+  sandbox, without network), *Edit, with network*, or *Read only*. A mode
+  without the sandbox is not offered.
+- A reply usually appears when it is complete, not word by word.
+- No model picker (Codex uses the model of its own configuration), no
+  slash commands, no usage meters, no subagents sidebar, and it cannot
+  drive the Browser tab.
+- Commit messages are still written by Claude.
+
+### Other agents
+
+A Claude tab is an *agent tab* that happens to run Claude: lightshell itself
+knows nothing about how Claude works. Each agent is one module that says
+what the agent is called and can do, and opens a session for a tab; the
+session takes messages and reports back in lightshell's terms (text, tool
+calls, approval requests, the end of a turn). Everything else is shared:
+the conversation and its history, queued messages, **Review** of what a
+turn changed, requests handed over from other tabs, the tab bar.
+
+Two agents come with lightshell: Claude, and [Codex](#codex-tabs). To add
+another:
+
+1. Copy `server/test/echo-agent.ts`, a complete agent of about 80 lines
+   that answers by repeating the message, and read `server/src/agents.ts`,
+   which describes every part. Only `send`, `interrupt` and `close` must be
+   written. Modes, models, pictures, approvals, subagents, usage meters and
+   single questions (used for commit messages) are optional, and the tab
+   shows only what the agent has.
+2. Name the file in `LIGHTSHELL_AGENTS` (several are separated like `PATH`
+   entries), or register it beside Claude in `server/src/agents.ts`.
+
+The agent then has its own entry under **+**, and its tabs their own icon,
+name and modes. Tabs remember their agent; one whose agent the server no
+longer has can still be read, but not carried on. For history's sake agent
+tabs have the type `claude` and their messages are named `claude…` in the
+protocol, whichever agent they run.
+
+Not shared yet: buttons in other tabs still say "Claude" and open a tab of
+the first agent when no agent tab is open in the checkout, and driving the
+Browser tab is wired up for Claude only (an agent is handed the page, and
+has to offer it to its program itself).
+
 ## Files tabs
 
 A Files tab lists a folder on the server and previews the file you choose:
@@ -558,7 +628,10 @@ npm run test:claude -w server   # live Claude tab test; uses the signed-in accou
 - `server/src/store.ts`: storage interface and its LMDB implementation (tables and key layout are described at the top)
 - `server/src/shell.ts`: one PTY shell per tab, cut into command blocks by shell-integration markers
 - `server/src/tty.ts`: how the running command reads its keyboard (password, single keys), asked of the terminal
-- `server/src/claude.ts`: one agent session per Claude tab
+- `server/src/agents.ts`: what an agent is to lightshell, and the list of them
+- `server/src/claude.ts`: Claude as an agent, through the Agent SDK
+- `server/src/codex.ts`: Codex as an agent, through its command line tool
+- `server/test/echo-agent.ts`: a small agent, for the tests and to copy from
 - `server/src/complete.ts`: tab completion for shell tabs
 - `server/src/files.ts`: folder listings, file contents, file changes and uploads for Files tabs
 - `server/src/git.ts`: what Changes tabs show and do (status, differences, commit, branches, push, pull, merge), and worktrees

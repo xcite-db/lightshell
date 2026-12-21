@@ -1,6 +1,5 @@
 // Short pieces of text asked of Claude outside a conversation: a commit message for a set of changes.
-import { query } from '@anthropic-ai/claude-agent-sdk';
-import { findClaude } from './claude.js';
+import { askingAgent } from './agents.js';
 import type { ClaudeEvent } from './protocol.js';
 
 const SYSTEM =
@@ -65,35 +64,19 @@ export function withIssue(message: string, issue: number): string {
   return !issue || new RegExp(`#${issue}\\b`).test(message) ? message : `${message.trimEnd()}\n\nFixes #${issue}`;
 }
 
-/** Asks Claude for a commit message. It gets the changes, and the reasons known for them, as text and no tools. */
+/** Asks an agent for a commit message. It gets the changes, and the reasons known for them, as text and no tools. */
 export async function commitMessage(cwd: string, changes: string, why?: Why): Promise<string> {
+  const kind = askingAgent();
+  if (!kind?.ask) throw new Error('No agent on this server can write a message.');
   const stop = new AbortController();
   const timer = setTimeout(() => stop.abort(), 90_000);
   try {
-    const q = query({
-      prompt: commitPrompt(changes, why),
-      options: {
-        cwd,
-        abortController: stop,
-        systemPrompt: SYSTEM,
-        tools: [],
-        maxTurns: 1,
-        persistSession: false,
-        settingSources: [],
-        pathToClaudeCodeExecutable: findClaude(),
-      },
-    });
-    let text = '';
-    for await (const m of q) {
-      if (m.type !== 'result') continue;
-      if (m.subtype !== 'success') throw new Error('Claude did not write a message.');
-      text = m.result;
-    }
+    let text = await kind.ask({ cwd, system: SYSTEM, prompt: commitPrompt(changes, why), signal: stop.signal });
     text = text.trim().replace(/^```\w*\n?|\n?```$/g, '').trim();
-    if (!text) throw new Error('Claude did not write a message.');
+    if (!text) throw new Error(`${kind.name} did not write a message.`);
     return text;
   } catch (err) {
-    throw new Error(stop.signal.aborted ? 'Claude took too long to write a message.' : err instanceof Error ? err.message : String(err));
+    throw new Error(stop.signal.aborted ? `${kind.name} took too long to write a message.` : err instanceof Error ? err.message : String(err));
   } finally {
     clearTimeout(timer);
   }

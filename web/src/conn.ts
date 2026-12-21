@@ -19,8 +19,7 @@ import type {
   ProjectView,
   QueuedMsg,
   ServerInfo,
-  ServerMsg,
-} from '../../server/src/protocol.ts';
+  ServerMsg, AgentInfo } from '../../server/src/protocol.ts';
 import { AnsiScreen } from './ansi.ts';
 
 export interface CmdView {
@@ -125,7 +124,8 @@ class Conn {
   files = new Map<string, FilesTabState>();
   browsers = new Map<string, BrowserTabState>();
   /** What is used of the Claude plan's limits; they are the account's, shared by every tab. */
-  quota: ClaudeQuota | null = null;
+  /** By agent: what is used of the limits of the plan it runs on. */
+  quotas = new Map<string, ClaudeQuota>();
   /** Worktrees of each project's repository, once asked for. */
   worktrees = new Map<string, WorktreeState>();
   private worktreesAsked = new Set<string>();
@@ -299,6 +299,17 @@ class Conn {
     return () => {
       if (this.termListeners.get(k) === fn) this.termListeners.delete(k);
     };
+  }
+
+  private setQuota(agent: string, quota: ClaudeQuota | null): void {
+    if (quota) this.quotas.set(agent, quota);
+    else this.quotas.delete(agent);
+  }
+
+  /** The agent of an agent tab, as the server described it; a tab whose agent the server no longer has gets a stand-in with its name. */
+  agentOf(proj: string, tab: string): AgentInfo {
+    const id = this.projects.find((p) => p.id === proj)?.tabs.find((t) => t.id === tab)?.agent ?? 'claude';
+    return this.info?.agents?.find((a) => a.id === id) ?? { id, name: id === 'claude' ? 'Claude' : id, images: id === 'claude', models: id === 'claude', commands: id === 'claude', modes: [], unavailable: this.info ? 'This server does not have this agent now.' : undefined };
   }
 
   /** Hands output to the tab's terminal, or keeps it until the terminal is there. */
@@ -770,7 +781,7 @@ class Conn {
           t.models = m.models;
           t.tasks = m.tasks;
           t.context = m.context;
-          this.quota = m.quota ?? null;
+          this.setQuota(this.agentOf(m.proj, m.tab).id, m.quota ?? null);
           t.loaded = true;
         } else {
           t.events = [...m.events, ...t.events];
@@ -786,7 +797,7 @@ class Conn {
         break;
       }
       case 'claudeQuota':
-        this.quota = m.quota;
+        this.setQuota(m.agent, m.quota);
         break;
       case 'claudeTasks': {
         const t = this.claude.get(tabKey(m.proj, m.tab));

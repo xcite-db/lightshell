@@ -340,6 +340,34 @@ export interface ClaudeQuota {
 /** Permission modes a Claude tab can be put in. */
 export type ClaudeMode = 'default' | 'acceptEdits' | 'plan' | 'auto';
 
+/** How much an agent may do without asking; each agent has its own list. */
+export interface AgentMode {
+  id: string;
+  label: string;
+  hint: string;
+}
+
+/**
+ * A coding agent this server can run in an agent tab. Agent tabs have the type "claude" and their
+ * messages are named claude…, for history's sake, whichever agent they run.
+ */
+export interface AgentInfo {
+  id: string;
+  /** As shown to people: "Claude". */
+  name: string;
+  glyph?: string;
+  about?: string;
+  /** Pictures can be attached to a message. */
+  images: boolean;
+  /** Its sessions say which models can be picked, and which slash commands they run. */
+  models: boolean;
+  commands: boolean;
+  /** Empty when the agent has no modes to choose from. */
+  modes: AgentMode[];
+  /** Why it cannot be used on this server, when it cannot. */
+  unavailable?: string;
+}
+
 /** A model a Claude tab can be switched to. */
 export interface ModelChoice {
   value: string;
@@ -379,8 +407,10 @@ export interface TabMeta {
   created: number;
   /** Claude tabs: the agent session to resume, once one exists. */
   sessionId?: string;
-  /** Claude tabs: permission mode. */
-  mode?: ClaudeMode;
+  /** Agent tabs: which agent; unset means Claude. */
+  agent?: string;
+  /** Agent tabs: one of the agent's modes. */
+  mode?: string;
   /** Claude tabs: model reported by the last session start. */
   model?: string;
   /** Claude tabs: the model the user picked; unset means Claude Code's default. */
@@ -487,6 +517,8 @@ export interface ServerInfo {
   version: string;
   /** Whether a password is set, for the password dialog. */
   hasPassword: boolean;
+  /** The agents an agent tab can run, the default first. */
+  agents: AgentInfo[];
 }
 
 /** A network other computers could reach lightshell on: one this computer is on now, or one it remembers. */
@@ -520,7 +552,8 @@ export type ClientMsg =
   | { type: 'renameProject'; proj: string; name: string }
   | { type: 'deleteProject'; proj: string }
   /** `cwd`: the folder the tab starts in, such as a worktree; the project's folder when left out. */
-  | { type: 'createTab'; proj: string; title?: string; kind?: TabType; cwd?: string }
+  /** `agent`: for an agent tab (kind "claude"), which agent; the default one when left out. */
+  | { type: 'createTab'; proj: string; title?: string; kind?: TabType; cwd?: string; agent?: string }
   /** Puts the project's tabs in this order; tabs left out keep their place after the listed ones. */
   | { type: 'orderTabs'; proj: string; order: string[] }
   /** Asks for the worktrees of the project's repository. */
@@ -558,7 +591,7 @@ export type ClientMsg =
   | { type: 'claudeImage'; proj: string; tab: string; seq: number; n: number }
   | { type: 'claudeInterrupt'; proj: string; tab: string }
   | { type: 'claudePermission'; proj: string; tab: string; id: string; decision: 'allow' | 'always' | 'deny' }
-  | { type: 'claudeMode'; proj: string; tab: string; mode: ClaudeMode }
+  | { type: 'claudeMode'; proj: string; tab: string; mode: string }
   /** Lists a folder in a Files tab and makes it the tab's folder; without a path, the tab's current one. */
   | { type: 'fsList'; proj: string; tab: string; path?: string }
   /** Describes a file for preview and remembers it on the tab; null closes the preview. */
@@ -727,7 +760,8 @@ export type ServerMsg =
       quota?: ClaudeQuota;
     }
   | { type: 'claudeContext'; proj: string; tab: string; context: ClaudeContext }
-  | { type: 'claudeQuota'; quota: ClaudeQuota | null }
+  /** The limits of the plan an agent runs on; they are the account's, so every tab of that agent shares them. */
+  | { type: 'claudeQuota'; quota: ClaudeQuota | null; agent: string }
   | { type: 'claudeTasks'; proj: string; tab: string; tasks: ClaudeTask[] }
   /** The project's worktrees: the answer to worktrees, and sent to everyone when they change. `op` is set on the answer to an add or remove. */
   | { type: 'worktrees'; proj: string; list: Worktree[]; error?: string; op?: { ok: boolean; added?: string; error?: string; dirty?: boolean } }

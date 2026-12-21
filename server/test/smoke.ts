@@ -99,6 +99,13 @@ class Client {
     this.ws.send(JSON.stringify(m));
   }
 
+  /** Hands every message to `fn` until the returned function is called. */
+  tap(fn: (m: ServerMsg) => void): () => void {
+    const on = (raw: { toString(): string }) => fn(JSON.parse(raw.toString()) as ServerMsg);
+    this.ws.on('message', on);
+    return () => void this.ws.off('message', on);
+  }
+
   wait<T extends ServerMsg = ServerMsg>(test: (m: ServerMsg) => boolean, ms = 30_000): Promise<T> {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('timed out waiting for a server message')), ms);
@@ -150,6 +157,10 @@ async function main(): Promise<void> {
     process.env.FAKE_GH_DIR = join(dataDir, 'github');
   }
   process.env.LIGHTSHELL_NO_FETCH = '1';
+  // A second agent beside Claude, which answers by itself.
+  process.env.LIGHTSHELL_AGENTS = join(here, 'echo-agent.ts');
+  // Codex is played by a script that prints what the real one prints.
+  if (process.platform !== 'win32') process.env.LIGHTSHELL_CODEX = join(here, 'fake-codex.mjs');
   let server = await startServer();
   let c = new Client();
 
@@ -1266,6 +1277,136 @@ async function main(): Promise<void> {
   c.send({ type: 'openTab', proj, tab: ctab });
   check('a Claude tab opens with a command list', Array.isArray((await chist).commands));
   check('a Claude tab opens with its list of subagents and background commands', Array.isArray((await chist).tasks));
+
+  // ---- An agent other than Claude, added as a module ----
+  {
+    type Ev = Extract<ServerMsg, { type: 'claudeEvent' }>;
+    const hello = await signIn({ type: 'auth', token: server.token });
+    const agents = hello.type === 'authOk' ? hello.info.agents : [];
+    check('the server names its agents, Claude first', agents[0]?.id === 'claude' && agents.some((a) => a.id === 'echo' && a.name === 'Echo' && !a.images && a.modes.length === 2), agents);
+    const noAgent = c.wait<Extract<ServerMsg, { type: 'error' }>>((m) => m.type === 'error');
+    c.send({ type: 'createTab', proj, kind: 'claude', agent: 'nobody' });
+    check('a tab cannot be made for an agent the server does not have', /no agent called/.test((await noAgent).message));
+
+    const agentDir = mkdtempSync(join(tmpdir(), 'lightshell-agent-'));
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: agentDir });
+    writeFileSync(join(agentDir, 'a.txt'), 'one');
+    execFileSync('git', ['add', '-A'], { cwd: agentDir });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m', 'first'], { cwd: agentDir });
+    c.send({ type: 'createTab', proj, kind: 'claude', agent: 'echo', cwd: agentDir });
+    await c.wait((m) => m.type === 'projects' && m.projects[0].tabs.length === 4);
+    const et = c.projects[0].tabs[3];
+    check('an agent tab remembers its agent and is named after it', et.agent === 'echo' && et.title === 'echo 1', et);
+    const said = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === et.id && m.event.k === 'text');
+    const ended = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === et.id && m.event.k === 'result');
+    c.send({ type: 'claudeSend', proj, tab: et.id, text: 'hello there' });
+    const reply = (await said).event;
+    check('the agent answers in its first mode', reply.k === 'text' && reply.text === 'echo (plain): hello there', reply);
+    await ended;
+    check('the session is kept for the tab', !!c.projects[0].tabs[3].sessionId?.startsWith('echo-') && c.projects[0].tabs[3].model === 'echo-1', c.projects[0].tabs[3]);
+
+    const loud = c.wait((m) => m.type === 'projects' && m.projects[0]?.tabs[3]?.mode === 'loud', 3000).then(() => true, () => false);
+    c.send({ type: 'claudeMode', proj, tab: et.id, mode: 'loud' });
+    check('an agent has its own modes', await loud);
+    const notIts = c.wait<Extract<ServerMsg, { type: 'error' }>>((m) => m.type === 'error');
+    c.send({ type: 'claudeMode', proj, tab: et.id, mode: 'auto' });
+    check('a mode of another agent is refused', /unknown mode/.test((await notIts).message));
+    const noPics = c.wait<Extract<ServerMsg, { type: 'error' }>>((m) => m.type === 'error');
+    c.send({ type: 'claudeSend', proj, tab: et.id, text: 'look', images: [{ mime: 'image/png', data: 'AAAA' }] });
+    check('pictures are refused by an agent that takes none', /does not take pictures/.test((await noPics).message));
+
+    // A turn that changes files says so, whichever agent made it.
+    const wrote = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === et.id && m.event.k === 'result' && !!m.event.changed, 8000).then((m) => m.event, () => undefined);
+    c.send({ type: 'claudeSend', proj, tab: et.id, text: 'write echoed.txt' });
+    const wroteEnd = await wrote;
+    check('what a turn changed is noted for any agent', wroteEnd?.k === 'result' && wroteEnd.changed?.files === 1, wroteEnd);
+
+    // Messages sent meanwhile wait their turn; stopping ends the turn.
+    const stopped = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === et.id && m.event.k === 'result' && !m.event.ok);
+    const after = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === et.id && m.event.k === 'text' && m.event.text.endsWith('next'));
+    c.send({ type: 'claudeSend', proj, tab: et.id, text: 'slow one' });
+    await c.wait((m) => m.type === 'projects' && !!m.projects[0]?.tabs[3]?.busy);
+    c.send({ type: 'claudeSend', proj, tab: et.id, text: 'next' });
+    c.send({ type: 'claudeInterrupt', proj, tab: et.id });
+    await stopped;
+    const next = (await after).event;
+    check('a turn can be stopped, and the queued message follows in the new mode', next.k === 'text' && next.text === 'echo (loud): next', next);
+
+    const ehist = c.wait<Extract<ServerMsg, { type: 'claudeHistory' }>>((m) => m.type === 'claudeHistory' && m.tab === et.id);
+    c.send({ type: 'openTab', proj, tab: et.id });
+    const eh = await ehist;
+    check('its conversation is stored like any other', eh.events.filter((e) => e.k === 'user').length === 4 && eh.events.some((e) => e.k === 'tool' && e.result === 'written'), eh.events.map((e) => e.k));
+    check('it is not shown another agent\'s models or limits', eh.models.length === 0 && eh.quota === undefined, eh.models);
+    c.send({ type: 'closeTab', proj, tab: et.id });
+    await c.wait((m) => m.type === 'projects' && m.projects[0].tabs.length === 3);
+    rmSync(agentDir, { recursive: true, force: true });
+  }
+
+  // ---- Codex, through its command line tool ----
+  if (process.platform !== 'win32') {
+    type Ev = Extract<ServerMsg, { type: 'claudeEvent' }>;
+    const codexDir = mkdtempSync(join(tmpdir(), 'lightshell-codex-'));
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: codexDir });
+    writeFileSync(join(codexDir, 'a.txt'), 'one');
+    execFileSync('git', ['add', '-A'], { cwd: codexDir });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m', 'first'], { cwd: codexDir });
+    c.send({ type: 'createTab', proj, kind: 'claude', agent: 'codex', cwd: codexDir });
+    await c.wait((m) => m.type === 'projects' && m.projects[0].tabs.length === 4);
+    const xt = c.projects[0].tabs[3];
+    check('a Codex tab is named after it', xt.agent === 'codex' && xt.title === 'codex 1', xt);
+    const turn = async (text: string, images?: { mime: string; data: string }[]) => {
+      const seen: Ev['event'][] = [];
+      const off = c.tap((m) => {
+        if (m.type === 'claudeEvent' && m.tab === xt.id) seen.push(m.event);
+      });
+      const end = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === xt.id && m.event.k === 'result', 15_000);
+      c.send({ type: 'claudeSend', proj, tab: xt.id, text, images });
+      const result = (await end).event;
+      await new Promise((r) => setTimeout(r, 400));
+      off();
+      // The last word on each entry: tool entries are sent again when their result arrives.
+      const last = new Map<number, Ev['event']>();
+      for (const e of seen) last.set(e.seq, e);
+      return { result, events: [...last.values()] };
+    };
+    const textOf = (events: Ev['event'][]) => events.flatMap((e) => (e.k === 'text' ? [e.text] : [])).join('|');
+
+    const first = await turn('write made.txt');
+    const cmd = first.events.find((e) => e.k === 'tool' && e.name === 'Bash');
+    const wrote = first.events.find((e) => e.k === 'tool' && e.name === 'Write');
+    check('Codex answers, sandboxed to the project', textOf(first.events) === 'sandbox workspace-write; new; images 0; said: write made.txt', textOf(first.events));
+    check('its reasoning is kept', first.events.some((e) => e.k === 'thinking' && e.text === 'thinking it over'));
+    check('a command it ran is shown with its output', cmd?.k === 'tool' && (cmd.input as { command: string }).command === 'ls' && cmd.result === 'a.txt\n' && !cmd.isError, cmd);
+    check('a file it made is shown as a file', wrote?.k === 'tool' && (wrote.input as { file_path: string }).file_path === join(codexDir, 'made.txt') && wrote.result === 'created', wrote);
+    check('the turn ends well', first.result.k === 'result' && first.result.ok);
+    const thread = c.projects[0].tabs[3].sessionId;
+    check('its thread is kept for the tab', !!thread?.startsWith('thread-'), thread);
+
+    c.send({ type: 'claudeMode', proj, tab: xt.id, mode: 'network' });
+    await c.wait((m) => m.type === 'projects' && m.projects[0]?.tabs[3]?.mode === 'network');
+    const second = await turn('look', [{ mime: 'image/png', data: 'iVBORw0KGgo=' }]);
+    check('the next turn resumes the thread, in the new mode, with the picture', textOf(second.events) === `sandbox workspace-write+net; resumed ${thread}; images 1; said: look`, textOf(second.events));
+
+    const failed = await turn('fail now');
+    const why = failed.events.find((e) => e.k === 'error');
+    check('a failed turn says why, and how to sign in', failed.result.k === 'result' && !failed.result.ok && why?.k === 'error' && /401/.test(why.text) && /codex login/.test(why.text), why);
+    const crashed = await turn('crash now');
+    const broke = crashed.events.find((e) => e.k === 'error');
+    check('Codex going away mid-turn is reported', broke?.k === 'error' && /something broke inside/.test(broke.text), broke);
+
+    const stopped = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === xt.id && m.event.k === 'result', 15_000);
+    c.send({ type: 'claudeSend', proj, tab: xt.id, text: 'slow one' });
+    await c.wait((m) => m.type === 'projects' && !!m.projects[0]?.tabs[3]?.busy);
+    await new Promise((r) => setTimeout(r, 500));
+    c.send({ type: 'claudeInterrupt', proj, tab: xt.id });
+    const halt = (await stopped).event;
+    check('a Codex turn can be stopped', halt.k === 'result' && !halt.ok && halt.subtype === 'interrupted', halt);
+    const fine = await turn('still there');
+    check('and the conversation goes on after', /resumed .*said: still there/.test(textOf(fine.events)), textOf(fine.events));
+    c.send({ type: 'closeTab', proj, tab: xt.id });
+    await c.wait((m) => m.type === 'projects' && m.projects[0].tabs.length === 3);
+    rmSync(codexDir, { recursive: true, force: true });
+  }
 
   // ---- Tabs can be put in another order ----
   const ids = c.projects[0].tabs.map((t) => t.id);

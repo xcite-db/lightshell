@@ -1,0 +1,85 @@
+// A complete, small agent: it answers each message by repeating it. The smoke test runs it to
+// check that agent tabs do not depend on Claude, and it is the file to copy when adding a real
+// agent. See server/src/agents.ts for what each part means.
+//
+//   LIGHTSHELL_AGENTS=server/test/echo-agent.ts npm run dev -w server
+//
+// A real agent would start its program in `start`, pass each message on in `send`, and turn what
+// the program reports into the callbacks used below.
+
+import type { AgentCallbacks, AgentKind, AgentSession, AgentStart } from '../src/agents.js';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+class EchoSession implements AgentSession {
+  busy = false;
+  alive = true;
+  private timer: NodeJS.Timeout | undefined;
+  private turns = 0;
+
+  constructor(
+    private opts: AgentStart,
+    private cb: AgentCallbacks,
+  ) {
+    // What `resume` is given the next time this tab starts a session.
+    cb.started({ sessionId: opts.resume ?? `echo-${Date.now()}`, model: 'echo-1' });
+  }
+
+  send(text: string): void {
+    this.busy = true;
+    const began = Date.now();
+    const reply = `${this.opts.resume ? 'again' : 'echo'} (${this.opts.mode}): ${text}`;
+    this.cb.delta(reply.slice(0, 4));
+    // "slow …" leaves time to be interrupted.
+    this.timer = setTimeout(() => this.work(text, reply, began), text.startsWith('slow') ? 60_000 : 300);
+  }
+
+  private work(text: string, reply: string, began: number): void {
+    // "write NAME" changes a file, as an agent's tool would.
+    const file = /^write (\S+)/.exec(text)?.[1];
+    if (file) {
+      const id = `call-${++this.turns}`;
+      this.cb.event({ k: 'tool', id, name: 'Write', input: { file_path: file } });
+      writeFileSync(join(this.opts.cwd, file), `written by echo: ${text}\n`);
+      this.cb.toolResult(id, 'written', false);
+    }
+    this.finish(reply, began, true);
+  }
+
+  private finish(reply: string, began: number, ok: boolean): void {
+    clearTimeout(this.timer);
+    if (!this.busy) return;
+    if (ok) this.cb.event({ k: 'text', text: reply });
+    this.cb.event({ k: 'result', ok, subtype: ok ? 'success' : 'interrupted', ms: Date.now() - began, cost: 0, turns: 1 });
+    this.busy = false;
+    this.cb.idle();
+  }
+
+  async interrupt(): Promise<void> {
+    this.finish('', Date.now(), false);
+  }
+
+  async setMode(mode: string): Promise<void> {
+    this.opts = { ...this.opts, mode };
+  }
+
+  close(): void {
+    clearTimeout(this.timer);
+    this.alive = false;
+    this.cb.closed();
+  }
+}
+
+const agent: AgentKind = {
+  id: 'echo',
+  name: 'Echo',
+  glyph: '◌',
+  about: 'Repeats what you say; for trying things out',
+  modes: [
+    { id: 'plain', label: 'Plain', hint: 'Repeats the message' },
+    { id: 'loud', label: 'Loud', hint: 'Says so in its answer' },
+  ],
+  start: (opts, cb) => new EchoSession(opts, cb),
+};
+
+export default agent;

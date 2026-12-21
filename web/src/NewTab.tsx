@@ -1,9 +1,18 @@
 // The one button that opens a new tab: a menu of the kinds there are, in place of a button for each.
 
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
-import type { TabType } from '../../server/src/protocol.ts';
+import type { AgentInfo, TabType } from '../../server/src/protocol.ts';
 
-export const TAB_KINDS: { kind: TabType; label: string; glyph: string; about: string }[] = [
+/** A kind of tab that can be opened. `agent`: for an agent tab, which agent. */
+export interface TabKind {
+  kind: TabType;
+  label: string;
+  glyph: string;
+  about: string;
+  agent?: string;
+}
+
+export const TAB_KINDS: TabKind[] = [
   { kind: 'shell', label: 'Shell', glyph: '$', about: 'Run commands' },
   { kind: 'claude', label: 'Claude', glyph: '✳', about: 'Ask Claude to work on the project' },
   { kind: 'files', label: 'Files', glyph: '▤', about: 'Look through folders and edit files' },
@@ -12,9 +21,20 @@ export const TAB_KINDS: { kind: TabType; label: string; glyph: string; about: st
   { kind: 'issues', label: 'Issues', glyph: '◉', about: "The repository's issues on GitHub" },
 ];
 
-export const tabGlyph = (kind: TabType): string => TAB_KINDS.find((k) => k.kind === kind)?.glyph ?? '$';
+/** The kinds there are on a server: an entry for each agent it can run, where the list has the one for Claude. */
+export function tabKinds(agents: AgentInfo[] | undefined): TabKind[] {
+  if (!agents?.length) return TAB_KINDS;
+  // One that is not installed is listed too, saying so; picking it says how to install it.
+  return TAB_KINDS.flatMap((k) =>
+    k.kind !== 'claude'
+      ? [k]
+      : agents.map((a) => ({ kind: k.kind, label: a.name, glyph: a.glyph ?? k.glyph, about: a.unavailable ? 'Not installed on this server' : (a.about ?? `Ask ${a.name} to work on the project`), agent: a.id })),
+  );
+}
 
-export function NewTabMenu({ onNewTab }: { onNewTab: (kind: TabType) => void }) {
+export const tabGlyph = (kind: TabType, agent?: AgentInfo): string => (kind === 'claude' && agent?.glyph) || (TAB_KINDS.find((k) => k.kind === kind)?.glyph ?? '$');
+
+export function NewTabMenu({ kinds, onNewTab }: { kinds: TabKind[]; onNewTab: (kind: TabType, agent?: string) => void }) {
   const [open, setOpen] = useState(false);
   /** The menu hangs to the left of the button when it would not fit in the window to the right. */
   const [left, setLeft] = useState(false);
@@ -44,9 +64,9 @@ export function NewTabMenu({ onNewTab }: { onNewTab: (kind: TabType) => void }) 
 
   const items = () => [...(menu.current?.querySelectorAll<HTMLButtonElement>('[role=menuitem]') ?? [])];
   const close = () => setOpen(false);
-  const pick = (kind: TabType) => {
+  const pick = (k: TabKind) => {
     setOpen(false);
-    onNewTab(kind);
+    onNewTab(k.kind, k.agent);
   };
 
   const key = (e: KeyboardEvent) => {
@@ -66,9 +86,9 @@ export function NewTabMenu({ onNewTab }: { onNewTab: (kind: TabType) => void }) 
       setOpen(false);
       button.current?.focus();
     } else if (e.key === 'Tab') setOpen(false);
-    else if (!e.ctrlKey && !e.metaKey && !e.altKey && /^[1-9]$/.test(e.key) && TAB_KINDS[+e.key - 1]) {
+    else if (!e.ctrlKey && !e.metaKey && !e.altKey && /^[1-9]$/.test(e.key) && kinds[+e.key - 1]) {
       e.preventDefault();
-      pick(TAB_KINDS[+e.key - 1].kind);
+      pick(kinds[+e.key - 1]);
     }
   };
 
@@ -93,8 +113,8 @@ export function NewTabMenu({ onNewTab }: { onNewTab: (kind: TabType) => void }) 
       </button>
       {open && (
         <div className={`new-list${left ? ' left' : ''}`} role="menu" aria-label="New tab" ref={menu}>
-          {TAB_KINDS.map((k, i) => (
-            <button key={k.kind} type="button" role="menuitem" className="new-item" onClick={() => pick(k.kind)}>
+          {kinds.map((k, i) => (
+            <button key={k.kind + (k.agent ?? '')} type="button" role="menuitem" className="new-item" onClick={() => pick(k)}>
               <span className="new-glyph" aria-hidden="true">
                 {k.glyph}
               </span>
@@ -102,7 +122,7 @@ export function NewTabMenu({ onNewTab }: { onNewTab: (kind: TabType) => void }) 
                 <span className="new-label">{k.label}</span>
                 <span className="new-about">{k.about}</span>
               </span>
-              <kbd aria-hidden="true">{i + 1}</kbd>
+              {i < 9 && <kbd aria-hidden="true">{i + 1}</kbd>}
             </button>
           ))}
         </div>

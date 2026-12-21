@@ -4,8 +4,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import type { BrowserHost, BrowserPage, KeyInput, MouseInput } from './browser.js';
-import { BROWSER_READ_ONLY, BROWSER_SERVER, browserTools } from './browsertools.js';
-import { ClaudeSession } from './claude.js';
+import { agentKind, agentKinds, DEFAULT_AGENT, type AgentKind, type AgentSession } from './agents.js';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { describeFile, fileOp, listDir, resolvePath, writeText, type FileOp } from './files.js';
 import type {
@@ -157,7 +156,8 @@ export class Manager {
   private running = new Map<string, Running>();
   /** Tab records as last written; storage commits lag a few milliseconds behind. */
   private tabCache = new Map<string, TabMeta>();
-  private agents = new Map<string, ClaudeSession>();
+  /** Agent tabs: the session each one talks to, while there is one. */
+  private agents = new Map<string, AgentSession>();
   /** Claude tabs: text of the reply being written, per tab. */
   private live = new Map<string, string>();
   /** Claude tabs: stored tool events of the running session, by tool-call id. */
@@ -167,12 +167,12 @@ export class Manager {
   private queueId = 0;
   /** Claude tabs: slash commands each tab's session reported, and the latest list from any tab. */
   private commands = new Map<string, SlashCmd[]>();
-  private lastCommands: SlashCmd[];
-  private models: ModelChoice[];
+  /** By agent, as last reported and kept across restarts: commands, models, and what is used of the plan's limits. */
+  private lastCommands = new Map<string, SlashCmd[]>();
+  private models = new Map<string, ModelChoice[]>();
+  private quota = new Map<string, ClaudeQuota>();
   /** Claude tabs: how full each session's context was when last measured. */
   private contexts = new Map<string, ClaudeContext>();
-  /** What is used of the Claude plan's limits, as last read; kept across restarts. */
-  private quota: ClaudeQuota | undefined;
   /** Browser tabs: the clients each page is being streamed to. */
   private viewers = new Map<string, Set<Viewer>>();
   private stopping = false;
@@ -183,9 +183,12 @@ export class Manager {
     private broadcast: (msg: ServerMsg) => void,
     private browser: BrowserHost,
   ) {
-    this.lastCommands = store.getMeta<SlashCmd[]>('claudeCommands') ?? [];
-    this.models = store.getMeta<ModelChoice[]>('claudeModels') ?? [];
-    this.quota = store.getMeta<ClaudeQuota>('claudeQuota') ?? undefined;
+    for (const { id } of agentKinds()) {
+      this.lastCommands.set(id, store.getMeta<SlashCmd[]>(`${id}Commands`) ?? []);
+      this.models.set(id, store.getMeta<ModelChoice[]>(`${id}Models`) ?? []);
+      const quota = store.getMeta<ClaudeQuota>(`${id}Quota`);
+      if (quota) this.quota.set(id, quota);
+    }
     this.recover();
   }
 
@@ -227,7 +230,7 @@ export class Manager {
           ...p,
           tabs: ordered.map((t) => {
             const k = key(p.id, t.id);
-            const bg = t.type === 'claude' ? this.agents.get(k)?.taskList.filter((x) => x.status === 'running' && x.background).length : 0;
+            const bg = t.type === 'claude' ? this.agents.get(k)?.taskList?.filter((x) => x.status === 'running' && x.background).length : 0;
             return { ...t, busy: this.isBusy(k), ...(bg ? { bg } : {}) };
           }),
         };
@@ -296,20 +299,25 @@ export class Manager {
     this.announce();
   }
 
-  async createTab(proj: string, title?: string, kind: TabType = 'shell', cwd?: string): Promise<TabMeta> {
+  async createTab(proj: string, title?: string, kind: TabType = 'shell', cwd?: string, agent?: string): Promise<TabMeta> {
     if (!['shell', 'claude', 'files', 'browser', 'changes', 'issues'].includes(kind)) throw new Error('unknown tab type');
+    const ai = kind === 'claude' ? agentKind(agent) : undefined;
+    if (kind === 'claude' && !ai) throw new Error(`this server has no agent called "${agent}"`);
+    const why = ai?.unavailable?.();
+    if (why) throw new Error(why);
     const p = this.project(proj);
     if (cwd !== undefined) {
       cwd = resolve(String(cwd));
       if (!existsSync(cwd) || !statSync(cwd).isDirectory()) throw new Error(`not a directory on the server: ${cwd}`);
     }
-    const count = this.store.listTabs(proj).filter((x) => x.type === kind).length;
+    const count = this.store.listTabs(proj).filter((x) => x.type === kind && (!ai || (x.agent ?? DEFAULT_AGENT) === ai.id)).length;
     const t: TabMeta = {
       id: newId(),
       proj,
       type: kind,
-      title: title?.trim() || `${kind} ${count + 1}`,
+      title: title?.trim() || `${ai ? ai.name.toLowerCase() : kind} ${count + 1}`,
       cwd: cwd ?? p.root,
+      ...(ai && ai.id !== DEFAULT_AGENT ? { agent: ai.id } : {}),
       nextSeq: 1,
       created: Date.now(),
     };
@@ -1258,7 +1266,7 @@ export class Manager {
   // ---------- Claude tabs ----------
 
   async claudeSend(proj: string, tab: string, text: string, images: ImageData[] = []): Promise<void> {
-    if (this.tab(proj, tab).type !== 'claude') throw new Error('not a Claude tab');
+    const kind = this.kindOf(this.tab(proj, tab));
     if (!Array.isArray(images)) throw new Error('images must be a list');
     if (images.length > MAX_IMAGES) throw new Error(`at most ${MAX_IMAGES} images per message`);
     images = images.map((i) => ({ mime: String(i?.mime), data: String(i?.data ?? '') }));
@@ -1266,6 +1274,7 @@ export class Manager {
       if (!IMAGE_TYPES.has(i.mime)) throw new Error(`unsupported image type: ${i.mime}`);
       if (!i.data || i.data.length > MAX_IMAGE_CHARS) throw new Error('an image is empty or larger than 5 MB');
     }
+    if (images.length && !kind.images) throw new Error(`${kind.name} does not take pictures`);
     if (!text.trim() && !images.length) return;
     const k = key(proj, tab);
     const a = this.agent(proj, tab);
@@ -1290,7 +1299,7 @@ export class Manager {
     if (!answers || typeof answers !== 'object' || Array.isArray(answers)) throw new Error('answers must be an object');
     const clean: Record<string, string> = {};
     for (const [q, a] of Object.entries(answers)) clean[q] = String(a).slice(0, 4000);
-    if (!this.agents.get(key(proj, tab))?.answer(id, clean)) {
+    if (!this.agents.get(key(proj, tab))?.answer?.(id, clean)) {
       throw new Error('this question is no longer waiting for an answer');
     }
   }
@@ -1300,7 +1309,7 @@ export class Manager {
     return { type: 'claudeImage', proj, tab, seq, n, image: this.store.getImage(proj, tab, seq, n) ?? null };
   }
 
-  private deliver(proj: string, tab: string, a: ClaudeSession, text: string, images: ImageData[]): void {
+  private deliver(proj: string, tab: string, a: AgentSession, text: string, images: ImageData[]): void {
     const e = this.addEvent(proj, tab, {
       k: 'user',
       text,
@@ -1349,54 +1358,63 @@ export class Manager {
 
   async claudeTaskStop(proj: string, tab: string, id: string): Promise<void> {
     const a = this.agents.get(key(proj, tab));
-    if (!a) throw new Error('this task is no longer running');
+    if (!a?.stopTask) throw new Error('this task is no longer running');
     await a.stopTask(id);
   }
 
   async claudeTaskBackground(proj: string, tab: string, id: string): Promise<void> {
     const a = this.agents.get(key(proj, tab));
-    if (!a) throw new Error('this task is no longer running');
+    if (!a?.backgroundTask) throw new Error('this task is no longer running');
     await a.backgroundTask(id);
   }
 
   claudeTaskPause(proj: string, tab: string, id: string, paused: boolean): void {
     const a = this.agents.get(key(proj, tab));
-    if (!a) throw new Error('this subagent is no longer running');
+    if (!a?.pauseTask) throw new Error('this subagent is no longer running');
     a.pauseTask(id, paused);
   }
 
   async claudeTaskRemove(proj: string, tab: string, id: string): Promise<void> {
-    await this.agents.get(key(proj, tab))?.removeTask(id);
+    await this.agents.get(key(proj, tab))?.removeTask?.(id);
   }
 
   claudePermission(proj: string, tab: string, id: string, decision: 'allow' | 'always' | 'deny'): void {
     if (decision !== 'allow' && decision !== 'always' && decision !== 'deny') throw new Error('unknown decision');
-    if (!this.agents.get(key(proj, tab))?.decide(id, decision)) {
+    if (!this.agents.get(key(proj, tab))?.decide?.(id, decision)) {
       throw new Error('this approval request is no longer waiting');
     }
   }
 
   async claudeModel(proj: string, tab: string, model: string | null): Promise<void> {
     const t = this.tab(proj, tab);
-    if (t.type !== 'claude') throw new Error('not a Claude tab');
+    this.kindOf(t);
     const want = model?.trim().slice(0, 200) || undefined;
-    await this.agents.get(key(proj, tab))?.setModel(want);
+    await this.agents.get(key(proj, tab))?.setModel?.(want);
     // The model shown is the one in use, which the next turn reports.
     await this.saveTab({ ...t, wantModel: want, model: want ? undefined : t.model });
     this.announce();
   }
 
-  async claudeMode(proj: string, tab: string, mode: ClaudeMode): Promise<void> {
+  async claudeMode(proj: string, tab: string, mode: string): Promise<void> {
     const t = this.tab(proj, tab);
-    if (t.type !== 'claude') throw new Error('not a Claude tab');
-    if (mode !== 'default' && mode !== 'acceptEdits' && mode !== 'plan' && mode !== 'auto') throw new Error('unknown mode');
+    const kind = this.kindOf(t);
+    if (!kind.modes?.some((m) => m.id === mode)) throw new Error('unknown mode');
     await this.saveTab({ ...t, mode });
-    await this.agents.get(key(proj, tab))?.setMode(mode);
+    await this.agents.get(key(proj, tab))?.setMode?.(mode);
     this.announce();
+  }
+
+  /** The agent of an agent tab. The conversation of a tab whose agent is gone can still be read, but not carried on. */
+  private kindOf(t: TabMeta): AgentKind {
+    if (t.type !== 'claude') throw new Error('not an agent tab');
+    const kind = agentKind(t.agent);
+    if (!kind) throw new Error(`This tab was made with the agent "${t.agent}", which this server does not have now.`);
+    return kind;
   }
 
   private claudeHistory(proj: string, tab: string, before?: number, limit?: number): ServerMsg {
     const k = key(proj, tab);
+    const agent = this.store.getTab(proj, tab)?.agent ?? DEFAULT_AGENT;
     const n = Math.max(1, Math.min(1000, limit ?? EVENT_PAGE));
     const current = this.agents.get(k)?.alive ? this.tools.get(k) : undefined;
     const events = this.store.listEvents(proj, tab, before ?? Infinity, n).map((e): ClaudeEvent => {
@@ -1416,11 +1434,11 @@ export class Manager {
       before,
       live: before === undefined ? (this.live.get(k) ?? '') : '',
       queued: this.queueView(k),
-      commands: this.commands.get(k) ?? this.lastCommands,
-      models: this.models,
+      commands: this.commands.get(k) ?? this.lastCommands.get(agent) ?? [],
+      models: this.models.get(agent) ?? [],
       tasks: this.agents.get(k)?.taskList ?? [],
       context: this.contexts.get(k),
-      quota: this.quota,
+      quota: this.quota.get(agent),
     };
   }
 
@@ -1434,11 +1452,14 @@ export class Manager {
     return e;
   }
 
-  private agent(proj: string, tab: string): ClaudeSession {
+  private agent(proj: string, tab: string): AgentSession {
     const k = key(proj, tab);
     const existing = this.agents.get(k);
     if (existing?.alive) return existing;
     const t = this.tab(proj, tab);
+    const kind = this.kindOf(t);
+    const why = kind.unavailable?.();
+    if (why) throw new Error(why);
     const tools = new Map<string, ClaudeEvent>();
     this.tools.set(k, tools);
     let started = false;
@@ -1454,7 +1475,8 @@ export class Manager {
     };
 
     const cwd = existsSync(t.cwd) && statSync(t.cwd).isDirectory() ? t.cwd : homedir();
-    const created: ClaudeSession = new ClaudeSession(cwd, t.sessionId, t.mode ?? 'default', {
+    const mode = kind.modes?.some((m) => m.id === t.mode) ? t.mode! : (kind.modes?.[0]?.id ?? '');
+    const created: AgentSession = kind.start({ cwd, resume: t.sessionId, mode, model: t.wantModel, browser: () => this.browserFor(proj) }, {
       event: (body) => {
         if (body.k === 'tool') {
           if (tools.has(body.id)) return; // already created from its approval request
@@ -1481,13 +1503,13 @@ export class Manager {
       permissionDone: (id, decision, answers) => patchTool(id, { perm: decision, ...(answers ? { answers } : {}) }),
       commands: (list) => {
         this.commands.set(k, list);
-        this.lastCommands = list;
-        void this.store.putMeta('claudeCommands', list);
+        this.lastCommands.set(kind.id, list);
+        void this.store.putMeta(`${kind.id}Commands`, list);
         this.broadcast({ type: 'claudeCommands', proj, tab, commands: list });
       },
       models: (list) => {
-        this.models = list;
-        void this.store.putMeta('claudeModels', list);
+        this.models.set(kind.id, list);
+        void this.store.putMeta(`${kind.id}Models`, list);
         this.broadcast({ type: 'claudeModels', proj, tab, models: list });
       },
       started: ({ sessionId, model }) => {
@@ -1508,9 +1530,10 @@ export class Manager {
         this.broadcast({ type: 'claudeContext', proj, tab, context });
       },
       quota: (quota) => {
-        this.quota = quota ?? undefined;
-        void this.store.putMeta('claudeQuota', quota);
-        this.broadcast({ type: 'claudeQuota', quota });
+        if (quota) this.quota.set(kind.id, quota);
+        else this.quota.delete(kind.id);
+        void this.store.putMeta(`${kind.id}Quota`, quota);
+        this.broadcast({ type: 'claudeQuota', quota, agent: kind.id });
       },
       tasks: (list: ClaudeTask[]) => {
         this.broadcast({ type: 'claudeTasks', proj, tab, tasks: list });
@@ -1548,10 +1571,6 @@ export class Manager {
         this.announce();
         this.drain(proj, tab);
       },
-    }, {
-      mcpServers: { [BROWSER_SERVER]: browserTools(() => this.browserFor(proj)) },
-      allow: BROWSER_READ_ONLY,
-      model: t.wantModel,
     });
     this.agents.set(k, created);
     return created;

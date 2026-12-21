@@ -23,6 +23,7 @@ import { homedir, networkInterfaces } from 'node:os';
 import { dirname, extname, join, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, type WebSocket } from 'ws';
+import { agentInfos, loadAgents } from './agents.js';
 import { Auth, readNewPassword } from './auth.js';
 import { BrowserHost } from './browser.js';
 import { listDir, receiveUpload, serveFile } from './files.js';
@@ -126,6 +127,12 @@ const broadcast = (msg: ServerMsg) => {
 };
 
 const shell = detectShell();
+try {
+  await loadAgents();
+} catch (err) {
+  console.error(`lightshell: ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(2);
+}
 const manager = new Manager(store, shell, broadcast, new BrowserHost(join(dataDir, 'browser-profile')));
 
 const MIME: Record<string, string> = {
@@ -364,7 +371,7 @@ async function handle(ws: WebSocket, viewer: Viewer, m: ClientMsg): Promise<void
     case 'deleteProject':
       return manager.deleteProject(m.proj);
     case 'createTab':
-      await manager.createTab(m.proj, m.title, m.kind, m.cwd === undefined ? undefined : String(m.cwd));
+      await manager.createTab(m.proj, m.title, m.kind, m.cwd === undefined ? undefined : String(m.cwd), m.agent === undefined ? undefined : String(m.agent));
       return;
     case 'orderTabs':
       return manager.orderTabs(m.proj, m.order);
@@ -525,7 +532,7 @@ wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
           clients.add(ws);
           send(ws, {
             type: 'authOk',
-            info: { platform: process.platform, home: homedir(), shell: shell.path, version: VERSION, hasPassword: auth.hasPassword },
+            info: { platform: process.platform, home: homedir(), shell: shell.path, version: VERSION, hasPassword: auth.hasPassword, agents: agentInfos() },
             // Lets the browser stay signed in without keeping the password.
             token: result.byPassword ? auth.token : undefined,
           });

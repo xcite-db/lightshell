@@ -16,7 +16,7 @@ import type { AnsiScreen, Style } from './ansi.ts';
 import { BrowserPane } from './Browser.tsx';
 import { ChangesPane } from './Changes.tsx';
 import { addClaudeDraft, ClaudePane } from './Claude.tsx';
-import { NewTabMenu, tabGlyph, TAB_KINDS } from './NewTab.tsx';
+import { NewTabMenu, tabGlyph, tabKinds } from './NewTab.tsx';
 import { NARROW, TOUCH, useMedia } from './media.ts';
 import { hub, want, type ChangesWant, type IssuesWant, type NewTabOptions } from './hub.ts';
 import { IssuesPane } from './Issues.tsx';
@@ -1326,8 +1326,9 @@ export function App() {
   const newTab = (kind: TabType, cwd?: string, options?: NewTabOptions) => {
     if (!projectId) return;
     awaitingTab.current = { proj: projectId, had: new Set(project?.tabs.map((t) => t.id)), options };
-    conn.send({ type: 'createTab', proj: projectId, kind, cwd, title: options?.title });
+    conn.send({ type: 'createTab', proj: projectId, kind, cwd, title: options?.title, agent: options?.agent });
   };
+  const kinds = tabKinds(c.info?.agents);
   /** The checkout a folder is in: a worktree's folder, or the project's for the main one. */
   const checkoutOf = (path: string | undefined): string => treeOf(path, trees, windows)?.path ?? project?.root ?? '';
   /** Shows the Changes tab of a checkout (the project's own without one), making it when there is none. */
@@ -1358,13 +1359,15 @@ export function App() {
   hub.showTab = (id) => project && pickTab(project.id, id);
   hub.claudeTabs = claudeTabs;
   hub.workingClaude = (cwd) => claudeTabs(cwd).find((t) => t.busy);
+  hub.agentName = (t) => (project ? c.agentOf(project.id, t.id).name : 'Claude');
   hub.askClaude = (text, o) => {
     if (!project) return;
     const there = claudeTabs(o.cwd);
     // The one that is free to listen, and of those the one used last.
     const t = there.findLast((x) => !x.busy) ?? there[there.length - 1];
     if (!t) return newTab('claude', o.cwd, { title: o.title, draft: text, images: o.images });
-    addClaudeDraft(`${project.id}#${t.id}`, text, o.images);
+    // Pictures go along only to an agent that takes them.
+    addClaudeDraft(`${project.id}#${t.id}`, text, c.agentOf(project.id, t.id).images ? o.images : undefined);
     pickTab(project.id, t.id);
   };
 
@@ -1559,7 +1562,7 @@ export function App() {
                     <span className="spinner" />
                   ) : (
                     <span className="kind" aria-hidden="true">
-                      {tabGlyph(t.type)}
+                      {tabGlyph(t.type, t.type === 'claude' ? c.agentOf(project.id, t.id) : undefined)}
                     </span>
                   )}
                   <Editable
@@ -1590,7 +1593,7 @@ export function App() {
                 </div>
               ))}
               </div>
-              <NewTabMenu key={`new-${project.id}`} onNewTab={(kind) => newTab(kind)} />
+              <NewTabMenu key={`new-${project.id}`} kinds={kinds} onNewTab={(kind, agent) => newTab(kind, undefined, { agent })} />
               {!narrow && <div className="tabs-new">{tools}</div>}
             </div>
             <LinksContext.Provider value={linksFor(project.id, tab?.id, tab?.type)}>
@@ -1611,8 +1614,8 @@ export function App() {
                 <div className="hint empty-new">
                   <div>This project has no tabs. Open one:</div>
                   <div className="empty-kinds">
-                    {TAB_KINDS.map((k) => (
-                      <button key={k.kind} className="ghost bordered" title={k.about} onClick={() => newTab(k.kind)}>
+                    {kinds.map((k) => (
+                      <button key={k.kind + (k.agent ?? '')} className="ghost bordered" title={k.about} onClick={() => newTab(k.kind, undefined, { agent: k.agent })}>
                         <span className="new-glyph" aria-hidden="true">
                           {k.glyph}
                         </span>{' '}
@@ -1627,7 +1630,7 @@ export function App() {
           </>
         )}
       </main>
-      {palette && <Palette projects={c.projects} project={project} newTabs={TAB_KINDS} onPickTab={pickTab} onClose={() => setPalette(false)} />}
+      {palette && <Palette projects={c.projects} project={project} newTabs={kinds} onPickTab={pickTab} onClose={() => setPalette(false)} />}
     </div>
   );
 }
