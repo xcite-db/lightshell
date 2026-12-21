@@ -124,7 +124,8 @@ export function Worktrees({
         title="Worktrees: other checkouts of this repository, each on its own branch"
         onClick={() => setOpen(!open)}
       >
-        ⑂ Worktrees{others ? ` (${others})` : ''}
+        ⑂<span className="wt-word"> Worktrees</span>
+        {others ? ` (${others})` : ''}
       </button>
       {open && (
         <div className="trees-panel" role="dialog" aria-label="Worktrees">

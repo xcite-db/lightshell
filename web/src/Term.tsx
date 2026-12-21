@@ -5,11 +5,12 @@
 // what the program draws is written to it, and keys typed here go to the
 // program. It goes away when the program gives the screen back.
 
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { conn } from './conn.ts';
+import { TOUCH, useMedia } from './media.ts';
 
 function colors(): { background: string; foreground: string; cursor: string; selectionBackground: string } {
   const css = getComputedStyle(document.documentElement);
@@ -25,6 +26,23 @@ function colors(): { background: string; foreground: string; cursor: string; sel
 /** `keys`: the terminal is for a program that reads single keys but prints like any other, so what scrolls off is kept. */
 export function FullScreen({ proj, tab, onStop, keys, repaint = true }: { proj: string; tab: string; onStop: () => void; keys?: boolean; repaint?: boolean }) {
   const holder = useRef<HTMLDivElement>(null);
+  const live = useRef<Terminal | null>(null);
+  /** Ctrl was tapped in the row of keys: it goes with the next key typed. */
+  const ctrl = useRef(false);
+  const [ctrlOn, setCtrlOn] = useState(false);
+  const touch = useMedia(TOUCH);
+  const arm = (on: boolean) => {
+    ctrl.current = on;
+    setCtrlOn(on);
+  };
+  /** A key of the row a touch screen gets, sent as a keyboard would send it. */
+  const key = (data: string) => {
+    const term = live.current;
+    // Programs that take over the screen ask for another form of the arrow keys.
+    if (term?.modes.applicationCursorKeysMode && /^\x1b\[[ABCD]$/.test(data)) data = `\x1bO${data[2]}`;
+    conn.send({ type: 'input', proj, tab, data });
+    term?.focus();
+  };
 
   useEffect(() => {
     const el = holder.current;
@@ -41,7 +59,15 @@ export function FullScreen({ proj, tab, onStop, keys, repaint = true }: { proj: 
     term.loadAddon(fit);
     term.open(el);
 
-    const send = (data: string) => conn.send({ type: 'input', proj, tab, data });
+    live.current = term;
+    const send = (data: string) => {
+      if (ctrl.current) {
+        arm(false);
+        // Ctrl with a letter is the letter's place in the alphabet; with [ \ ] ^ _ and space, the codes around it.
+        if (data.length === 1 && /[a-zA-Z@[\\\]^_ ]/.test(data)) data = String.fromCharCode(data.toUpperCase().charCodeAt(0) & 31);
+      }
+      conn.send({ type: 'input', proj, tab, data });
+    };
     const typed = term.onData(send);
     const binary = term.onBinary(send);
     let cols = 0;
@@ -81,6 +107,7 @@ export function FullScreen({ proj, tab, onStop, keys, repaint = true }: { proj: 
       typed.dispose();
       binary.dispose();
       term.dispose();
+      live.current = null;
     };
     // `keys` and `repaint` are read once: a terminal that is there stays as it is.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -95,6 +122,36 @@ export function FullScreen({ proj, tab, onStop, keys, repaint = true }: { proj: 
         </button>
       </div>
       <div className="fullscreen-term" ref={holder} />
+      {touch && (
+        <div className="term-keys" onPointerDown={(e) => e.preventDefault()}>
+          <button type="button" onClick={() => key('\x1b')}>
+            Esc
+          </button>
+          <button type="button" onClick={() => key('\t')}>
+            Tab
+          </button>
+          <button type="button" aria-pressed={ctrlOn} title="Goes with the next key typed" onClick={() => arm(!ctrlOn)}>
+            Ctrl
+          </button>
+          {(
+            [
+              ['←', '\x1b[D', 'Left'],
+              ['↓', '\x1b[B', 'Down'],
+              ['↑', '\x1b[A', 'Up'],
+              ['→', '\x1b[C', 'Right'],
+            ] as const
+          ).map(([label, data, name]) => (
+            <button type="button" key={name} aria-label={name} onClick={() => key(data)}>
+              {label}
+            </button>
+          ))}
+          {['|', '/', '-', '~'].map((c) => (
+            <button type="button" key={c} onClick={() => key(c)}>
+              {c}
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

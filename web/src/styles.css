@@ -1177,3 +1177,104 @@ input.json-box { font: 12.5px var(--mono); padding: 0 4px; width: auto; max-widt
 .csv .csv-n { color: var(--muted); background: var(--panel); text-align: end; font-size: 11.5px; padding: 3px 6px; user-select: none; }
 .csv tbody tr:hover td { background: var(--panel); }
 .shape-bad { color: var(--bad); font-size: 12px; margin-bottom: 10px; }
+
+/* ---------- phones and tablets ---------- */
+
+/* The app is as tall as what is seen: a phone's address bar and its keyboard take from that. */
+.app { height: var(--app-h, 100dvh); }
+body { overscroll-behavior: none; }
+
+/* Narrow screens: the project list is a drawer, opened from a row of its own above the tabs. */
+.app.narrow .sidebar {
+  position: fixed;
+  inset: 0 auto 0 0;
+  z-index: 40;
+  width: min(320px, 86vw);
+  padding: calc(10px + env(safe-area-inset-top)) 8px calc(10px + env(safe-area-inset-bottom)) calc(8px + env(safe-area-inset-left));
+  transform: translateX(-102%);
+  visibility: hidden;
+  transition: transform 0.18s ease, visibility 0.18s;
+  box-shadow: 0 0 40px rgb(0 0 0 / 0.35);
+}
+.app.narrow.drawer .sidebar { transform: none; visibility: visible; }
+@media (prefers-reduced-motion: reduce) { .app.narrow .sidebar { transition: none; } }
+.scrim { position: fixed; inset: 0; z-index: 39; background: rgb(0 0 0 / 0.4); }
+.topbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: calc(4px + env(safe-area-inset-top)) calc(8px + env(safe-area-inset-right)) 4px calc(4px + env(safe-area-inset-left));
+  background: var(--panel);
+}
+.menu-btn { position: relative; flex: none; font-size: 18px; line-height: 1; padding: 7px 10px; color: var(--fg); }
+.menu-btn .unread-dot { position: absolute; top: 5px; right: 4px; margin: 0; }
+.topbar-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.topbar .dot { flex: none; }
+.topbar .git-chip { min-width: 0; margin-right: 0; }
+.topbar .git-chip .branch { max-width: 9em; }
+.app.narrow .tabs { padding-top: 2px; padding-left: calc(8px + env(safe-area-inset-left)); padding-right: calc(8px + env(safe-area-inset-right)); }
+/* Panels that hang from a button are laid across the screen. */
+.app.narrow .trees-panel { position: fixed; left: 8px; right: 8px; top: calc(48px + env(safe-area-inset-top)); width: auto; max-height: calc(var(--app-h, 100dvh) - 64px); z-index: 30; }
+
+/* A finger for a pointer: nothing waits for a hover, targets are a finger wide, and text boxes do not make the phone zoom in. */
+@media (pointer: coarse) {
+  input, textarea, select { font-size: 16px !important; }
+  button.x { visibility: visible; padding: 4px 9px; }
+  .tab { padding: 9px 4px 9px 12px; }
+  button.small, a.small { padding: 6px 10px; font-size: 13px; }
+  button.link { padding: 6px 2px; font-size: 13px; }
+  .new-plus { width: 34px; height: 34px; }
+  .project { padding: 10px 8px; }
+  .json-row { min-height: 2em; }
+  .json-acts button { padding: 3px 9px; font-size: 13px; }
+  .md-tools button { padding: 7px 9px; }
+}
+.topbar .wt-word { display: none; }
+.topbar .new-tab { font-size: 16px; padding: 6px 9px; }
+.topbar .git-chip { font-size: 12.5px; padding: 4px 9px; }
+
+/* Keys a phone's keyboard lacks: under the shell's command line, and under a full-screen program */
+.touch-keys, .term-keys { display: flex; gap: 6px; align-items: center; }
+.touch-keys { margin-top: 8px; }
+.touch-keys button, .term-keys button { flex: none; min-width: 42px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); font: 13px var(--mono); }
+.touch-keys button.go { background: var(--accent); color: var(--accent-ink); border-color: transparent; font: 600 13px var(--ui); min-width: 64px; }
+.term-keys { flex: none; overflow-x: auto; padding: 6px 8px calc(6px + env(safe-area-inset-bottom)); background: #0e1014; scrollbar-width: none; }
+.term-keys button { background: #1d2128; border-color: #2c323b; color: #d6dae0; }
+.term-keys button[aria-pressed='true'] { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
+.app.narrow .prompt { padding: 8px 12px calc(10px + env(safe-area-inset-bottom)); }
+.app.narrow .block { padding-left: 12px; padding-right: 12px; }
+
+/* Phones: one thing at a time. The Files tab shows the folder, or the file that was opened from it. */
+@media (max-width: 640px) {
+  .files-list { max-height: none; flex: 1; border-bottom: 0; }
+  .files:not(.has-file) .files-preview { display: none; }
+  .files.has-file .files-list { display: none; }
+  .preview-head { padding: 8px 10px; }
+  .preview-head .preview-name { flex: 1 1 0; }
+  .preview-head .meta { flex-basis: 100%; }
+  .preview-head .grow { display: none; }
+  .changes { flex-direction: column; }
+  .changes-list { width: auto !important; max-width: none; max-height: 46%; border-right: 0; border-bottom: 1px solid var(--line); }
+  .changes > .splitter { display: none; }
+  .chat { padding: 0 12px; }
+}
+/* Files tabs: git's mark for a file sits at the end of its name, not in a column of its own (it pushed the size to a second line). */
+.entry > svg, .entry > :first-child { grid-column: 1; grid-row: 1; }
+.entry-name { grid-column: 2; grid-row: 1; }
+.entry .st { grid-column: 2; grid-row: 1; justify-self: end; }
+.entry-name:has(+ .st) { padding-right: 1.6em; }
+.entry-size { grid-column: 3; grid-row: 1; }
+.entry-date { grid-column: 4; grid-row: 1; }
+@media (max-width: 640px) {
+  .editor-preview { border-left: 0; border-top: 1px solid var(--line); }
+  .preview-body { padding: 10px; }
+  .preview-body.framed { padding: 0; }
+}
+
+/* Narrow screens: a file's buttons wrap under its name, and the way back to the folder comes first, where a thumb expects it. */
+.app.narrow .preview-head { flex-wrap: wrap; gap: 6px 8px; }
+.app.narrow .preview-head .close { order: -3; font-size: 20px; padding: 0 10px 2px; margin-left: -6px; color: var(--fg); }
+.app.narrow .preview-head .preview-name { order: -2; }
+.app.narrow .preview-head .meta { order: -1; }

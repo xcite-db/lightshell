@@ -17,6 +17,7 @@ import { BrowserPane } from './Browser.tsx';
 import { ChangesPane } from './Changes.tsx';
 import { addClaudeDraft, ClaudePane } from './Claude.tsx';
 import { NewTabMenu, tabGlyph, TAB_KINDS } from './NewTab.tsx';
+import { NARROW, TOUCH, useMedia } from './media.ts';
 import { hub, want, type ChangesWant, type IssuesWant, type NewTabOptions } from './hub.ts';
 import { IssuesPane } from './Issues.tsx';
 import { Palette } from './Palette.tsx';
@@ -221,6 +222,7 @@ function Terminal({ proj, tab, state, home, tick }: { proj: string; tab: TabView
   const draftKey = `${proj}#${tab.id}`;
   const [text, setText] = useState(() => drafts.get(draftKey) ?? '');
   const [histAt, setHistAt] = useState(-1);
+  const touch = useMedia(TOUCH);
   const scroller = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const probe = useRef<HTMLSpanElement>(null);
@@ -452,6 +454,14 @@ function Terminal({ proj, tab, state, home, tick }: { proj: string; tab: TabView
     }
   };
 
+  /** A key from the row of buttons a touch screen gets: it does what the key does. */
+  const press = (key: string) => {
+    const el = input.current;
+    if (!el) return;
+    onKey({ key, shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, currentTarget: el, preventDefault() {}, nativeEvent: { isComposing: false } } as unknown as KeyboardEvent<HTMLTextAreaElement>);
+    el.focus();
+  };
+
   return (
     <div className="terminal">
       {hasTerm && <FullScreen proj={proj} tab={tab.id} onStop={stop} keys={state.keys !== undefined} repaint={state.screen !== undefined} />}
@@ -575,6 +585,37 @@ function Terminal({ proj, tab, state, home, tick }: { proj: string; tab: TabView
             onKeyDown={onKey}
           />
         </div>
+        {touch && !secret && (
+          // A phone's keyboard has no Tab, no arrows and no Ctrl: these stand in for them.
+          <div className="touch-keys" onPointerDown={(e) => e.preventDefault()}>
+            {running ? (
+              <>
+                <button type="button" onClick={stop} title="Stop the command">
+                  Ctrl+C
+                </button>
+                <button type="button" onClick={() => conn.send({ type: 'input', proj, tab: tab.id, data: '\x04' })} title="End the input">
+                  Ctrl+D
+                </button>
+              </>
+            ) : (
+              <>
+                <button type="button" onClick={() => press('Tab')} title="Complete the name being typed">
+                  Tab
+                </button>
+                <button type="button" onClick={() => press('ArrowUp')} aria-label="Earlier command">
+                  ↑
+                </button>
+                <button type="button" onClick={() => press('ArrowDown')} aria-label="Later command">
+                  ↓
+                </button>
+              </>
+            )}
+            <span className="grow" />
+            <button type="button" className="go" onClick={() => press('Enter')}>
+              {running ? 'Send' : 'Run'}
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -1170,6 +1211,35 @@ export function App() {
   /** The tab being dragged to a new place in the tab bar, and where it would land. */
   const [drag, setDrag] = useState<{ id: string; over?: string; after?: boolean } | null>(null);
   const [palette, setPalette] = useState(false);
+  const narrow = useMedia(NARROW);
+  /** On a narrow screen the project list is out of sight until asked for. */
+  const [drawer, setDrawer] = useState(false);
+  useEffect(() => {
+    if (!narrow) setDrawer(false);
+  }, [narrow]);
+  useEffect(() => {
+    if (!drawer) return;
+    const esc = (e: globalThis.KeyboardEvent) => e.key === 'Escape' && setDrawer(false);
+    window.addEventListener('keydown', esc);
+    return () => window.removeEventListener('keydown', esc);
+  }, [drawer]);
+  // A phone's keyboard covers the bottom of the page without making it shorter: the app is given the height that is left.
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const fit = () => {
+      document.documentElement.style.setProperty('--app-h', `${Math.round(vv.height)}px`);
+      // Safari scrolls the page up to show the focused box; the app already fits what is seen.
+      if (vv.offsetTop > 0) window.scrollTo(0, 0);
+    };
+    fit();
+    vv.addEventListener('resize', fit);
+    vv.addEventListener('scroll', fit);
+    return () => {
+      vv.removeEventListener('resize', fit);
+      vv.removeEventListener('scroll', fit);
+    };
+  }, []);
   useEffect(() => {
     const key = (e: globalThis.KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
@@ -1241,6 +1311,11 @@ export function App() {
     if (revealed) setSel((s) => ({ proj: revealed.proj, tabs: { ...s.tabs, [revealed.proj]: revealed.tab } }));
   }, [revealed]);
 
+  // The tab that is shown is in sight in the tab bar, which scrolls when there are many or the screen is narrow.
+  useEffect(() => {
+    document.querySelector('.tabs-open .tab.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [tab?.id, narrow]);
+
   if (c.status === 'needToken') return <TokenScreen />;
 
   const pickTab = (proj: string, id: string) => setSel((s) => ({ proj, tabs: { ...s.tabs, [proj]: id } }));
@@ -1310,9 +1385,22 @@ export function App() {
     if (order.some((id, i) => id !== project.tabs[i].id)) conn.orderTabs(project.id, order);
   };
 
+  /** What stands at the right of the tab bar; on a narrow screen, in the row above it. */
+  const tools = project && (
+    <>
+      <button className="ghost new-tab" title="Go to a tab, file, branch or issue (Ctrl+K)" aria-label="Go to a tab, file, branch or issue" onClick={() => setPalette(true)}>
+        ⌕
+      </button>
+      <GitChip key={`chip-${project.id}`} proj={project.id} onOpen={() => openChanges()} />
+      <Worktrees key={project.id} project={project} windows={windows} short={(p) => shortPath(p, home)} onNewTab={newTab} />
+    </>
+  );
+  const elsewhere = c.projects.some((p) => p.id !== project?.id && p.tabs.some((t) => c.unread.has(`${p.id}#${t.id}`)));
+
   return (
-    <div className="app">
-      <aside className="sidebar" style={{ width: sideWidth }}>
+    <div className={`app${narrow ? ' narrow' : ''}${drawer ? ' drawer' : ''}`}>
+      {narrow && drawer && <div className="scrim" onClick={() => setDrawer(false)} />}
+      <aside className="sidebar" style={narrow ? undefined : { width: sideWidth }} aria-hidden={narrow && !drawer ? true : undefined}>
         <div className="brand">
           lightshell
           <span className={`dot ${c.status}`} title={c.status} />
@@ -1322,7 +1410,10 @@ export function App() {
             <div
               key={p.id}
               className={`project${p.id === project?.id ? ' active' : ''}`}
-              onClick={() => setSel((s) => ({ ...s, proj: p.id }))}
+              onClick={() => {
+                setSel((s) => ({ ...s, proj: p.id }));
+                setDrawer(false);
+              }}
             >
               <div className="line">
                 <Editable
@@ -1377,16 +1468,27 @@ export function App() {
           </div>
         )}
       </aside>
-      <Splitter
+      {!narrow && <Splitter
         width={sideWidth}
         onChange={setSideWidth}
         min={150}
         keepRight={420}
         initial={230}
         label="Resize the project list"
-      />
+      />}
 
       <main>
+        {narrow && (
+          <div className="topbar">
+            <button className="ghost menu-btn" aria-label="Projects and settings" aria-expanded={drawer} onClick={() => setDrawer(true)}>
+              ☰{elsewhere && <span className="unread-dot" title="Something in another project finished or is waiting for you" />}
+            </button>
+            <span className="topbar-name">{project?.name ?? 'lightshell'}</span>
+            <span className={`dot ${c.status}`} title={c.status} />
+            <span className="grow" />
+            {tools}
+          </div>
+        )}
         {c.status === 'offline' && <div className="banner">Connection lost. Reconnecting…</div>}
         {c.error && (
           <div className="banner error" role="alert">
@@ -1489,13 +1591,7 @@ export function App() {
               ))}
               </div>
               <NewTabMenu key={`new-${project.id}`} onNewTab={(kind) => newTab(kind)} />
-              <div className="tabs-new">
-              <button className="ghost new-tab" title="Go to a tab, file, branch or issue (Ctrl+K)" aria-label="Go to a tab, file, branch or issue" onClick={() => setPalette(true)}>
-                ⌕
-              </button>
-              <GitChip key={`chip-${project.id}`} proj={project.id} onOpen={() => openChanges()} />
-              <Worktrees key={project.id} project={project} windows={windows} short={(p) => shortPath(p, home)} onNewTab={newTab} />
-              </div>
+              {!narrow && <div className="tabs-new">{tools}</div>}
             </div>
             <LinksContext.Provider value={linksFor(project.id, tab?.id, tab?.type)}>
             {tab && tab.type === 'changes' ? (

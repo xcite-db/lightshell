@@ -636,7 +636,7 @@ export function FilesPane({ proj, tab, root }: { proj: string; tab: TabView; roo
   const wide = width >= DATE_COLUMN_FROM;
 
   return (
-    <div className="files">
+    <div className={`files${st.file || st.fileError ? ' has-file' : ''}`}>
       <div
         className={`files-list${wide ? ' wide' : ''}${dropping ? ' dropping' : ''}`}
         style={{ width }}

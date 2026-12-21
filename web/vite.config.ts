@@ -8,6 +8,9 @@ export default defineConfig({
   server: {
     proxy: {
       '/ws': { target: `ws://127.0.0.1:${process.env.LIGHTSHELL_PORT ?? 7433}`, ws: true },
+      // File contents for previews, and uploads, come over plain HTTP.
+      '/fs': `http://127.0.0.1:${process.env.LIGHTSHELL_PORT ?? 7433}`,
+      '/upload': `http://127.0.0.1:${process.env.LIGHTSHELL_PORT ?? 7433}`,
     },
   },
 });
