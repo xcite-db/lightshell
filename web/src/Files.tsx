@@ -5,7 +5,9 @@ import { conn, useConn, type FileInfo, type FilesTabState } from './conn.ts';
 import { hub } from './hub.ts';
 import { PathContext } from './paths.tsx';
 import { Markdown } from './markdown.tsx';
-import { mdKey, MdToolbar } from './MdTools.tsx';
+import { mdKey, MdToolbar, put } from './MdTools.tsx';
+import { JsonSide, JsonTree, lineCol, parseJson } from './JsonTools.tsx';
+import { Code, Shaped, ShapedSide, shapeOf } from './Formats.tsx';
 import { Splitter, useStoredWidth } from './Splitter.tsx';
 
 type TabView = ProjectView['tabs'][number];
@@ -220,7 +222,11 @@ function Preview({ file, proj, tab, saved, onClose, repo, git }: PreviewProps) {
     }
   };
 
-  const canRender = file.kind === 'markdown' || file.kind === 'html';
+  /** A text file whose name says it holds data: shown as a tree or a table. */
+  const shape = file.kind === 'text' ? shapeOf(file.name) : undefined;
+  const json = shape === 'json';
+  const pdf = file.kind === 'binary' && /\.pdf$/i.test(file.name);
+  const canRender = file.kind === 'markdown' || file.kind === 'html' || !!shape;
   const editArea = useRef<HTMLTextAreaElement>(null);
   const [source, setSource] = useState(false);
   const [wrap, setWrap] = useState(() => localStorage.getItem(WRAP_KEY) === '1');
@@ -229,7 +235,26 @@ function Preview({ file, proj, tab, saved, onClose, repo, git }: PreviewProps) {
   const asText = file.kind === 'text' || file.kind === 'markdown' || (file.kind === 'html' && source);
   const { text, error } = useText(file, asText && !draft);
   const clipped = asText && file.size > TEXT_PREVIEW_BYTES;
-  const showsSource = asText && !(file.kind === 'markdown' && !source);
+  // The tree of a JSON file, when the whole of it is here and it can be read.
+  const tree = useMemo(() => (json && !source && !clipped && text ? parseJson(text) : undefined), [json, source, clipped, text]);
+  /** What the tree beside the editor changed goes into the text as typing does, so Ctrl+Z takes it back. */
+  const treeSplice = (from: number, to: number, insert: string) => {
+    const el = editArea.current;
+    if (!el) return;
+    const top = el.scrollTop;
+    put(el, from, to, insert, from + insert.length);
+    el.scrollTop = top;
+  };
+  const goTo = (at: number) => {
+    const el = editArea.current;
+    if (!el) return;
+    el.focus();
+    el.setSelectionRange(at, Math.min(el.value.length, at + 1));
+    el.scrollTop = Math.max(0, (lineCol(el.value, at).line - 4) * 18.75);
+  };
+  /** Read by a library, not here: it shows the text itself when the file is not what its name says. */
+  const shaped = shape && !json && !source && !clipped && !!text ? shape : undefined;
+  const showsSource = asText && !(file.kind === 'markdown' && !source) && !tree?.ok && !shaped;
 
   // Links inside a Markdown file open relative to that file's folder.
   const openPath = useCallback(
@@ -266,6 +291,8 @@ function Preview({ file, proj, tab, saved, onClose, repo, git }: PreviewProps) {
             <Markdown text={draft.text} />
           </div>
         )}
+        {json && <JsonSide text={draft.text} onSplice={treeSplice} onGoto={goTo} />}
+        {shape && !json && <ShapedSide shape={shape} text={draft.text} name={file.name} />}
       </div>
       </div>
     );
@@ -284,6 +311,9 @@ function Preview({ file, proj, tab, saved, onClose, repo, git }: PreviewProps) {
     // No sandbox attribute: the server sends `Content-Security-Policy: sandbox` with every file,
     // which isolates the page however it is opened, and some embedded browsers refuse to load
     // frames that carry the attribute.
+    body = <iframe className="page" src={file.url} title={file.name} />;
+  } else if (pdf) {
+    // The browser's own reader. The server sends PDF files without the sandbox that other files get, which that reader does not work in.
     body = <iframe className="page" src={file.url} title={file.name} />;
   } else if (file.kind === 'binary') {
     body = (
@@ -309,7 +339,9 @@ function Preview({ file, proj, tab, saved, onClose, repo, git }: PreviewProps) {
         <Markdown text={text} />
       </div>
     );
-  } else body = <pre className={`source${wrap ? ' wrap' : ''}`}>{text}</pre>;
+  } else if (tree?.ok) body = <JsonTree root={tree.node} />;
+  else if (shaped) body = <Shaped shape={shaped} text={text} name={file.name} wrap={wrap} />;
+  else body = <Code text={text} name={file.name} wrap={wrap} />;
   if (changes && !draft) {
     body = changes.error ? (
       <div className="hint">{changes.error}</div>
@@ -375,7 +407,7 @@ function Preview({ file, proj, tab, saved, onClose, repo, git }: PreviewProps) {
         )}
         {canRender && !draft && (
           <button className="ghost bordered small" onClick={() => setSource(!source)}>
-            {source ? 'Show rendered' : 'Show source'}
+            {source ? (shape === 'csv' ? 'Show table' : shape ? 'Show tree' : 'Show rendered') : 'Show source'}
           </button>
         )}
         <button className="ghost bordered small" onClick={copyPath} title={file.path}>
@@ -403,11 +435,16 @@ function Preview({ file, proj, tab, saved, onClose, repo, git }: PreviewProps) {
           )}
         </div>
       )}
+      {tree && !tree.ok && !draft && (
+        <div className="preview-note">
+          Shown as text, because it is not valid JSON: {tree.error} (line {lineCol(text!, tree.at).line}, column {lineCol(text!, tree.at).col}).
+        </div>
+      )}
       {clipped && !draft && text !== undefined && (
         <div className="preview-note">Showing the first {size(TEXT_PREVIEW_BYTES)} of this file.</div>
       )}
       <div
-        className={`preview-body${media && !draft ? ' media' : ''}${draft || (file.kind === 'html' && !source) ? ' framed' : ''}`}
+        className={`preview-body${media && !draft ? ' media' : ''}${draft || pdf || (file.kind === 'html' && !source) ? ' framed' : ''}`}
       >
         <PathContext.Provider value={openPath}>{body}</PathContext.Provider>
       </div>

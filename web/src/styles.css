@@ -1111,3 +1111,69 @@ button.danger-text { color: var(--bad); }
 .editor-col { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .msg.assistant li.task { list-style: none; margin-left: -20px; }
 .msg.assistant li.task > input { width: auto; margin: 0 6px 0 0; vertical-align: -1px; pointer-events: none; }
+
+/* Files tabs: JSON as a tree that folds */
+.json-tree { font: 12.5px/1.6 var(--mono); }
+.json-bar { display: flex; gap: 6px; margin-bottom: 8px; font-family: var(--ui); }
+.json-row { display: flex; align-items: baseline; gap: 4px; border-radius: 4px; min-height: 1.6em; }
+.json-row:hover { background: var(--panel); }
+.json-fold { flex: none; width: 14px; padding: 0; text-align: center; color: var(--muted); font-size: 11px; }
+button.json-fold:hover { color: var(--fg); }
+.json-key { color: var(--accent); white-space: nowrap; }
+.json-index { color: var(--muted); }
+.json-colon { color: var(--muted); margin-right: 2px; }
+.json-val { min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; unicode-bidi: plaintext; }
+.json-val.s { color: var(--fg); }
+.json-val.n { color: var(--warn); }
+.json-val.b, .json-val.z { color: var(--bad); }
+.json-key.can, .json-val.can { cursor: text; border-radius: 3px; }
+.json-key.can:hover, .json-val.can:hover { background: var(--raised); box-shadow: 0 0 0 1px var(--line); }
+.json-sum { color: var(--muted); }
+.json-row.folds .json-sum { cursor: pointer; }
+.json-count { margin-left: 8px; font: 11.5px var(--ui); }
+.json-close { color: var(--muted); }
+.json-close:hover { background: none; }
+.json-acts { flex: none; display: flex; gap: 2px; margin-left: 8px; visibility: hidden; font-family: var(--ui); }
+.json-row:hover > .json-acts, .json-acts:focus-within { visibility: visible; }
+@media (hover: none) { .json-acts { visibility: visible; } }
+.json-acts button { padding: 0 6px; font-size: 11.5px; color: var(--muted); border-radius: 4px; }
+.json-acts button:hover { color: var(--fg); background: var(--raised); }
+input.json-box { font: 12.5px var(--mono); padding: 0 4px; width: auto; max-width: 100%; }
+.json-side { display: flex; flex-direction: column; gap: 10px; }
+.json-tools { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.json-ok { color: var(--accent); }
+.json-bad { color: var(--bad); line-height: 1.5; }
+.json-stale { opacity: 0.45; pointer-events: none; }
+
+/* Files tabs: source code in colour (the classes are highlight.js's) */
+.hl .hljs-comment, .hl .hljs-quote, .hl .hljs-meta { color: var(--muted); font-style: italic; }
+.hl .hljs-keyword, .hl .hljs-selector-tag, .hl .hljs-literal, .hl .hljs-doctag, .hl .hljs-name { color: #c678dd; }
+.hl .hljs-string, .hl .hljs-regexp, .hl .hljs-addition, .hl .hljs-symbol, .hl .hljs-bullet { color: #7fb86a; }
+.hl .hljs-number, .hl .hljs-built_in, .hl .hljs-type, .hl .hljs-variable.constant_ { color: #d19a66; }
+.hl .hljs-title, .hl .hljs-section, .hl .hljs-selector-id, .hl .hljs-selector-class { color: #61afef; }
+.hl .hljs-attr, .hl .hljs-attribute, .hl .hljs-property, .hl .hljs-variable, .hl .hljs-template-variable, .hl .hljs-params { color: #56b6c2; }
+.hl .hljs-deletion { color: var(--bad); }
+.hl .hljs-emphasis { font-style: italic; }
+.hl .hljs-strong, .hl .hljs-section { font-weight: 600; }
+@media (prefers-color-scheme: light) {
+  .hl .hljs-keyword, .hl .hljs-selector-tag, .hl .hljs-literal, .hl .hljs-doctag, .hl .hljs-name { color: #a626a4; }
+  .hl .hljs-string, .hl .hljs-regexp, .hl .hljs-addition, .hl .hljs-symbol, .hl .hljs-bullet { color: #3f7d2a; }
+  .hl .hljs-number, .hl .hljs-built_in, .hl .hljs-type, .hl .hljs-variable.constant_ { color: #986801; }
+  .hl .hljs-title, .hl .hljs-section, .hl .hljs-selector-id, .hl .hljs-selector-class { color: #2f5fd0; }
+  .hl .hljs-attr, .hl .hljs-attribute, .hl .hljs-property, .hl .hljs-variable, .hl .hljs-template-variable, .hl .hljs-params { color: #0b7285; }
+}
+
+/* Files tabs: CSV as a table */
+.csv { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.csv-note { display: flex; gap: 12px; color: var(--muted); font-size: 12px; }
+.csv-scroll { overflow-x: auto; }
+.csv table { border-collapse: collapse; font-size: 12.5px; }
+.csv th, .csv td { border: 1px solid var(--line); padding: 3px 8px; text-align: start; vertical-align: top; max-width: 40ch; overflow-wrap: anywhere; white-space: pre-wrap; unicode-bidi: plaintext; }
+.csv th { background: var(--panel); padding: 0; white-space: nowrap; }
+.csv th button { display: flex; gap: 6px; align-items: baseline; width: 100%; padding: 4px 8px; font-weight: 600; text-align: start; }
+.csv th button:hover { background: var(--raised); }
+.csv .num, .csv th.num button { text-align: end; justify-content: flex-end; font-variant-numeric: tabular-nums; }
+.csv-dir { color: var(--accent); font-size: 10px; min-width: 10px; }
+.csv .csv-n { color: var(--muted); background: var(--panel); text-align: end; font-size: 11.5px; padding: 3px 6px; user-select: none; }
+.csv tbody tr:hover td { background: var(--panel); }
+.shape-bad { color: var(--bad); font-size: 12px; margin-bottom: 10px; }

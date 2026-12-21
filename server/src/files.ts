@@ -8,9 +8,9 @@
 // appears in a URL. Relative links inside a previewed HTML file resolve below
 // the same ticket.
 //
-// Every response carries `Content-Security-Policy: sandbox`, so an HTML file
-// from disk runs in an origin of its own and cannot reach lightshell's token
-// or WebSocket, even when opened directly in a browser tab.
+// Every response but a PDF carries `Content-Security-Policy: sandbox`, so an
+// HTML file from disk runs in an origin of its own and cannot reach
+// lightshell's token or WebSocket, even when opened directly in a browser tab.
 
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createReadStream, createWriteStream, existsSync } from 'node:fs';
@@ -313,8 +313,10 @@ export function serveFile(req: IncomingMessage, res: ServerResponse): void {
       'accept-ranges': 'bytes',
       'cache-control': 'private, no-cache',
       'x-content-type-options': 'nosniff',
-      'content-security-policy': 'sandbox allow-scripts',
     };
+    // A browser's PDF reader does not start inside a sandbox. A PDF cannot script the page it is shown in,
+    // and with nosniff a file that is only named .pdf is not taken for anything else.
+    if (mime !== 'application/pdf') headers['content-security-policy'] = 'sandbox allow-scripts';
     if (range === null) {
       res.writeHead(416, { ...headers, 'content-range': `bytes */${s.size}` }).end();
       return;

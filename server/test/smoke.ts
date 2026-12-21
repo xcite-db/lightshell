@@ -575,6 +575,15 @@ async function main(): Promise<void> {
   const whole = await fetch(base + txt!.url);
   check('file served over HTTP', whole.status === 200 && (await whole.text()) === 'hello file browser');
   check('served files are sandboxed', /sandbox/.test(whole.headers.get('content-security-policy') ?? ''));
+  // A browser's PDF reader does not start in a sandbox; an HTML file named like one is still not a page.
+  writeFileSync(join(filesDir, 'doc.pdf'), '<script>alert(1)</script>');
+  const pdf = await fetch(base + txt!.url.replace(/b\.txt$/, 'doc.pdf'));
+  check(
+    'a PDF is served as one, without the sandbox',
+    pdf.status === 200 && pdf.headers.get('content-type') === 'application/pdf' && !pdf.headers.get('content-security-policy') && pdf.headers.get('x-content-type-options') === 'nosniff',
+    [...pdf.headers],
+  );
+  rmSync(join(filesDir, 'doc.pdf'));
   const part = await fetch(base + txt!.url, { headers: { Range: 'bytes=6-9' } });
   check('range requests work', part.status === 206 && (await part.text()) === 'file', part.status);
   const ticketBase = base + txt!.url.slice(0, txt!.url.lastIndexOf('/'));

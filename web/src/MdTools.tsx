@@ -6,7 +6,7 @@ import type { KeyboardEvent, ReactNode } from 'react';
 type Area = HTMLTextAreaElement;
 
 /** Replaces a stretch of the text as typing would, so Ctrl+Z takes it back; then selects [selFrom, selTo). */
-function put(el: Area, from: number, to: number, text: string, selFrom: number, selTo = selFrom): void {
+export function put(el: Area, from: number, to: number, text: string, selFrom: number, selTo = selFrom): void {
   el.focus();
   el.setSelectionRange(from, to);
   // Deprecated, and still the only way to change a text box that its undo history follows.
