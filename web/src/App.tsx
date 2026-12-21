@@ -1370,7 +1370,10 @@ export function App() {
         )}
         {c.info && (
           <div className="foot" title={c.info.shell}>
-            {c.info.platform} · v{c.info.version}
+            {c.info.platform} · v{c.info.version} ·{' '}
+            <a href="https://github.com/xcite-db" target="_blank" rel="noreferrer" title="lightshell is made by XCiteDB">
+              by XCiteDB
+            </a>
           </div>
         )}
       </aside>
