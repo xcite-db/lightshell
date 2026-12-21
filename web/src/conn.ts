@@ -403,6 +403,15 @@ class Conn {
   updateProblem: string | null = null;
   private updateTimer = 0;
 
+  /** Whether the server box (version, update, restart) is open in the sidebar. */
+  updateOpen = sessionStorage.getItem(UPDATING_KEY) === '1';
+
+  showUpdate(open: boolean): void {
+    this.updateOpen = open;
+    if (open) this.checkUpdate();
+    this.notify();
+  }
+
   /** Asks whether a newer lightshell is there: now with `fresh`, else what was found lately. */
   checkUpdate(fresh = false): void {
     this.updateProblem = null;

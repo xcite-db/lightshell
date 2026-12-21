@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { GhIssue, GitBranch, ProjectView, TabType } from '../../server/src/protocol.ts';
-import { conn } from './conn.ts';
+import { conn, useConn } from './conn.ts';
 import { hub, mayDisturb } from './hub.ts';
 import { tabGlyph } from './NewTab.tsx';
 
@@ -46,6 +46,7 @@ export function Palette({
   onPickTab: (proj: string, tab: string) => void;
   onClose: () => void;
 }) {
+  const update = useConn().update;
   const [text, setText] = useState('');
   const [at, setAt] = useState(0);
   const [files, setFiles] = useState<{ root: string; files: string[] } | null>(null);
@@ -98,8 +99,10 @@ export function Palette({
         out.push({ kind: 'File', label: f.slice(slash + 1), sub: f.slice(0, Math.max(0, slash)), also: f, run: () => conn.send({ type: 'fsReveal', proj, path: f, base: files!.root }) });
       }
     }
+    const can = !!update && update.available > 0 && !update.blocked && !update.error;
+    out.push({ kind: 'Server', label: can ? 'Update lightshell and restart…' : 'Restart lightshell…', sub: 'opens the server box', also: 'restart update upgrade server version', run: () => conn.showUpdate(true) });
     return out;
-  }, [projects, proj, files, branches, issues]);
+  }, [projects, proj, files, branches, issues, update]);
 
   const shown = useMemo(() => {
     const words = text.toLowerCase().split(/\s+/).filter(Boolean);

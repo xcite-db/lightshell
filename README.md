@@ -87,9 +87,12 @@ Options (flags or environment variables):
 
 ### Updating and restarting
 
-The version at the foot of the sidebar opens a small box. It says whether a
-newer lightshell is there (the server looks when a browser connects and every
-six hours; **Look again** looks now) and lists what is new.
+The server button at the top of the sidebar, beside the name (the connection
+dot with a ⚙), opens a small box about the server. The server looks for a
+newer lightshell when a browser connects and every six hours (**Look again**
+looks now); when one is there the button shows an **Update** pill by itself,
+and the box lists what is new. The box also opens from the version at the
+foot of the sidebar, and from Ctrl+K by typing “restart” or “update”.
 
 The box has one button, which does what there is to do:
 

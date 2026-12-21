@@ -822,11 +822,33 @@ function NetworkBox({ networks, port, hasPassword }: { networks: NetworkView[]; 
   );
 }
 
-/** At the foot of the sidebar: the version, whether a newer one is there, and updating or restarting the server. */
-function UpdateBox() {
+/** Beside the name in the sidebar: how the connection is, and the way to restarting and updating the server. */
+function ServerButton() {
   const c = useConn();
   const u = c.update;
-  const [open, setOpen] = useState(() => sessionStorage.getItem(UPDATING_KEY) === '1');
+  const can = !!u && u.available > 0 && !u.blocked && !u.error;
+  const going = !!u?.running;
+  return (
+    <button
+      className={`ghost server-btn${can ? ' has' : ''}`}
+      aria-expanded={c.updateOpen}
+      title={`Server: ${c.status}${can ? `. A newer lightshell is there (${u.available} new).` : ''}\nClick to restart or update lightshell`}
+      onClick={() => conn.showUpdate(!c.updateOpen)}
+    >
+      {going ? <span className="spinner" /> : can ? <span className="pill">Update</span> : null}
+      <span className={`dot ${c.status}`} />
+      <span className="gear" aria-hidden>
+        ⚙
+      </span>
+    </button>
+  );
+}
+
+/** Under the sidebar's head, opened from the server button there: the version, whether a newer one is there, and updating or restarting the server. */
+function ServerBox() {
+  const c = useConn();
+  const u = c.update;
+  const open = c.updateOpen;
   /** Since when the server has been away for a restart asked for here. */
   const [away, setAway] = useState(0);
   const [, tick] = useState(0);
@@ -860,33 +882,16 @@ function UpdateBox() {
   };
   const unit = u?.install === 'npm' ? 'version' : 'commit';
   const newThings = u ? `${u.available} new ${unit}${u.available === 1 ? '' : 's'}` : '';
-  const label = `v${c.info.version}`;
-  if (!open)
-    return (
-      <>
-      <button
-        className={`link update-closed${can ? ' has' : ''}`}
-        title={can ? `A newer lightshell is there: ${newThings}. Click to see it and update.` : 'Look for a newer lightshell, or restart the server'}
-        onClick={() => {
-          setOpen(true);
-          conn.checkUpdate();
-        }}
-      >
-        {label}
-        {can ? ' · update available' : ''}
-      </button>
-      {can ? <br /> : ' · '}
-      </>
-    );
+  if (!open) return null;
   return (
     <div className="update-box" role="group" aria-label="Update or restart lightshell">
       <div className="row head">
         <b>
-          lightshell {c.info.version}
+          Server · lightshell {c.info.version}
           {u?.current && u.install === 'git' ? <span className="muted"> ({u.current})</span> : null}
         </b>
-        <button className="link" onClick={() => setOpen(false)}>
-          Close
+        <button className="ghost small close" aria-label="Close" title="Close" onClick={() => conn.showUpdate(false)}>
+          ×
         </button>
       </div>
       {u?.running ? (
@@ -1578,8 +1583,9 @@ export function App() {
       <aside className="sidebar" style={narrow ? undefined : { width: sideWidth }} aria-hidden={narrow && !drawer ? true : undefined}>
         <div className="brand">
           lightshell
-          <span className={`dot ${c.status}`} title={c.status} />
+          <ServerButton />
         </div>
+        <ServerBox />
         <nav>
           {c.projects.map((p) => (
             <div
@@ -1636,8 +1642,11 @@ export function App() {
         )}
         {c.info && (
           <div className="foot" title={c.info.shell}>
-            <UpdateBox />
             {c.info.platform} ·{' '}
+            <button className="link" title="Restart or update lightshell" onClick={() => conn.showUpdate(!c.updateOpen)}>
+              v{c.info.version}
+            </button>{' '}
+            ·{' '}
             <a href="https://github.com/xcite-db" target="_blank" rel="noreferrer" title="lightshell is made by XCiteDB">
               by XCiteDB
             </a>
