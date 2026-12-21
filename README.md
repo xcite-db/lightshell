@@ -85,6 +85,41 @@ Options (flags or environment variables):
 | | `LIGHTSHELL_CODEX` | `codex` found on `PATH`; for [Codex tabs](#codex-tabs) |
 | | `LIGHTSHELL_AGENTS` | none; files of [other agents](#other-agents) to offer beside Claude |
 
+### Updating and restarting
+
+The version at the foot of the sidebar opens a small box. It says whether a
+newer lightshell is there (the server looks when a browser connects and every
+six hours; **Look again** looks now) and lists what is new.
+
+The box has one button, which does what there is to do:
+
+- When a newer version is there it reads **Update and restart**: it brings
+  the new version in and starts the server again with the options it was
+  started with. In a git checkout that is `git pull --ff-only`, `npm install`
+  and `npm run build`, with what they print shown as they run. The server
+  keeps running through all of it and stops only when every step went well:
+  an update that fails changes nothing about what is running. The page
+  reconnects by itself and loads the new client.
+- Otherwise it reads **Restart**: it only stops the server and starts it
+  again, for example after building by hand. While an update is there,
+  **Restart without updating** does the same.
+
+Both stop everything running in tabs (shells, commands, agents in the middle
+of a turn; their history and conversations are kept), so both ask first and
+name the tabs that are busy.
+
+An update is refused when lightshell's folder has changes that are not
+committed or commits of its own; settle that by hand there. A server started
+from a terminal is, after a restart, no longer attached to that terminal: what
+it prints goes to `update/server.log` in the data folder, next to
+`update/update.log`. Under the systemd unit below, systemd starts it again;
+anything else that restarts lightshell when it stops should set
+`LIGHTSHELL_SUPERVISED=1`, and then a restart exits with code 75 and starts
+nothing itself.
+
+lightshell is not on npm yet. When it is, a copy installed with
+`npm install -g` will be updated from the registry by the same button.
+
 ### Using it from another computer
 
 By default only the computer running the server can connect. Other computers
@@ -657,6 +692,7 @@ npm run test:claude -w server   # live Claude tab test; uses the signed-in accou
 - `server/src/git.ts`: what Changes tabs show and do (status, differences, commit, branches, push, pull, merge), and worktrees
 - `server/src/github.ts`: GitHub through `gh`: repositories, issues, pull requests, workflow runs
 - `server/src/suggest.ts`: commit messages written by Claude
+- `server/src/update.ts` and `server/updater.mjs`: looking for a newer lightshell, and the program that brings it in and starts the server again
 - `server/src/browser.ts`: the server-side browser behind Browser tabs
 - `server/src/browsertools.ts`: the browser tools given to Claude tabs
 - `server/src/auth.ts`: access token, password and wrong-guess limits

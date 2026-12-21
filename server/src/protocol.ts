@@ -593,6 +593,34 @@ export interface ServerInfo {
   hasPassword: boolean;
   /** The agents an agent tab can run, the default first. */
   agents: AgentInfo[];
+  /** Changes when the web client the server hands out does; a page from another build reloads itself. */
+  build?: string;
+}
+
+/** Whether a newer lightshell is there to be had, and how bringing it in is going. */
+export interface UpdateState {
+  /** How this lightshell was installed, which decides where a newer one comes from. `none`: neither. */
+  install: 'git' | 'npm' | 'none';
+  version: string;
+  /** What runs now and what is the newest: commits of a git checkout, versions from npm. */
+  current?: string;
+  latest?: string;
+  /** How many commits (git) or versions (npm: 1) newer the newest is. */
+  available: number;
+  /** What is new, a line each. */
+  notes?: string[];
+  /** Why it cannot be updated from here, when it cannot. */
+  blocked?: string;
+  /** Why the last look for a newer one failed. */
+  error?: string;
+  /** When it was last looked for. */
+  checked?: number;
+  /** Something else starts the server again when it stops (systemd), so a restart only stops it. */
+  supervised?: boolean;
+  /** An update or restart on its way: the step it is at and the end of what was printed. */
+  running?: { step: string; n?: number; of?: number; log: string; restarting?: boolean };
+  /** How the last update or restart ended. */
+  last?: { ok: boolean; at: number; text: string; log?: string };
 }
 
 /** A network other computers could reach lightshell on: one this computer is on now, or one it remembers. */
@@ -736,6 +764,10 @@ export type ClientMsg =
   | { type: 'gitOp'; proj: string; tab?: string; id: number; ask: GitAsk }
   /** Answered by ghAnswer. The account question needs no project. */
   | { type: 'gh'; proj?: string; tab?: string; id: number; ask: GhAsk }
+  /** Asks whether a newer lightshell is there; `fresh` looks now instead of taking what was found lately. Answered by update. */
+  | { type: 'updateCheck'; fresh?: boolean }
+  /** Brings lightshell up to date and restarts it, or with `restartOnly` just restarts it. Everything running in tabs stops. */
+  | { type: 'updateRun'; restartOnly?: boolean }
   /** Lists the folders inside a folder, for picking a project directory. No path means the home folder. */
   | { type: 'dirList'; id: number; path?: string }
   /** Sets or changes the password, or removes it with `password: null`. `current` is needed when one is set. */
@@ -747,6 +779,8 @@ export type ServerMsg =
   /** `token` is sent after a password sign-in, for the browser to keep. */
   | { type: 'authOk'; info: ServerInfo; token?: string }
   | { type: 'authFailed'; message?: string }
+  /** Sent to everyone as an update goes on; `problem` only to who asked for something that was refused. */
+  | { type: 'update'; state: UpdateState; problem?: string }
   /** Answer to dirList: the folders in `path`. On Windows '' lists the drives. */
   | { type: 'dirListed'; id: number; path: string; parent: string | null; folders: { name: string; path: string }[]; truncated: boolean; error?: string }
   /** Answer to setPassword. On success `token` is the new access token, for this browser to keep. */

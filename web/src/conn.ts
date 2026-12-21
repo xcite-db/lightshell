@@ -14,6 +14,7 @@ import type {
   ClientMsg,
   GhAsk,
   GhRun,
+  UpdateState,
   GitAsk,
   Worktree,
   CommandRec,
@@ -71,6 +72,9 @@ export interface WorktreeState {
 type FsListMsg = Extract<ServerMsg, { type: 'fsList' }>;
 export type GitDone = Extract<ServerMsg, { type: 'gitDone' }>;
 export type GhAnswer = Extract<ServerMsg, { type: 'ghAnswer' }>;
+/** Set in sessionStorage while the server restarts for an update. */
+export const UPDATING_KEY = 'lightshell.updating';
+
 export type GitBranchList = Extract<ServerMsg, { type: 'gitBranches' }>;
 export type GitLogMsg = Extract<ServerMsg, { type: 'gitLog' }>;
 export type GitShowMsg = Extract<ServerMsg, { type: 'gitShow' }>;
@@ -393,6 +397,24 @@ class Conn {
   lan: { networks: NetworkView[]; port: number } | null = null;
 
   /** Allows or blocks other computers on a network, or with null forgets it. */
+  /** Whether a newer lightshell is there, and how an update or restart is going. */
+  update: UpdateState | null = null;
+  /** Why the server refused the last update or restart asked for. */
+  updateProblem: string | null = null;
+  private updateTimer = 0;
+
+  /** Asks whether a newer lightshell is there: now with `fresh`, else what was found lately. */
+  checkUpdate(fresh = false): void {
+    this.updateProblem = null;
+    this.send({ type: 'updateCheck', fresh });
+  }
+
+  /** Brings lightshell up to date and restarts the server, or only restarts it. */
+  runUpdate(restartOnly = false): void {
+    this.updateProblem = null;
+    this.send({ type: 'updateRun', restartOnly });
+  }
+
   setNetwork(id: string, allow: boolean | null): void {
     this.send({ type: 'lanSet', id, allow });
   }
@@ -708,8 +730,18 @@ class Conn {
         return;
       }
       case 'authOk':
+        // The server came back with another web client than this page is: take the new one.
+        if (this.info?.build && m.info.build && this.info.build !== m.info.build) {
+          location.reload();
+          return;
+        }
         this.status = 'online';
         this.info = m.info;
+        this.send({ type: 'updateCheck' });
+        // Also while nobody asks: a server that runs for weeks should say when it is behind.
+        this.updateTimer ||= window.setInterval(() => {
+          if (this.status === 'online') this.send({ type: 'updateCheck' });
+        }, 6 * 3600_000);
         this.lan = null;
         this.retry = 0;
         if (m.token) {
@@ -736,6 +768,12 @@ class Conn {
         break;
       case 'lan':
         this.lan = { networks: m.networks, port: m.port };
+        break;
+      case 'update':
+        this.update = m.state;
+        if (m.problem) this.updateProblem = m.problem;
+        // Remembered across the page reload a new version brings, to show how it went.
+        if (m.state.running?.restarting) sessionStorage.setItem(UPDATING_KEY, '1');
         break;
       case 'projects': {
         const first = !this.projects.length || !this.repoTimer;

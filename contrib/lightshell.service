@@ -17,6 +17,8 @@ Wants=network-online.target
 
 [Service]
 ExecStart=/usr/bin/env node %h/lightshell/server/dist/index.js --lan --https
+# Says that systemd starts it again, so the Update and Restart buttons only stop it.
+Environment=LIGHTSHELL_SUPERVISED=1
 Restart=on-failure
 RestartSec=3
 # Shells started by lightshell keep running programs; give them time to stop.

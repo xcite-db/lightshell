@@ -36,6 +36,7 @@ import { selfSigned } from './selfsign.js';
 import { detectShell } from './shell.js';
 import { LmdbStore } from './store.js';
 import { useLocalTools } from './tools.js';
+import { buildOf, Updater } from './update.js';
 
 const VERSION = '0.1.0';
 
@@ -134,6 +135,7 @@ try {
   process.exit(2);
 }
 const manager = new Manager(store, shell, broadcast, new BrowserHost(join(dataDir, 'browser-profile')));
+const updater = new Updater(dataDir, VERSION, broadcast, (code) => void stop(code));
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -462,6 +464,15 @@ async function handle(ws: WebSocket, viewer: Viewer, m: ClientMsg): Promise<void
       void lan?.refresh();
       return;
     }
+    case 'updateCheck':
+      return send(ws, { type: 'update', state: await updater.check(!!m.fresh) });
+    case 'updateRun':
+      try {
+        await updater.start(!!m.restartOnly);
+      } catch (err) {
+        send(ws, { type: 'update', state: updater.state(), problem: err instanceof Error ? err.message : String(err) });
+      }
+      return;
     case 'lanSet': {
       if (!lan || !ownClients.has(ws)) throw new Error('Which networks are allowed can be changed only on the computer running lightshell.');
       if (m.allow === true && !auth.hasPassword) throw new Error('Set a password first: other computers sign in with it.');
@@ -532,7 +543,7 @@ wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
           clients.add(ws);
           send(ws, {
             type: 'authOk',
-            info: { platform: process.platform, home: homedir(), shell: shell.path, version: VERSION, hasPassword: auth.hasPassword, agents: agentInfos() },
+            info: { platform: process.platform, home: homedir(), shell: shell.path, version: VERSION, hasPassword: auth.hasPassword, agents: agentInfos(), build: buildOf(webDir, VERSION) },
             // Lets the browser stay signed in without keeping the password.
             token: result.byPassword ? auth.token : undefined,
           });
@@ -558,7 +569,7 @@ wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
   ws.on('error', () => ws.close());
 });
 
-async function stop(): Promise<void> {
+async function stop(code = 0): Promise<void> {
   if (stopping) return;
   stopping = true;
   asking?.cancel();
@@ -570,8 +581,8 @@ async function stop(): Promise<void> {
   await store.close();
   // On Windows a normal exit can wait forever on a terminal helper that has already failed.
   // Everything is saved by now, so end the process outright there.
-  if (process.platform === 'win32') process.kill(process.pid);
-  process.exit(0);
+  if (process.platform === 'win32' && !code) process.kill(process.pid);
+  process.exit(code);
 }
 process.on('SIGINT', () => void stop());
 process.on('SIGTERM', () => void stop());

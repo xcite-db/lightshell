@@ -14,7 +14,7 @@ import qrcode from 'qrcode-generator';
 import type { GhAccount, NetworkView, ProjectView, ServerMsg, TabType } from '../../server/src/protocol.ts';
 import type { AnsiScreen, Style } from './ansi.ts';
 import { BrowserPane } from './Browser.tsx';
-import { ChangesPane } from './Changes.tsx';
+import { ago, ChangesPane } from './Changes.tsx';
 import { addClaudeDraft, ClaudePane } from './Claude.tsx';
 import { NewTabMenu, tabGlyph, tabKinds } from './NewTab.tsx';
 import { NARROW, TOUCH, useMedia } from './media.ts';
@@ -26,7 +26,7 @@ import { LinksContext, PathContext, PathText, type TabLinks } from './paths.tsx'
 import { Splitter, useStoredWidth } from './Splitter.tsx';
 import { FullScreen } from './Term.tsx';
 import { treeName, treeOf, Worktrees } from './Worktrees.tsx';
-import { conn, useConn, type CmdView, type TabState } from './conn.ts';
+import { conn, UPDATING_KEY, useConn, type CmdView, type TabState } from './conn.ts';
 
 type TabView = ProjectView['tabs'][number];
 
@@ -822,6 +822,163 @@ function NetworkBox({ networks, port, hasPassword }: { networks: NetworkView[]; 
   );
 }
 
+/** At the foot of the sidebar: the version, whether a newer one is there, and updating or restarting the server. */
+function UpdateBox() {
+  const c = useConn();
+  const u = c.update;
+  const [open, setOpen] = useState(() => sessionStorage.getItem(UPDATING_KEY) === '1');
+  /** Since when the server has been away for a restart asked for here. */
+  const [away, setAway] = useState(0);
+  const [, tick] = useState(0);
+  const logRef = useRef<HTMLPreElement>(null);
+  const restarting = !!u?.running?.restarting;
+  useEffect(() => {
+    if (restarting && !away) setAway(Date.now());
+    if (!restarting && c.status === 'online' && away) setAway(0);
+  }, [restarting, c.status, away]);
+  useEffect(() => {
+    if (!away) return;
+    const t = window.setInterval(() => tick((n) => n + 1), 5000);
+    return () => clearInterval(t);
+  }, [away]);
+  useEffect(() => {
+    if (u?.last) sessionStorage.removeItem(UPDATING_KEY);
+  }, [u?.last]);
+  useEffect(() => {
+    if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
+  }, [u?.running?.log]);
+  if (!c.info) return null;
+
+  const can = !!u && u.available > 0 && !u.blocked && !u.error;
+  const busy = c.projects.flatMap((p) => p.tabs.filter((t) => t.busy).map((t) => `${p.name} › ${t.title}`));
+  const go = (restartOnly: boolean) => {
+    const what = restartOnly ? 'Restart lightshell?' : `Update lightshell (${newThings}) and restart it?`;
+    const cost =
+      'Everything running in tabs stops with the server: shells, commands and agents in the middle of a turn. What they printed and the conversations are kept.' +
+      (busy.length ? `\n\nBusy now: ${busy.join(', ')}` : '\n\nNothing is busy now.');
+    if (window.confirm(`${what}\n\n${cost}`)) conn.runUpdate(restartOnly);
+  };
+  const unit = u?.install === 'npm' ? 'version' : 'commit';
+  const newThings = u ? `${u.available} new ${unit}${u.available === 1 ? '' : 's'}` : '';
+  const label = `v${c.info.version}`;
+  if (!open)
+    return (
+      <>
+      <button
+        className={`link update-closed${can ? ' has' : ''}`}
+        title={can ? `A newer lightshell is there: ${newThings}. Click to see it and update.` : 'Look for a newer lightshell, or restart the server'}
+        onClick={() => {
+          setOpen(true);
+          conn.checkUpdate();
+        }}
+      >
+        {label}
+        {can ? ' · update available' : ''}
+      </button>
+      {can ? <br /> : ' · '}
+      </>
+    );
+  return (
+    <div className="update-box" role="group" aria-label="Update or restart lightshell">
+      <div className="row head">
+        <b>
+          lightshell {c.info.version}
+          {u?.current && u.install === 'git' ? <span className="muted"> ({u.current})</span> : null}
+        </b>
+        <button className="link" onClick={() => setOpen(false)}>
+          Close
+        </button>
+      </div>
+      {u?.running ? (
+        <>
+          <div className="row" role="status">
+            <span className="spinner" />
+            {restarting ? 'Restarting…' : `${u.running.step}…${u.running.of ? ` (step ${u.running.n} of ${u.running.of})` : ''}`}
+          </div>
+          {restarting && (
+            <div className="muted">
+              {away && Date.now() - away > 60_000
+                ? 'It has not come back. On the server, look at update.log and server.log in the update folder of its data folder (~/.lightshell/data/update), and start lightshell by hand.'
+                : 'This page reconnects by itself when the server is back.'}
+            </div>
+          )}
+          {u.running.log && (
+            <pre className="update-log" ref={logRef}>
+              {u.running.log}
+            </pre>
+          )}
+        </>
+      ) : !u ? (
+        <div className="muted">Looking…</div>
+      ) : (
+        <>
+          {u.last && (
+            <div className={u.last.ok ? 'said ok' : 'said bad'} role="status">
+              {u.last.text}
+            </div>
+          )}
+          {u.last && !u.last.ok && u.last.log && <pre className="update-log">{u.last.log}</pre>}
+          {c.updateProblem && (
+            <div className="said bad" role="alert">
+              {c.updateProblem}
+            </div>
+          )}
+          {u.install === 'none' ? (
+            <div className="muted">This copy is neither a git checkout nor installed with npm, so it cannot update itself.</div>
+          ) : u.error ? (
+            <div className="said bad">Could not look for a newer version: {u.error}</div>
+          ) : u.available ? (
+            <>
+              <div>
+                {newThings[0].toUpperCase() + newThings.slice(1)}
+                {u.latest ? <span className="muted"> ({u.latest})</span> : null}
+              </div>
+              {!!u.notes?.length && (
+                <ul className="update-notes">
+                  {u.notes.slice(0, 8).map((n, i) => (
+                    <li key={i}>{n}</li>
+                  ))}
+                  {u.notes.length > 8 || u.available > u.notes.length ? <li className="muted">and {u.available - Math.min(8, u.notes.length)} more</li> : null}
+                </ul>
+              )}
+              {u.blocked && <div className="said bad">{u.blocked}</div>}
+            </>
+          ) : (
+            <div className="muted">
+              {u.blocked ?? 'This is the newest version.'}
+              {u.checked ? ` Looked ${ago(u.checked)}.` : ''}
+            </div>
+          )}
+          <div className="row">
+            {/* One button: it updates when there is something to update to, and only restarts otherwise. */}
+            <button
+              className={can ? 'primary small' : 'ghost bordered small'}
+              title={
+                !can
+                  ? 'Stops the server and starts it again with the same options, for example after building by hand'
+                  : u.install === 'npm'
+                    ? 'Installs the newest version with npm, then restarts the server'
+                    : 'Pulls, runs npm install and npm run build, and restarts the server when all of it went well'
+              }
+              onClick={() => go(!can)}
+            >
+              {can ? 'Update and restart' : 'Restart'}
+            </button>
+            <button className="ghost small" onClick={() => conn.checkUpdate(true)}>
+              Look again
+            </button>
+          </div>
+          {can && (
+            <button className="link" title="Stops the server and starts it again as it is, without bringing in the new version" onClick={() => go(true)}>
+              Restart without updating
+            </button>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
 // ---------- inline rename ----------
 
 function Editable({ value, onSave, className }: { value: string; onSave: (v: string) => void; className?: string }) {
@@ -1479,7 +1636,8 @@ export function App() {
         )}
         {c.info && (
           <div className="foot" title={c.info.shell}>
-            {c.info.platform} · v{c.info.version} ·{' '}
+            <UpdateBox />
+            {c.info.platform} ·{' '}
             <a href="https://github.com/xcite-db" target="_blank" rel="noreferrer" title="lightshell is made by XCiteDB">
               by XCiteDB
             </a>

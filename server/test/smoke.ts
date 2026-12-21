@@ -157,6 +157,23 @@ async function main(): Promise<void> {
     process.env.FAKE_GH_DIR = join(dataDir, 'github');
   }
   process.env.LIGHTSHELL_NO_FETCH = '1';
+  // lightshell's own folder is played by a small checkout, so updating it changes nothing real.
+  const selfUp = join(dataDir, 'self-upstream');
+  const selfDir = join(dataDir, 'self');
+  const selfGit = (dir: string, ...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] }).toString();
+  const canUpdate = process.platform !== 'win32';
+  if (canUpdate) {
+    mkdirSync(selfUp, { recursive: true });
+    selfGit(selfUp, 'init', '--quiet', '-b', 'main');
+    writeFileSync(join(selfUp, 'package.json'), JSON.stringify({ name: 'self', version: '1.0.0', private: true, scripts: { build: 'node -e "process.exit(require(\'fs\').existsSync(\'broken\')?1:0)"' } }));
+    writeFileSync(join(selfUp, 'notes.txt'), 'one\n');
+    selfGit(selfUp, 'add', '-A');
+    selfGit(selfUp, 'commit', '--quiet', '-m', 'first');
+    selfGit(dataDir, 'clone', '--quiet', selfUp, selfDir);
+    process.env.LIGHTSHELL_UPDATE_ROOT = selfDir;
+    // As under systemd: the server leaves, and is not started again by the updater.
+    process.env.LIGHTSHELL_SUPERVISED = '1';
+  }
   // A second agent beside Claude, which answers by itself.
   process.env.LIGHTSHELL_AGENTS = join(here, 'echo-agent.ts');
   // Codex is played by a script that prints what the real one prints.
@@ -1463,6 +1480,59 @@ async function main(): Promise<void> {
   c.send({ type: 'deleteProject', proj });
   await c.wait((m) => m.type === 'projects' && m.projects.length === 0);
   check('tab and project can be deleted', c.projects.length === 0);
+
+  // ---- updating lightshell itself ----
+  if (canUpdate) {
+    type Up = Extract<ServerMsg, { type: 'update' }>;
+    const look = async () => {
+      const got = c.wait<Up>((m) => m.type === 'update', 30_000);
+      c.send({ type: 'updateCheck', fresh: true });
+      return got;
+    };
+    let up = await look();
+    check('a checkout that is current says so', up.state.install === 'git' && up.state.available === 0 && !!up.state.current && !up.state.blocked && up.state.supervised === true, up);
+    writeFileSync(join(selfUp, 'broken'), '');
+    selfGit(selfUp, 'add', '-A');
+    selfGit(selfUp, 'commit', '--quiet', '-m', 'Break the build');
+    selfGit(selfDir, 'fetch', '--quiet');
+    up = await look();
+    check('a newer version is found, with what is new', up.state.available === 1 && up.state.notes?.[0] === 'Break the build' && up.state.latest !== up.state.current, up);
+    writeFileSync(join(selfDir, 'notes.txt'), 'mine\n');
+    up = await look();
+    check('changes in its folder stand in the way', /not committed/.test(up.state.blocked ?? ''), up);
+    let refused = c.wait<Up>((m) => m.type === 'update' && !!m.problem);
+    c.send({ type: 'updateRun' });
+    check('and the update is refused', /not committed/.test((await refused).problem ?? ''));
+    writeFileSync(join(selfDir, 'notes.txt'), 'one\n');
+    let ended = c.wait<Up>((m) => m.type === 'update' && !!m.state.last, 90_000);
+    c.send({ type: 'updateRun' });
+    up = await ended;
+    check(
+      'an update whose build fails restarts nothing',
+      up.state.last?.ok === false && /Build failed/.test(up.state.last.text) && /npm run build/.test(up.state.last.log ?? '') && !up.state.running && existsSync(join(selfDir, 'broken')),
+      up,
+    );
+    up = await look();
+    check('and the server goes on as before', up.state.available === 0, up);
+    refused = c.wait<Up>((m) => m.type === 'update' && !!m.problem);
+    c.send({ type: 'updateRun' });
+    check('there is nothing to update to when it is current', /newest/.test((await refused).problem ?? ''));
+    rmSync(join(selfUp, 'broken'));
+    selfGit(selfUp, 'add', '-A');
+    selfGit(selfUp, 'commit', '--quiet', '-m', 'Mend the build');
+    selfGit(selfDir, 'fetch', '--quiet');
+    const left = new Promise<number | null>((res) => server.proc.once('exit', res));
+    ended = c.wait<Up>((m) => m.type === 'update' && !!m.state.running?.restarting, 90_000);
+    c.send({ type: 'updateRun' });
+    up = await ended;
+    const code = await left;
+    check('a good update stops the server to be started again', code === 75 && !existsSync(join(selfDir, 'broken')) && /npm run build/.test(up.state.running?.log ?? ''), [code, up]);
+    c.close();
+    server = await startServer();
+    await c.connect(server.token);
+    up = await look();
+    check('the server that comes up says it was updated', up.state.last?.ok === true && /updated and restarted/.test(up.state.last.text), up);
+  }
 
   c.close();
   await stopServer(server);
