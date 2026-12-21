@@ -1033,6 +1033,8 @@ export function ChangesPane({ proj, tab, onNewTab }: { proj: string; tab: TabVie
             <textarea
               rows={Math.min(8, Math.max(2, message.split('\n').length))}
               value={message}
+              aria-busy={writing}
+              className={writing && !message.trim() ? 'awaiting' : undefined}
               placeholder={sum.files.length ? (writing ? 'Claude is writing a message…' : sum.merging ? 'Message for the merge commit' : 'What did you change? (commit message)') : 'Nothing to commit'}
               aria-label="Commit message"
               disabled={!sum.files.length}
@@ -1044,7 +1046,12 @@ export function ChangesPane({ proj, tab, onNewTab }: { proj: string; tab: TabVie
                 }
               }}
             />
-            {draft?.text && draft.text === message && (
+            {writing && (
+              <div className="drafted writing" role="status">
+                <span className="spinner" /> Writing a commit message from the changes… It appears here in a few seconds; what you type yourself is kept.
+              </div>
+            )}
+            {!writing && draft?.text && draft.text === message && (
               <div className="drafted">
                 Written by Claude from the changes
                 {draft.from?.issue ? `, issue #${draft.from.issue}` : ''}

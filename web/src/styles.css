@@ -1083,6 +1083,9 @@ button.danger-text { color: var(--bad); }
 
 /* --- commit messages written by Claude --- */
 .commit-box .drafted { color: var(--muted); font-size: 11px; }
+.commit-box .drafted.writing { display: flex; align-items: center; gap: 6px; color: var(--accent); font-size: 12px; }
+.commit-box .drafted.writing .spinner { flex: none; }
+.commit-box textarea.awaiting { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); border-style: dashed; }
 .commit-box .auto { display: flex; align-items: center; gap: 4px; color: var(--muted); font-size: 12px; white-space: nowrap; }
 
 /* --- shell tabs: passwords and programs that read single keys --- */
