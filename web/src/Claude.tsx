@@ -103,6 +103,32 @@ function questionsOf(e: ToolEvent): Question[] {
     }));
 }
 
+/**
+ * The reply while it is being written. All of it is parsed again each time it is drawn, which
+ * gets slow for a long one when done on every frame, so it is redrawn a few times a second.
+ */
+function LiveReply({ text }: { text: string }) {
+  const [shown, setShown] = useState(text);
+  const latest = useRef(text);
+  latest.current = text;
+  const timer = useRef(0);
+  useEffect(() => {
+    if (timer.current) return;
+    timer.current = window.setTimeout(() => {
+      timer.current = 0;
+      setShown(latest.current);
+    }, 120);
+  }, [text]);
+  useEffect(
+    () => () => {
+      window.clearTimeout(timer.current);
+      timer.current = 0;
+    },
+    [],
+  );
+  return useMemo(() => <Markdown text={shown} />, [shown]);
+}
+
 const Questions = memo(function Questions({ e, proj, tab }: { e: ToolEvent; proj: string; tab: string }) {
   const qs = questionsOf(e);
   const asking = e.perm === 'pending';
@@ -914,7 +940,7 @@ export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; s
           </PathContext.Provider>
           {state.live && (
             <div className="msg assistant live">
-              <Markdown text={state.live} />
+              <LiveReply text={state.live} />
             </div>
           )}
           {busy && !state.live && (

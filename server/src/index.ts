@@ -122,9 +122,40 @@ const ownClients = new Set<WebSocket>();
 const send = (ws: WebSocket, msg: ServerMsg) => {
   if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(msg));
 };
+/** The tabs each browser has asked about, as proj/tab; what a tab shows is sent only to those. */
+const watching = new WeakMap<WebSocket, Set<string>>();
+/** What only someone with the tab loaded has a use for: output as it comes, and the state around a conversation. */
+const TAB_ONLY = new Set(['output', 'term', 'ttyMode', 'cmdStart', 'claudeDelta', 'claudeTasks', 'claudeContext', 'claudeQueue', 'claudeCommands', 'claudeModels']);
+
+/**
+ * What a browser that has not loaded the tab gets of a conversation entry: only the two that mark
+ * the tab (a turn ended, an approval is waited for), without the bulk.
+ */
+function markOnly(msg: Extract<ServerMsg, { type: 'claudeEvent' }>): ServerMsg | undefined {
+  const e = msg.event;
+  if (e.k === 'result') return msg;
+  if (e.k === 'tool' && e.perm === 'pending') return { ...msg, event: { ...e, input: undefined, result: undefined } };
+  return undefined;
+}
+
 const broadcast = (msg: ServerMsg) => {
-  const text = JSON.stringify(msg);
-  for (const ws of clients) if (ws.readyState === ws.OPEN) ws.send(text);
+  const scoped = msg.type === 'claudeEvent' || TAB_ONLY.has(msg.type);
+  const k = scoped ? `${(msg as { proj: string }).proj}/${(msg as { tab: string }).tab}` : '';
+  let full: string | undefined;
+  let mark: string | null | undefined;
+  for (const ws of clients) {
+    if (ws.readyState !== ws.OPEN) continue;
+    if (!scoped || watching.get(ws)?.has(k)) {
+      ws.send((full ??= JSON.stringify(msg)));
+      continue;
+    }
+    if (msg.type !== 'claudeEvent') continue;
+    if (mark === undefined) {
+      const slim = markOnly(msg);
+      mark = slim ? JSON.stringify(slim) : null;
+    }
+    if (mark) ws.send(mark);
+  }
 };
 
 const shell = detectShell();
@@ -468,7 +499,7 @@ async function handle(ws: WebSocket, viewer: Viewer, m: ClientMsg): Promise<void
       return send(ws, { type: 'update', state: await updater.check(!!m.fresh) });
     case 'updateRun':
       try {
-        await updater.start(!!m.restartOnly);
+        await updater.start(!!m.restartOnly, !!m.build);
       } catch (err) {
         send(ws, { type: 'update', state: updater.state(), problem: err instanceof Error ? err.message : String(err) });
       }
@@ -554,6 +585,13 @@ wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
           }
         });
       return;
+    }
+    // Asking anything about a tab is what makes its content come here from then on.
+    const named = m as { proj?: unknown; tab?: unknown };
+    if (typeof named.proj === 'string' && typeof named.tab === 'string') {
+      let set = watching.get(ws);
+      if (!set) watching.set(ws, (set = new Set()));
+      set.add(`${named.proj}/${named.tab}`);
     }
     handle(ws, viewer, m).catch((err: unknown) => {
       send(ws, { type: 'error', message: err instanceof Error ? err.message : String(err) });

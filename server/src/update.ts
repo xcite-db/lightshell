@@ -7,7 +7,7 @@
 // and the new one start.
 
 import { execFile, spawn } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -76,6 +76,33 @@ const gitSource: Source = {
   ],
 };
 
+/** When anything in a folder was last changed; 0 when it is not there. */
+function newest(dir: string): number {
+  let at = 0;
+  try {
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, e.name);
+      at = Math.max(at, e.isDirectory() ? newest(path) : statSync(path).mtimeMs);
+    }
+  } catch {
+    /* not there */
+  }
+  return at;
+}
+
+/** Whether a checkout's sources were changed after it was last built. */
+function stale(): boolean {
+  const built = (file: string) => {
+    try {
+      return statSync(join(ROOT, file)).mtimeMs;
+    } catch {
+      return 0;
+    }
+  };
+  const [server, web] = [newest(join(ROOT, 'server', 'src')), newest(join(ROOT, 'web', 'src'))];
+  return (server > 0 && server > built('server/dist/index.js')) || (web > 0 && web > built('web/dist/index.html'));
+}
+
 /** Whether version `a` is newer than `b`: 1.10.0 is newer than 1.9.3. */
 export function newer(a: string, b: string): boolean {
   const parts = (v: string) => v.split(/[.+-]/).map((x) => Number(x) || 0);
@@ -112,7 +139,7 @@ function source(): Source | undefined {
 
 interface Status {
   id?: string;
-  what?: 'update' | 'restart';
+  what?: 'update' | 'build' | 'restart';
   state?: 'running' | 'failed' | 'restarting' | 'done';
   step?: string;
   n?: number;
@@ -148,7 +175,7 @@ export class Updater {
     // A server started by an update says so to whoever was waiting for it.
     const s = this.status();
     if (s.state === 'restarting' && Date.now() - (s.at ?? 0) < 10 * 60_000) {
-      this.last = { ok: true, at: Date.now(), text: s.what === 'restart' ? 'lightshell was restarted.' : 'lightshell was updated and restarted.' };
+      this.last = { ok: true, at: Date.now(), text: s.what === 'restart' ? 'lightshell was restarted.' : s.what === 'build' ? 'lightshell was built and restarted.' : 'lightshell was updated and restarted.' };
       writeFileSync(join(this.dir, 'status.json'), JSON.stringify({ ...s, state: 'done' }));
     }
   }
@@ -175,6 +202,7 @@ export class Updater {
       install: this.from?.kind ?? 'none',
       version: this.version,
       available: 0,
+      stale: (this.from?.kind === 'git' && stale()) || undefined,
       ...this.found,
       error: this.error,
       checked: this.checked,
@@ -208,10 +236,12 @@ export class Updater {
   }
 
   /** Starts the updater. It answers once that is on its way; the rest is told to everyone as it goes. */
-  async start(restartOnly: boolean): Promise<void> {
+  async start(restartOnly: boolean, build = false): Promise<void> {
     if (this.running) throw new Error('An update is on its way already.');
     let steps: Step[] = [];
-    if (!restartOnly) {
+    // Building what is there: for a checkout whose sources were changed by hand.
+    if (build) steps = [{ label: 'Build', cmd: 'npm', args: ['run', 'build'], cwd: ROOT }];
+    else if (!restartOnly) {
       if (!this.from) throw new Error('This lightshell is neither a git checkout nor installed with npm, so it cannot update itself.');
       const s = await this.check(true);
       if (s.error) throw new Error(s.error);
@@ -224,13 +254,13 @@ export class Updater {
     const log = join(this.dir, 'update.log');
     const copy = join(this.dir, 'updater.mjs');
     copyFileSync(UPDATER, copy);
-    writeFileSync(log, restartOnly ? '' : `Updating lightshell in ${ROOT}\n`);
+    writeFileSync(log, build ? `Building lightshell in ${ROOT}\n` : restartOnly ? '' : `Updating lightshell in ${ROOT}\n`);
     writeFileSync(join(this.dir, 'status.json'), JSON.stringify({ id, state: 'running', step: 'Starting', at: Date.now() }));
     writeFileSync(
       join(this.dir, 'job.json'),
       JSON.stringify({
         id,
-        what: restartOnly ? 'restart' : 'update',
+        what: build ? 'build' : restartOnly ? 'restart' : 'update',
         steps,
         log,
         status: join(this.dir, 'status.json'),

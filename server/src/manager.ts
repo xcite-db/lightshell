@@ -142,6 +142,21 @@ interface Running {
 /** What a terminal opened in the middle of a command is given of the output so far. */
 const REPLAY_CHARS = 200_000;
 
+/** Minutes from an environment variable; 0 switches the thing off. */
+function minutes(name: string, fallback: number): number {
+  const n = Number(process.env[name] ?? '');
+  return (process.env[name]?.trim() && Number.isFinite(n) && n >= 0 ? n : fallback) * 60_000;
+}
+/**
+ * An agent's process is let go after this long with nothing to do; the next message starts one
+ * again that carries the conversation on. Each holds a few hundred megabytes while it lives.
+ */
+const AGENT_IDLE_MS = minutes('LIGHTSHELL_AGENT_IDLE', 30);
+/** A Browser tab's page is closed after this long with nobody looking and no agent using it; the browser goes with the last one. */
+const BROWSER_IDLE_MS = minutes('LIGHTSHELL_BROWSER_IDLE', 15);
+/** Settled tool calls a running session keeps at hand; storage has them all. */
+const KEEP_TOOLS = 100;
+
 /** Windows repaints the normal screen when a full-screen program leaves, which shows the hidden line that started the command. */
 const START_ECHO = / ?__ls_c=\$\(<"\$__LS_CMDFILE"\); __ls_st; eval "\$__ls_c"|^\s*\. __ls_run\s*$/gm;
 
@@ -184,6 +199,10 @@ export class Manager {
   /** Browser tabs: the clients each page is being streamed to. */
   private viewers = new Map<string, Set<Viewer>>();
   private stopping = false;
+  /** When each agent session last did something, and each Browser tab's page was last used. */
+  private agentUsed = new Map<string, number>();
+  private pageUsed = new Map<string, number>();
+  private sweeper: NodeJS.Timeout | undefined;
 
   constructor(
     private store: Store,
@@ -198,6 +217,11 @@ export class Manager {
       if (quota) this.quota.set(id, quota);
     }
     this.recover();
+    const shortest = Math.min(AGENT_IDLE_MS || Infinity, BROWSER_IDLE_MS || Infinity);
+    if (Number.isFinite(shortest)) {
+      this.sweeper = setInterval(() => this.sweep(), Math.max(1000, Math.min(60_000, shortest / 2)));
+      this.sweeper.unref();
+    }
   }
 
   /** Commands left open by a crash or reboot are closed as interrupted. */
@@ -540,9 +564,39 @@ export class Manager {
     this.sessions.get(key(proj, tab))?.resize(cols, rows);
   }
 
+  /** Lets go of what has not been used for a while and can be had back when it is wanted: agent processes and browser pages. */
+  private sweep(): void {
+    if (this.stopping) return;
+    const now = Date.now();
+    if (AGENT_IDLE_MS) {
+      for (const [k, a] of this.agents) {
+        if (!a.alive || a.busy || this.queue.get(k)?.length) continue;
+        // Background work and unanswered questions live in the process.
+        if (a.taskList?.some((t) => t.status === 'running')) continue;
+        let waiting = false;
+        for (const e of this.tools.get(k)?.values() ?? []) if (e.k === 'tool' && e.perm === 'pending') waiting = true;
+        if (waiting) continue;
+        const used = this.agentUsed.get(k);
+        if (used === undefined) this.agentUsed.set(k, now);
+        else if (now - used >= AGENT_IDLE_MS) a.close();
+      }
+    }
+    if (BROWSER_IDLE_MS) {
+      for (const [k, used] of this.pageUsed) {
+        if (!this.browser.has(k)) this.pageUsed.delete(k);
+        else if (!this.viewers.get(k)?.size && now - used >= BROWSER_IDLE_MS) {
+          this.pageUsed.delete(k);
+          // It opens again at the tab's address when someone looks or an agent needs it.
+          void this.browser.close(k);
+        }
+      }
+    }
+  }
+
   /** Closes open commands and stops every shell; used on server shutdown. */
   async shutdown(): Promise<void> {
     this.stopping = true;
+    clearInterval(this.sweeper);
     for (const k of [...this.running.keys()]) {
       const [proj, tab] = k.split('#');
       this.finish(proj, tab, { exit: null, cwd: this.sessions.get(k)?.cwd ?? '' }, true);
@@ -1204,6 +1258,7 @@ export class Manager {
     const k = key(proj, tab);
     const t = this.tab(proj, tab);
     if (t.type !== 'browser') throw new Error('not a Browser tab');
+    this.pageUsed.set(k, Date.now());
     return this.browser.open(
       k,
       {
@@ -1347,6 +1402,7 @@ export class Manager {
     if (e) images.forEach((img, n) => this.store.putImage(proj, tab, e.seq, n, img));
     const t = this.tabCache.get(key(proj, tab)) ?? this.tab(proj, tab);
     this.turnBase.set(key(proj, tab), gitSnapshot(t.tree ?? t.cwd).catch(() => undefined));
+    this.agentUsed.set(key(proj, tab), Date.now());
     a.send(text, images);
     this.announce();
   }
@@ -1499,12 +1555,20 @@ export class Manager {
       tools.set(id, next);
       this.store.putEvent(proj, tab, next);
       this.broadcast({ type: 'claudeEvent', proj, tab, event: next });
+      this.agentUsed.set(k, Date.now());
+      // A call that has its result is not changed again; a long session would otherwise hold every result it ever got.
+      if (next.result === undefined || tools.size <= KEEP_TOOLS * 2) return;
+      for (const [old, x] of tools) {
+        if (tools.size <= KEEP_TOOLS) break;
+        if (x.k === 'tool' && x.result !== undefined && x.perm !== 'pending') tools.delete(old);
+      }
     };
 
     const cwd = existsSync(t.cwd) && statSync(t.cwd).isDirectory() ? t.cwd : homedir();
     const mode = kind.modes?.some((m) => m.id === t.mode) ? t.mode! : (kind.modes?.[0]?.id ?? '');
     const created: AgentSession = kind.start({ cwd, resume: t.sessionId, mode, model: t.wantModel, browser: () => this.browserFor(proj) }, {
       event: (body) => {
+        this.agentUsed.set(k, Date.now());
         if (body.k === 'tool') {
           if (tools.has(body.id)) return; // already created from its approval request
           const e = this.addEvent(proj, tab, body);
@@ -1547,6 +1611,7 @@ export class Manager {
         this.announce();
       },
       idle: () => {
+        this.agentUsed.set(k, Date.now());
         this.live.delete(k);
         this.announce();
         this.drain(proj, tab);
@@ -1580,7 +1645,12 @@ export class Manager {
         this.worktreesChanged(proj);
       },
       closed: (error) => {
-        if (this.agents.get(k) === created) this.agents.delete(k);
+        if (this.agents.get(k) === created) {
+          this.agents.delete(k);
+          this.agentUsed.delete(k);
+          // Only a living session's calls are served from memory.
+          if (this.tools.get(k) === tools) this.tools.delete(k);
+        }
         this.live.delete(k);
         const cur = this.tabCache.get(k) ?? this.store.getTab(proj, tab);
         // A session that only ever failed to sign in holds nothing worth resuming.
@@ -1600,6 +1670,7 @@ export class Manager {
       },
     });
     this.agents.set(k, created);
+    this.agentUsed.set(k, Date.now());
     return created;
   }
 }

@@ -419,9 +419,9 @@ class Conn {
   }
 
   /** Brings lightshell up to date and restarts the server, or only restarts it. */
-  runUpdate(restartOnly = false): void {
+  runUpdate(how: 'update' | 'build' | 'restart'): void {
     this.updateProblem = null;
-    this.send({ type: 'updateRun', restartOnly });
+    this.send({ type: 'updateRun', restartOnly: how === 'restart', build: how === 'build' });
   }
 
   setNetwork(id: string, allow: boolean | null): void {
@@ -495,9 +495,16 @@ class Conn {
   private repoTimer = 0;
   private pullTimer = 0;
 
-  /** Asks how every project's repository stands, without asking their remotes. */
-  private askRepos(): void {
-    for (const p of this.projects) this.send({ type: 'gitStatus', proj: p.id, quiet: true });
+  private repoTick = 0;
+
+  /**
+   * Asks how the projects' repositories stand, without asking their remotes. Each answer costs the
+   * server a few git runs, so only the project on screen is asked every time, the rest now and then.
+   */
+  private askRepos(all = false): void {
+    const front = this.viewing.split('#')[0];
+    const everyone = all || this.repoTick++ % 6 === 0;
+    for (const p of this.projects) if (everyone || p.id === front) this.send({ type: 'gitStatus', proj: p.id, quiet: true });
   }
 
   /** The signed-in GitHub login; undefined until asked, null when there is none. */
@@ -788,7 +795,7 @@ class Conn {
         const first = !this.projects.length || !this.repoTimer;
         const fresh = m.projects.some((p) => !this.projects.some((x) => x.id === p.id));
         this.projects = m.projects;
-        if (first || fresh) this.askRepos();
+        if (first || fresh) this.askRepos(true);
         if (!this.repoTimer) {
           this.repoTimer = window.setInterval(() => {
             if (this.status === 'online' && !document.hidden) this.askRepos();

@@ -609,6 +609,8 @@ export interface UpdateState {
   available: number;
   /** What is new, a line each. */
   notes?: string[];
+  /** The sources in a checkout are newer than what was built from them, so a restart alone would change nothing. */
+  stale?: boolean;
   /** Why it cannot be updated from here, when it cannot. */
   blocked?: string;
   /** Why the last look for a newer one failed. */
@@ -766,8 +768,8 @@ export type ClientMsg =
   | { type: 'gh'; proj?: string; tab?: string; id: number; ask: GhAsk }
   /** Asks whether a newer lightshell is there; `fresh` looks now instead of taking what was found lately. Answered by update. */
   | { type: 'updateCheck'; fresh?: boolean }
-  /** Brings lightshell up to date and restarts it, or with `restartOnly` just restarts it. Everything running in tabs stops. */
-  | { type: 'updateRun'; restartOnly?: boolean }
+  /** Brings lightshell up to date and restarts it; with `build` only builds what is there first, with `restartOnly` just restarts it. Everything running in tabs stops. */
+  | { type: 'updateRun'; restartOnly?: boolean; build?: boolean }
   /** Lists the folders inside a folder, for picking a project directory. No path means the home folder. */
   | { type: 'dirList'; id: number; path?: string }
   /** Sets or changes the password, or removes it with `password: null`. `current` is needed when one is set. */

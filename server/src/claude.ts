@@ -715,18 +715,29 @@ export const claudeAgent: AgentKind = {
       model: opts.model,
     }),
   async ask({ cwd, system, prompt, signal }) {
-    const stop = new AbortController();
-    signal.addEventListener('abort', () => stop.abort());
-    const q = query({
-      prompt,
-      options: { cwd, abortController: stop, systemPrompt: system, tools: [], maxTurns: 1, persistSession: false, settingSources: [], pathToClaudeCodeExecutable: findClaude() },
-    });
-    let text = '';
-    for await (const m of q) {
-      if (m.type !== 'result') continue;
-      if (m.subtype !== 'success') throw new Error('Claude did not answer.');
-      text = m.result;
+    const once = async (model: string | undefined) => {
+      const stop = new AbortController();
+      signal.addEventListener('abort', () => stop.abort(), { once: true });
+      const q = query({
+        prompt,
+        options: { cwd, model, abortController: stop, systemPrompt: system, tools: [], maxTurns: 1, persistSession: false, settingSources: [], pathToClaudeCodeExecutable: findClaude() },
+      });
+      let text = '';
+      for await (const m of q) {
+        if (m.type !== 'result') continue;
+        if (m.subtype !== 'success' || m.is_error) throw new Error('Claude did not answer.');
+        text = m.result;
+      }
+      return text;
+    };
+    // A small job: the small model answers sooner and for less. Where the account has none, the default one does it.
+    const small = process.env.LIGHTSHELL_SMALL_MODEL ?? 'haiku';
+    if (!small.trim()) return once(undefined);
+    try {
+      return await once(small.trim());
+    } catch (err) {
+      if (signal.aborted) throw err;
+      return once(undefined);
     }
-    return text;
   },
 };

@@ -100,7 +100,7 @@ export function Palette({
       }
     }
     const can = !!update && update.available > 0 && !update.blocked && !update.error;
-    out.push({ kind: 'Server', label: can ? 'Update lightshell and restart…' : 'Restart lightshell…', sub: 'opens the server box', also: 'restart update upgrade server version', run: () => conn.showUpdate(true) });
+    out.push({ kind: 'Server', label: can ? 'Update lightshell and restart…' : update?.stale ? 'Build lightshell and restart…' : 'Restart lightshell…', sub: 'opens the server box', also: 'restart update upgrade build server version', run: () => conn.showUpdate(true) });
     return out;
   }, [projects, proj, files, branches, issues, update]);
 

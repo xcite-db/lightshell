@@ -36,6 +36,9 @@ interface Server {
   token: string;
 }
 
+/** Every server started here, so that none outlives a run that fails half-way. */
+const started = new Set<ChildProcess>();
+
 function startServer(extra: string[] = []): Promise<Server> {
   return new Promise((resolve, reject) => {
     const proc = fork(join(here, '..', 'src', 'index.ts'), ['--port', String(port), '--data', dataDir, ...extra], {
@@ -53,6 +56,8 @@ function startServer(extra: string[] = []): Promise<Server> {
         else reject(new Error(`no token in server output:\n${out}`));
       }, 100);
     });
+    started.add(proc);
+    proc.once('exit', () => started.delete(proc));
     proc.on('error', reject);
     proc.on('exit', (code) => reject(new Error(`server exited early (${code})`)));
   });
@@ -1534,6 +1539,54 @@ async function main(): Promise<void> {
     check('the server that comes up says it was updated', up.state.last?.ok === true && /updated and restarted/.test(up.state.last.text), up);
   }
 
+  // What is idle is let go, and a tab's content goes only to the browsers that opened it.
+  {
+    type Ev = Extract<ServerMsg, { type: 'claudeEvent' }>;
+    c.close();
+    await stopServer(server);
+    process.env.LIGHTSHELL_AGENT_IDLE = '0.03';
+    server = await startServer();
+    delete process.env.LIGHTSHELL_AGENT_IDLE;
+    await c.connect(server.token);
+    c.send({ type: 'createProject', name: 'idle', root: dataDir });
+    await c.wait((m) => m.type === 'projects' && m.projects.some((p) => p.name === 'idle'));
+    const mine = () => c.projects.find((p) => p.name === 'idle')!;
+    const proj = mine().id;
+    const had = mine().tabs.length;
+    c.send({ type: 'createTab', proj, kind: 'claude', agent: 'echo' });
+    await c.wait((m) => m.type === 'projects' && m.projects.some((p) => p.id === proj && p.tabs.length === had + 1));
+    const tab = mine().tabs[had].id;
+    const say = async (text: string) => {
+      const said = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === tab && m.event.k === 'text');
+      const ended = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === tab && m.event.k === 'result');
+      c.send({ type: 'claudeSend', proj, tab, text });
+      const e = (await said).event;
+      await ended;
+      return e.k === 'text' ? e.text : '';
+    };
+
+    const other = new Client();
+    await other.connect(server.token);
+    const got: string[] = [];
+    const untap = other.tap((m) => {
+      if ('tab' in m && m.tab === tab) got.push(m.type === 'claudeEvent' ? `event:${m.event.k}` : m.type);
+    });
+    const first = await say('one');
+    const second = await say('two');
+    await new Promise((r) => setTimeout(r, 300));
+    check('a browser that has not opened a tab gets only what marks it', got.includes('event:result') && !got.includes('event:text') && !got.includes('claudeDelta'), got);
+    got.length = 0;
+    other.send({ type: 'openTab', proj, tab });
+    const loaded = await other.wait<Extract<ServerMsg, { type: 'claudeHistory' }>>((m) => m.type === 'claudeHistory' && m.tab === tab);
+    await new Promise((r) => setTimeout(r, 4000));
+    const third = await say('three');
+    await new Promise((r) => setTimeout(r, 300));
+    untap();
+    check('once it has opened the tab it gets all of it', loaded.events.some((e) => e.k === 'text') && got.includes('event:text') && got.includes('claudeDelta'), got);
+    check('an idle agent is let go and the next message carries the conversation on', first.startsWith('echo') && second.startsWith('echo') && third.startsWith('again'), [first, second, third]);
+    other.close();
+  }
+
   c.close();
   await stopServer(server);
 }
@@ -1544,6 +1597,7 @@ main()
     failures++;
   })
   .finally(() => {
+    for (const proc of started) proc.kill();
     try {
       rmSync(dataDir, { recursive: true, force: true });
     } catch {

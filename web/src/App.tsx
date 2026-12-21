@@ -832,10 +832,10 @@ function ServerButton() {
     <button
       className={`ghost server-btn${can ? ' has' : ''}`}
       aria-expanded={c.updateOpen}
-      title={`Server: ${c.status}${can ? `. A newer lightshell is there (${u.available} new).` : ''}\nClick to restart or update lightshell`}
+      title={`Server: ${c.status}${can ? `. A newer lightshell is there (${u.available} new).` : u?.stale ? '. Its sources were changed after the last build.' : ''}\nClick to restart or update lightshell`}
       onClick={() => conn.showUpdate(!c.updateOpen)}
     >
-      {going ? <span className="spinner" /> : can ? <span className="pill">Update</span> : null}
+      {going ? <span className="spinner" /> : can ? <span className="pill">Update</span> : u?.stale ? <span className="pill quiet">Build</span> : null}
       <span className={`dot ${c.status}`} />
       <span className="gear" aria-hidden>
         ⚙
@@ -873,13 +873,15 @@ function ServerBox() {
 
   const can = !!u && u.available > 0 && !u.blocked && !u.error;
   const busy = c.projects.flatMap((p) => p.tabs.filter((t) => t.busy).map((t) => `${p.name} › ${t.title}`));
-  const go = (restartOnly: boolean) => {
-    const what = restartOnly ? 'Restart lightshell?' : `Update lightshell (${newThings}) and restart it?`;
+  const go = (how: 'update' | 'build' | 'restart') => {
+    const what = how === 'restart' ? 'Restart lightshell?' : how === 'build' ? 'Build lightshell from its sources and restart it?' : `Update lightshell (${newThings}) and restart it?`;
     const cost =
       'Everything running in tabs stops with the server: shells, commands and agents in the middle of a turn. What they printed and the conversations are kept.' +
       (busy.length ? `\n\nBusy now: ${busy.join(', ')}` : '\n\nNothing is busy now.');
-    if (window.confirm(`${what}\n\n${cost}`)) conn.runUpdate(restartOnly);
+    if (window.confirm(`${what}\n\n${cost}`)) conn.runUpdate(how);
   };
+  /** What the one button does: whatever there is to do. */
+  const main = can ? 'update' : u?.stale ? 'build' : 'restart';
   const unit = u?.install === 'npm' ? 'version' : 'commit';
   const newThings = u ? `${u.available} new ${unit}${u.available === 1 ? '' : 's'}` : '';
   if (!open) return null;
@@ -955,27 +957,30 @@ function ServerBox() {
             </div>
           )}
           <div className="row">
-            {/* One button: it updates when there is something to update to, and only restarts otherwise. */}
+            {/* One button: it updates when there is something to update to, builds when the sources are newer than the build, and only restarts otherwise. */}
             <button
-              className={can ? 'primary small' : 'ghost bordered small'}
+              className={main === 'restart' ? 'ghost bordered small' : 'primary small'}
               title={
-                !can
-                  ? 'Stops the server and starts it again with the same options, for example after building by hand'
-                  : u.install === 'npm'
-                    ? 'Installs the newest version with npm, then restarts the server'
-                    : 'Pulls, runs npm install and npm run build, and restarts the server when all of it went well'
+                main === 'restart'
+                  ? 'Stops the server and starts it again with the same options'
+                  : main === 'build'
+                    ? 'Runs npm run build, and restarts the server when that went well'
+                    : u.install === 'npm'
+                      ? 'Installs the newest version with npm, then restarts the server'
+                      : 'Pulls, runs npm install and npm run build, and restarts the server when all of it went well'
               }
-              onClick={() => go(!can)}
+              onClick={() => go(main)}
             >
-              {can ? 'Update and restart' : 'Restart'}
+              {main === 'update' ? 'Update and restart' : main === 'build' ? 'Build and restart' : 'Restart'}
             </button>
             <button className="ghost small" onClick={() => conn.checkUpdate(true)}>
               Look again
             </button>
           </div>
-          {can && (
-            <button className="link" title="Stops the server and starts it again as it is, without bringing in the new version" onClick={() => go(true)}>
-              Restart without updating
+          {u.stale && <div className="muted">The sources here were changed after the last build{main === 'update' ? '; updating builds them too' : ', so a restart alone would change nothing'}.</div>}
+          {main !== 'restart' && (
+            <button className="link" title="Stops the server and starts it again as it is" onClick={() => go('restart')}>
+              Restart only
             </button>
           )}
         </>

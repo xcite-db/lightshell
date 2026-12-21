@@ -84,6 +84,18 @@ Options (flags or environment variables):
 | | `LIGHTSHELL_TOOLS` | `~/.lightshell/tools`, where `install.sh` puts programs |
 | | `LIGHTSHELL_CODEX` | `codex` found on `PATH`; for [Codex tabs](#codex-tabs) |
 | | `LIGHTSHELL_AGENTS` | none; files of [other agents](#other-agents) to offer beside Claude |
+| | `LIGHTSHELL_AGENT_IDLE` | `30`; minutes after which an agent's idle process is let go, `0` for never |
+| | `LIGHTSHELL_BROWSER_IDLE` | `15`; minutes after which a Browser tab nobody looks at is closed, `0` for never |
+| | `LIGHTSHELL_SMALL_MODEL` | `haiku`; the model for small jobs such as commit messages, empty for the default one |
+
+**Keeping it light.** An agent's process holds a few hundred megabytes, so one
+that has had nothing to do for a while is let go: no turn under way, no
+background task, no question waiting. The next message starts a process that
+carries the same conversation on, a second or two slower than usual; anything
+allowed "for this session" is asked about again. A Browser tab's page is closed
+in the same way when nobody looks at it and no agent uses it, and the browser
+itself goes with the last page; the tab opens again at its address. What a tab
+shows is sent only to the browsers that have opened it.
 
 ### Updating and restarting
 
@@ -103,9 +115,12 @@ The box has one button, which does what there is to do:
   keeps running through all of it and stops only when every step went well:
   an update that fails changes nothing about what is running. The page
   reconnects by itself and loads the new client.
+- In a checkout whose sources were changed after the last build (you edited
+  lightshell, or pulled by hand) it reads **Build and restart**: it runs
+  `npm run build` and restarts when that went well.
 - Otherwise it reads **Restart**: it only stops the server and starts it
-  again, for example after building by hand. While an update is there,
-  **Restart without updating** does the same.
+  again. **Restart only**, under the button, does that whenever the button
+  offers more.
 
 Both stop everything running in tabs (shells, commands, agents in the middle
 of a turn; their history and conversations are kept), so both ask first and
