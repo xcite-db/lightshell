@@ -83,6 +83,14 @@ import {
   ghPullMerge,
   ghPulls,
   ghPullView,
+  ghRun,
+  ghRunCancel,
+  ghRunLog,
+  ghRunRerun,
+  ghRuns,
+  ghWorkflowFile,
+  ghWorkflowRun,
+  ghWorkflows,
 } from './github.js';
 import { ttyMode, type TtyMode } from './tty.js';
 import { commitMessage, turnsOf, withIssue, type Turn, type Why } from './suggest.js';
@@ -1043,6 +1051,25 @@ export class Manager {
           const url = await ghPullCreate(dir, !!ask.draft, issue || undefined);
           return answer({ url, pull: await ghPull(dir).catch(() => null) });
         }
+        case 'runs':
+          return answer({ runs: await ghRuns(dir, { branch: ask.branch, workflow: ask.workflow }) });
+        case 'run':
+          return answer({ run: await ghRun(dir, ask.id) });
+        case 'runLog':
+          return answer({ log: await ghRunLog(dir, ask.id, ask.job) });
+        case 'runRerun':
+          await ghRunRerun(dir, ask.id, !!ask.failed);
+          return answer({ run: await ghRun(dir, ask.id) });
+        case 'runCancel':
+          await ghRunCancel(dir, ask.id);
+          return answer({ run: await ghRun(dir, ask.id) });
+        case 'workflows':
+          return answer({ workflows: await ghWorkflows(dir) });
+        case 'workflowFile':
+          return answer({ text: await ghWorkflowFile(dir, String(ask.path ?? ''), ask.ref === undefined ? undefined : String(ask.ref)) });
+        case 'workflowRun':
+          await ghWorkflowRun(dir, ask.workflow, String(ask.ref ?? ''), ask.inputs && typeof ask.inputs === 'object' ? ask.inputs : {});
+          return answer({});
         default:
           throw new Error('unknown GitHub question');
       }

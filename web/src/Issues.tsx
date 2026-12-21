@@ -6,6 +6,7 @@ import type { GhIssue, GhIssueDetail, GhLabel, GhPull, GitBranch, ProjectView, T
 import { ago, Out } from './Changes.tsx';
 import { Markdown } from './markdown.tsx';
 import { PullsView } from './Pulls.tsx';
+import { RunsView } from './Runs.tsx';
 import { Splitter, useStoredWidth } from './Splitter.tsx';
 import { conn, useConn } from './conn.ts';
 import { hub, issueOf, useWant, type IssuesWant, type NewTabOptions } from './hub.ts';
@@ -50,32 +51,42 @@ type PaneProps = {
   onNewTab: (kind: TabType, cwd?: string, options?: NewTabOptions) => void;
 };
 
-/** Whether each Issues tab shows issues or pull requests, by proj#tab. */
-const kinds = new Map<string, 'issues' | 'pulls'>();
+type Kind = 'issues' | 'pulls' | 'runs';
+/** Whether each Issues tab shows issues, pull requests or workflow runs, by proj#tab. */
+const kinds = new Map<string, Kind>();
 
 export function IssuesPane(props: PaneProps) {
   const key = `${props.proj}#${props.tab.id}`;
-  const [kind, setKindState] = useState<'issues' | 'pulls'>(() => kinds.get(key) ?? 'issues');
-  const setKind = (k: 'issues' | 'pulls') => {
+  const [kind, setKindState] = useState<Kind>(() => kinds.get(key) ?? 'issues');
+  const setKind = (k: Kind) => {
     kinds.set(key, k);
     setKindState(k);
   };
   /** What another tab asked this one to show; handed to the view that shows it. */
   const [wanted, setWanted] = useState<IssuesWant | null>(null);
   useWant<IssuesWant>(key, (w) => {
-    setKind(w.pull ? 'pulls' : 'issues');
+    setKind(w.run || w.runs ? 'runs' : w.pull ? 'pulls' : 'issues');
     setWanted(w);
   });
   const c = useConn();
   const news = c.pullNews.get(props.proj);
+  const runNews = c.runNews.get(props.proj);
+  const ci = c.ciOf(props.proj);
   const taken = useCallback(() => setWanted(null), []);
   const switcher = (
-    <div className="seg kind" role="group" aria-label="Issues or pull requests">
+    <div className="seg kind" role="group" aria-label="Issues, pull requests or workflow runs">
       <button aria-pressed={kind === 'issues'} onClick={() => setKind('issues')}>
         Issues
       </button>
       <button aria-pressed={kind === 'pulls'} title={news?.length ? `New since you last looked: ${news.join(', ')}` : undefined} onClick={() => setKind('pulls')}>
         Pull requests{news?.length ? ' •' : ''}
+      </button>
+      <button
+        aria-pressed={kind === 'runs'}
+        title={[runNews?.length ? `Finished since you last looked: ${runNews.map((n) => n.text).join(', ')}` : '', ci?.state === 'failing' ? `Failing on this branch: ${ci.runs.map((r) => r.workflow).join(', ')}` : ''].filter(Boolean).join('\n') || 'The runs of the GitHub Actions workflows'}
+        onClick={() => setKind('runs')}
+      >
+        Actions{ci?.state === 'failing' ? <span className="checks failing"> ✗</span> : runNews?.length ? ' •' : ''}
       </button>
     </div>
   );
@@ -83,7 +94,9 @@ export function IssuesPane(props: PaneProps) {
     setKind('pulls');
     setWanted({ pull: n });
   };
-  return kind === 'pulls' ? (
+  return kind === 'runs' ? (
+    <RunsView proj={props.proj} tab={props.tab} switcher={switcher} wanted={wanted} onTaken={taken} />
+  ) : kind === 'pulls' ? (
     <PullsView {...props} switcher={switcher} wanted={wanted} onTaken={taken} news={news} />
   ) : (
     <IssuesView {...props} switcher={switcher} wanted={wanted} onTaken={taken} onShowPull={showPull} />

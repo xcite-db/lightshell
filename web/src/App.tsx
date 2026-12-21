@@ -1031,7 +1031,9 @@ function ProjectForm({ home, windows, onDone, onMade, autoFocus }: { home?: stri
 
 /** The state of the checkout in the project's folder, always in view: branch, changes, commits to push and pull. */
 function GitChip({ proj, onOpen }: { proj: string; onOpen: () => void }) {
-  const st = useConn().repo.get(proj);
+  const c = useConn();
+  const st = c.repo.get(proj);
+  const ci = c.ciOf(proj);
   useEffect(() => {
     const ask = () => conn.send({ type: 'gitStatus', proj });
     const off = conn.tap((m) => {
@@ -1060,30 +1062,43 @@ function GitChip({ proj, onOpen }: { proj: string; onOpen: () => void }) {
     'Click to open the Changes tab',
   ].filter(Boolean);
   return (
-    <button className="ghost git-chip" title={said.join('\n')} onClick={onOpen}>
-      ⑂ <span className="branch">{st.branch || st.head || '?'}</span>
-      {n ? <span className="changed">●{n}</span> : null}
-      {st.ahead ? <span>↑{st.ahead}</span> : null}
-      {st.behind ? <span className="behind">↓{st.behind}</span> : null}
-      {st.merging ? <span className="behind">merging</span> : null}
-    </button>
+    <>
+      {ci && ci.state !== 'passing' && (
+        <button
+          className={`ghost git-chip ci ${ci.state}`}
+          title={`${ci.state === 'failing' ? 'Failing' : 'Running'} on ${st.branch}: ${ci.runs.map((r) => r.workflow).join(', ')}\nClick to see the run`}
+          onClick={() => hub.openIssues({ run: ci.runs[0].id })}
+        >
+          {ci.state === 'failing' ? '✗' : '…'} <span>{ci.runs.length === 1 ? ci.runs[0].workflow : 'CI'}</span>
+        </button>
+      )}
+      <button className="ghost git-chip" title={said.join('\n')} onClick={onOpen}>
+        ⑂ <span className="branch">{st.branch || st.head || '?'}</span>
+        {n ? <span className="changed">●{n}</span> : null}
+        {st.ahead ? <span>↑{st.ahead}</span> : null}
+        {st.behind ? <span className="behind">↓{st.behind}</span> : null}
+        {st.merging ? <span className="behind">merging</span> : null}
+      </button>
+    </>
   );
 }
 
 /** In the project list: whether a project has changes to commit, or commits to push or pull. */
-function RepoMark({ st }: { st: ReturnType<typeof conn.repo.get> }) {
+function RepoMark({ st, failing }: { st: ReturnType<typeof conn.repo.get>; failing?: string }) {
   if (!st || st.error) return null;
   const n = st.files.length;
-  if (!n && !st.ahead && !st.behind && !st.merging) return null;
+  if (!n && !st.ahead && !st.behind && !st.merging && !failing) return null;
   const said = [
     `On ${st.branch || `commit ${st.head ?? ''}`}`,
     n ? `${n} ${n === 1 ? 'file' : 'files'} changed and not committed` : '',
     st.ahead ? `${st.ahead} ${st.ahead === 1 ? 'commit' : 'commits'} to push` : '',
     st.behind ? `${st.behind} ${st.behind === 1 ? 'commit' : 'commits'} to pull` : '',
     st.merging ? 'A merge is waiting to be finished' : '',
+    failing ? `Failing on GitHub: ${failing}` : '',
   ].filter(Boolean);
   return (
     <span className="repo-mark" title={said.join('\n')}>
+      {failing ? <span className="failing">✗</span> : null}
       {n ? <span className="changed">●</span> : null}
       {st.ahead ? <span>↑{st.ahead}</span> : null}
       {st.behind || st.merging ? <span className="behind">{st.merging ? '!' : `↓${st.behind}`}</span> : null}
@@ -1424,7 +1439,7 @@ export function App() {
                   value={p.name}
                   onSave={(name) => conn.send({ type: 'renameProject', proj: p.id, name })}
                 />
-                <RepoMark st={c.repo.get(p.id)} />
+                <RepoMark st={c.repo.get(p.id)} failing={((ci) => (ci?.state === 'failing' ? ci.runs.map((r) => r.workflow).join(', ') : undefined))(c.ciOf(p.id))} />
                 {p.tabs.some((t) => t.busy) && <span className="spinner" title="A command is running" />}
                 {p.tabs.some((t) => c.unread.has(`${p.id}#${t.id}`)) && <span className="unread-dot" title="Something finished or is waiting for you" />}
                 <button

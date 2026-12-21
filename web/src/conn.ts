@@ -13,6 +13,7 @@ import type {
   ClaudeTask,
   ClientMsg,
   GhAsk,
+  GhRun,
   GitAsk,
   Worktree,
   CommandRec,
@@ -510,6 +511,74 @@ class Conn {
   /** What the last look at the pull requests found new, by project; shown in the Issues tab. */
   pullNews = new Map<string, string[]>();
 
+  /** The latest workflow runs of each project's repository, as last seen. */
+  runs = new Map<string, GhRun[]>();
+  /** Runs of the user's that finished since they last looked at the project's runs. */
+  runNews = new Map<string, { id: number; text: string; ok: boolean }[]>();
+  private runsSeen = new Map<string, { at: number; runs: Map<number, string> }>();
+  private runsAsked = new Map<string, number>();
+
+  /**
+   * Takes a fresh list of a project's runs, of every branch and workflow. Marks the Issues tab when a
+   * run the user started, by a push or by hand, has finished since the list before.
+   */
+  sawRuns(proj: string, runs: GhRun[]): void {
+    this.runs.set(proj, runs);
+    this.runsAsked.set(proj, Date.now());
+    const was = this.runsSeen.get(proj);
+    const now = new Map(runs.map((r) => [r.id, `${r.status}/${r.attempt}`]));
+    // The first look only records how things stand.
+    this.runsSeen.set(proj, { at: was?.at ?? Date.now(), runs: new Map([...(was?.runs ?? []), ...now]) });
+    const news = (this.runNews.get(proj) ?? []).filter((n) => runs.find((r) => r.id === n.id)?.status !== 'running');
+    if (was) {
+      for (const r of runs) {
+        if (!r.mine || r.status !== 'done') continue;
+        const before = was.runs.get(r.id);
+        if (before === undefined ? r.created <= was.at : before === now.get(r.id)) continue;
+        const ok = r.result === 'success';
+        const text = `${r.workflow} on ${r.branch} ${ok ? 'passed' : r.result === 'cancelled' ? 'was cancelled' : r.result === 'skipped' ? 'was skipped' : 'failed'}`;
+        news.unshift({ id: r.id, text, ok });
+        const tab = this.projects.find((p) => p.id === proj)?.tabs.find((t) => t.type === 'issues');
+        if (tab) this.attention(proj, tab.id, ok ? 'Run passed' : 'Run did not pass', text);
+      }
+    }
+    if (news.length) this.runNews.set(proj, news.slice(0, 8));
+    else this.runNews.delete(proj);
+    this.notify();
+  }
+
+  /**
+   * How the latest runs for the commit last run on the project's current branch stand: failing when one
+   * of them failed, running while one still runs.
+   */
+  ciOf(proj: string): { state: 'failing' | 'running' | 'passing'; runs: GhRun[] } | undefined {
+    const branch = this.repo.get(proj)?.branch;
+    const on = branch ? (this.runs.get(proj) ?? []).filter((r) => r.branch === branch) : [];
+    if (!on.length) return undefined;
+    // The newest run of each workflow, for the commit that ran last.
+    const last = on.filter((r, n) => r.sha === on[0].sha && on.findIndex((x) => x.workflowId === r.workflowId) === n);
+    const bad = last.filter((r) => r.status === 'done' && !['success', 'skipped', 'neutral', 'cancelled'].includes(r.result ?? ''));
+    if (bad.length) return { state: 'failing', runs: bad };
+    const going = last.filter((r) => r.status !== 'done');
+    return going.length ? { state: 'running', runs: going } : { state: 'passing', runs: last };
+  }
+
+  /**
+   * Looks at the runs in projects that have an Issues tab: every two minutes, and every twenty seconds
+   * while a run of the user's is going.
+   */
+  private async watchRuns(): Promise<void> {
+    if (this.status !== 'online') return;
+    for (const p of this.projects) {
+      if (!p.tabs.some((t) => t.type === 'issues') || !this.repo.get(p.id)?.github) continue;
+      const going = (this.runs.get(p.id) ?? []).some((r) => r.mine && r.status !== 'done');
+      if (Date.now() - (this.runsAsked.get(p.id) ?? 0) < (going ? 18_000 : 115_000)) continue;
+      this.runsAsked.set(p.id, Date.now());
+      const r = await this.gh(p.id, undefined, { q: 'runs' });
+      if (r.ok && r.runs) this.sawRuns(p.id, r.runs);
+    }
+  }
+
   /** Asks Claude for a commit message for these files' changes, or for all of them. */
   gitMessage(proj: string, tab: string | undefined, paths?: string[], unless?: string): Promise<GitMessageMsg> {
     return this.ask((id) => ({ type: 'gitMessage', proj, tab, id, paths, unless }));
@@ -680,6 +749,8 @@ class Conn {
           // Also while the window is not looked at: that is when news is worth a mark.
           this.pullTimer = window.setInterval(() => void this.watchPulls(), 120_000);
           window.setTimeout(() => void this.watchPulls(), 5000);
+          window.setInterval(() => void this.watchRuns(), 20_000);
+          window.setTimeout(() => void this.watchRuns(), 7000);
         }
         break;
       }

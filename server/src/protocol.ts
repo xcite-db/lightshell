@@ -227,7 +227,81 @@ export type GhAsk =
   /** The pull request of the current branch. */
   | { q: 'pull' }
   /** Pushes the current branch and opens a pull request for it, titled from its commits. */
-  | { q: 'pullCreate'; draft?: boolean };
+  | { q: 'pullCreate'; draft?: boolean }
+  /** The latest runs of the repository's workflows, of one branch or one workflow when asked. */
+  | { q: 'runs'; branch?: string; workflow?: number }
+  /** One run with its jobs and their steps. */
+  | { q: 'run'; id: number }
+  /** What the failing steps of a run printed, or those of one of its jobs. */
+  | { q: 'runLog'; id: number; job?: number }
+  | { q: 'runRerun'; id: number; failed?: boolean }
+  | { q: 'runCancel'; id: number }
+  | { q: 'workflows' }
+  /** The text of a workflow's file as it is on a branch. */
+  | { q: 'workflowFile'; path: string; ref?: string }
+  /** Starts a workflow that can be started by hand. */
+  | { q: 'workflowRun'; workflow: number; ref: string; inputs?: Record<string, string> };
+
+/** One run of a GitHub Actions workflow. */
+export interface GhRun {
+  id: number;
+  /** What it ran for: the commit's or pull request's title. */
+  title: string;
+  workflow: string;
+  workflowId: number;
+  /** The workflow's file in the repository, like .github/workflows/ci.yml. */
+  path?: string;
+  /** The run's number within its workflow, and which try this is. */
+  number: number;
+  attempt: number;
+  branch: string;
+  sha: string;
+  /** push, pull_request, workflow_dispatch, schedule... */
+  event: string;
+  status: 'queued' | 'running' | 'done';
+  /** How a finished run ended: success, failure, cancelled, skipped, timed_out... */
+  result?: string;
+  /** Who it ran for. */
+  actor?: string;
+  /** Whether the account gh is signed in as started it, by a push or by hand. */
+  mine?: boolean;
+  created: number;
+  started: number;
+  updated: number;
+  url: string;
+}
+
+export interface GhRunStep {
+  number: number;
+  name: string;
+  status: GhRun['status'];
+  result?: string;
+  started?: number;
+  ended?: number;
+}
+
+export interface GhRunJob {
+  id: number;
+  name: string;
+  status: GhRun['status'];
+  result?: string;
+  started?: number;
+  ended?: number;
+  url?: string;
+  steps: GhRunStep[];
+}
+
+export interface GhRunDetail extends GhRun {
+  jobs: GhRunJob[];
+}
+
+export interface GhWorkflow {
+  id: number;
+  name: string;
+  path: string;
+  /** False when it is switched off on GitHub. */
+  active: boolean;
+}
 
 /** What a Browser tab's page is showing. */
 export interface BrowserState {
@@ -717,6 +791,11 @@ export type ServerMsg =
       clipped?: boolean;
       log?: string;
       url?: string;
+      runs?: GhRun[];
+      run?: GhRunDetail;
+      workflows?: GhWorkflow[];
+      /** The text of a workflow file. */
+      text?: string;
     }
   | { type: 'gitLog'; id: number; ok: boolean; commits: GitCommit[]; more: boolean; error?: string }
   | { type: 'gitShow'; id: number; ok: boolean; body: string; diff: string; clipped: boolean; error?: string }

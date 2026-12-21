@@ -1149,6 +1149,46 @@ async function main(): Promise<void> {
       check('a pull request lists its checks', ans.pullDetail?.checks === 'failing' && runs.length === 2 && runs[0].name === 'CI / test' && runs[0].state === 'failing' && runs[0].run === '55' && runs[1].state === 'pending', runs);
       ans = await gh({ q: 'pullLog', number: 7 }, hubProj);
       check('and what the failing ones printed', ans.ok && /boom in run 55/.test(ans.log ?? ''), ans);
+
+      // GitHub Actions.
+      ans = await gh({ q: 'runs' }, hubProj);
+      const all = ans.runs ?? [];
+      check(
+        'the runs of the workflows are listed',
+        ans.ok && all.length === 3 && all[0].id === 103 && all[0].status === 'running' && all[0].branch === 'feature' && all[1].result === 'failure' && all[1].workflow === 'CI' && all[1].path === '.github/workflows/ci.yml' && all[1].mine === true && all[2].actor === 'someone' && all[2].mine === false && all[2].event === 'workflow_dispatch',
+        ans,
+      );
+      ans = await gh({ q: 'runs', branch: 'feature' }, hubProj);
+      const ofDeploy = await gh({ q: 'runs', workflow: 12 }, hubProj);
+      check('of one branch or one workflow', ans.runs?.length === 1 && ans.runs[0].id === 103 && ofDeploy.runs?.length === 1 && ofDeploy.runs[0].id === 101, [ans, ofDeploy]);
+      ans = await gh({ q: 'run', id: 102 }, hubProj);
+      const jobs = ans.run?.jobs ?? [];
+      check('a run shows its jobs and their steps', ans.ok && jobs.length === 2 && jobs[1].name === 'test' && jobs[1].result === 'failure' && jobs[1].steps[2].name === 'Run tests' && jobs[1].steps[2].result === 'failure' && jobs[0].result === 'success', ans);
+      ans = await gh({ q: 'runLog', id: 102 }, hubProj);
+      const ofJob = await gh({ q: 'runLog', id: 102, job: 1022 }, hubProj);
+      check('and what its failing steps printed', ans.ok && /boom in run 102/.test(ans.log ?? '') && /boom in job 1022/.test(ofJob.log ?? ''), [ans, ofJob]);
+      ans = await gh({ q: 'runCancel', id: 102 }, hubProj);
+      check('a finished run cannot be cancelled', !ans.ok && /completed/.test(ans.error ?? ''), ans);
+      ans = await gh({ q: 'runRerun', id: 102, failed: true }, hubProj);
+      const reran = (JSON.parse(readFileSync(ghState, 'utf8')) as { runs: { id: number; rerun?: string }[] }).runs.find((r) => r.id === 102);
+      check('its failed jobs are run again', ans.ok && ans.run?.status === 'queued' && ans.run.attempt === 2 && reran?.rerun === 'failed', [ans, reran]);
+      ans = await gh({ q: 'runCancel', id: 103 }, hubProj);
+      check('a run in progress is cancelled', ans.ok && ans.run?.status === 'done' && ans.run.result === 'cancelled', ans);
+      ans = await gh({ q: 'runRerun', id: 103 }, hubProj);
+      check('and run again whole', ans.ok && ans.run?.attempt === 2, ans);
+      ans = await gh({ q: 'workflows' }, hubProj);
+      check('the workflows with a file are listed', ans.ok && ans.workflows?.map((w) => w.name).join() === 'CI,Deploy' && ans.workflows[1].path === '.github/workflows/deploy.yml', ans);
+      ans = await gh({ q: 'workflowFile', path: '.github/workflows/deploy.yml', ref: 'main' }, hubProj);
+      check("a workflow's file can be read", ans.ok && /workflow_dispatch/.test(ans.text ?? '') && /dry_run/.test(ans.text ?? ''), ans);
+      ans = await gh({ q: 'workflowFile', path: '../../etc/passwd' }, hubProj);
+      check('but no other file', !ans.ok, ans);
+      ans = await gh({ q: 'workflowRun', workflow: 12, ref: 'main', inputs: { environment: 'staging', dry_run: 'true' } }, hubProj);
+      const started = (JSON.parse(readFileSync(ghState, 'utf8')) as { runs: { event: string; head_branch: string; inputs?: Record<string, string> }[] }).runs[0];
+      check('a workflow is started by hand with its inputs', ans.ok && started.event === 'workflow_dispatch' && started.head_branch === 'main' && started.inputs?.environment === 'staging' && started.inputs.dry_run === 'true', [ans, started]);
+      ans = await gh({ q: 'workflowRun', workflow: 11, ref: 'main' }, hubProj);
+      check('one without a manual trigger says so', !ans.ok && /workflow_dispatch/.test(ans.error ?? ''), ans);
+      ans = await gh({ q: 'workflowRun', workflow: 12, ref: 'main', inputs: { 'bad key': 'x' } }, hubProj);
+      check('an input needs a plain name', !ans.ok, ans);
       for (const p of c.projects.filter((x) => x.root.startsWith(join(dataDir, 'made')))) c.send({ type: 'deleteProject', proj: p.id });
     } else {
       c.send({ type: 'deleteProject', proj: c.projects.find((p) => p.root === fresh)!.id });

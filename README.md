@@ -388,6 +388,26 @@ in an agent the server can reach, because there is nobody to type it.
   the request. While a project has an Issues tab, your open pull requests are
   looked at every two minutes, and the tab is marked when one was reviewed,
   its checks finished, or it was merged or closed.
+- **Actions**, the third part of an Issues tab, lists the latest runs of the
+  repository's GitHub Actions workflows: what each ran for, the workflow,
+  branch, what set it off, who, when and how long it took. The list can be
+  narrowed to one branch or one workflow. Open a run to see its jobs and
+  their steps; a job that failed opens by itself, and **Its failing log**
+  prints what its failing steps printed. **Re-run failed jobs**, **Re-run
+  all jobs** and **Cancel run** ask first. **Ask an agent to fix this**
+  drafts the request, with the end of the log, in an agent tab of the
+  checkout that is on the run's branch; **Open workflow file** shows the
+  workflow in a Files tab.
+- **Run workflow…** starts a workflow that has a manual trigger
+  (`workflow_dispatch`). Pick the workflow and the branch; the form asks for
+  the inputs its file declares on that branch on GitHub (text, numbers,
+  ticks and choices, with their defaults).
+- While a project has an Issues tab, its runs are looked at every two
+  minutes, and every twenty seconds while one you set off (by a push, or by
+  hand) is going. When such a run finishes the tab is marked, with a
+  notification if you asked for them. When the last runs on the branch you
+  are on failed, the project gets a red ✗ in the sidebar and a chip beside
+  the branch in the tab bar; the chip opens the run.
 - **A branch named for an issue** (`issue-12-…`, as **Ask Claude to work on
   it** names them) stays tied to it: its Changes tab has a button to the
   issue and **+ Fixes #12** beside the commit message, a pull request opened
@@ -635,7 +655,7 @@ npm run test:claude -w server   # live Claude tab test; uses the signed-in accou
 - `server/src/complete.ts`: tab completion for shell tabs
 - `server/src/files.ts`: folder listings, file contents, file changes and uploads for Files tabs
 - `server/src/git.ts`: what Changes tabs show and do (status, differences, commit, branches, push, pull, merge), and worktrees
-- `server/src/github.ts`: GitHub through `gh`: repositories, issues, pull requests
+- `server/src/github.ts`: GitHub through `gh`: repositories, issues, pull requests, workflow runs
 - `server/src/suggest.ts`: commit messages written by Claude
 - `server/src/browser.ts`: the server-side browser behind Browser tabs
 - `server/src/browsertools.ts`: the browser tools given to Claude tabs
@@ -644,7 +664,7 @@ npm run test:claude -w server   # live Claude tab test; uses the signed-in accou
 - `server/src/selfsign.ts`: the certificate made for `--https`
 - `server/src/manager.ts`: projects, tabs, running commands and conversations
 - `server/src/index.ts`: HTTP, WebSocket and authentication
-- `web/src`: React client; `ansi.ts` renders terminal output as text, `Term.tsx` is the terminal for full-screen programs, `Worktrees.tsx` is the Worktrees menu, `Changes.tsx`, `Issues.tsx` and `Pulls.tsx` are the git and GitHub tabs, `hub.ts` is how one tab asks something of another, `Palette.tsx` is the Ctrl+K box
+- `web/src`: React client; `ansi.ts` renders terminal output as text, `Term.tsx` is the terminal for full-screen programs, `Worktrees.tsx` is the Worktrees menu, `Changes.tsx`, `Issues.tsx`, `Pulls.tsx` and `Runs.tsx` are the git and GitHub tabs, `hub.ts` is how one tab asks something of another, `Palette.tsx` is the Ctrl+K box
 - `contrib/lightshell.service`: systemd unit
 - `.github/workflows/test.yml`: runs the smoke test on Linux and Windows
 
@@ -656,7 +676,7 @@ npm run test:claude -w server   # live Claude tab test; uses the signed-in accou
 - zsh and fish
 - Files tabs: moving files between folders, downloading folders, PDF preview, live refresh when files change
 - Changes tabs: staging parts of a file, settling conflicts side by side, choosing which stash to bring back
-- GitHub: writing a review with comments on lines, pull requests from forks in **Open pull request**, attaching pictures to issues, logs of checks that are not GitHub Actions runs
+- GitHub: writing a review with comments on lines, pull requests from forks in **Open pull request**, attaching pictures to issues, logs of checks that are not GitHub Actions runs, the log of a run while it runs or of steps that passed, artifacts, secrets and variables, approving deployments
 - Claude tabs: slash commands that need Claude Code's terminal dialogs, attachments other than images
 - Dragging tabs on touch screens
 

@@ -901,6 +901,8 @@ a.url.quiet:hover { color: var(--accent); text-decoration: underline; }
 .git-bar .pull.merged { color: var(--muted); }
 .checks.failing { color: var(--bad); }
 .checks.pending { color: var(--warn); }
+.checks.passing { color: var(--ok, var(--accent)); }
+.checks.off { color: var(--muted); }
 .git-note { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--line); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .git-note > span:first-child { flex: 1; min-width: 12em; }
 .git-note.ok { color: var(--accent); }
@@ -1027,6 +1029,33 @@ button.danger-text { color: var(--bad); }
 .repo-mark { display: flex; gap: 3px; flex: none; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .repo-mark .changed { color: var(--warn); }
 .repo-mark .behind { color: var(--accent); }
+.repo-mark .failing { color: var(--bad); }
+.git-chip.ci.failing { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 45%, var(--line)); }
+.git-chip.ci.running { color: var(--warn); }
+.git-chip.ci span { max-width: 8em; overflow: hidden; text-overflow: ellipsis; }
+
+/* Workflow runs */
+.issues-head select { flex: 1; min-width: 0; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; }
+.runs .issue-title .checks { margin-right: 2px; }
+.run-state.passing { color: var(--ok, var(--accent)); background: color-mix(in srgb, var(--ok, var(--accent)) 14%, transparent); }
+.run-state.failing { color: var(--bad); background: color-mix(in srgb, var(--bad) 14%, transparent); }
+.run-state.pending { color: var(--warn); background: color-mix(in srgb, var(--warn) 14%, transparent); }
+.run-state.off { color: var(--muted); background: var(--raised); }
+.run-job { border: 1px solid var(--line); border-radius: 8px; display: flex; flex-direction: column; }
+.run-job-head { display: flex; align-items: center; gap: 8px; padding: 4px 10px 4px 4px; }
+.run-job-head > button:first-child { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 8px; text-align: left; padding: 4px 6px; }
+.run-job-head .muted { font-size: 12.5px; }
+.run-steps { list-style: none; margin: 0; padding: 4px 12px 8px 14px; border-top: 1px solid var(--line); font-size: 13px; }
+.run-steps li { display: flex; align-items: baseline; gap: 8px; padding: 2px 0; }
+.run-steps .step-name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.run-steps li.failing .step-name { color: var(--bad); }
+.run-steps .muted { font-size: 12px; white-space: nowrap; }
+.run-job > .check-log, .run-job > .msg { margin: 0 8px 8px; }
+.run-form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.run-form label.tick { flex-direction: row; align-items: baseline; gap: 8px; }
+.run-form label.tick input { width: auto; }
+.run-form select { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
+.run-said { border: 0; padding: 0 20px 16px; justify-content: center; }
 /* Files. */
 .entry .st { flex: none; width: 1.2em; text-align: center; font: 600 11.5px var(--mono); color: var(--warn); }
 .entry .st-new, .entry .st-A { color: var(--a2); }

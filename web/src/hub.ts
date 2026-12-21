@@ -30,6 +30,9 @@ export interface ChangesWant {
 export interface IssuesWant {
   issue?: number;
   pull?: number;
+  /** A workflow run, by its id; or just the runs with `runs`. */
+  run?: number;
+  runs?: boolean;
   /** A new issue, filled in. `shot`: a screenshot for it is on the clipboard. */
   draft?: { title: string; body: string; shot?: boolean };
 }

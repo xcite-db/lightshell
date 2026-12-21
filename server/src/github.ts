@@ -3,7 +3,7 @@
 
 import { execFile } from 'node:child_process';
 
-import type { GhAccount, GhIssue, GhIssueDetail, GhLabel, GhLineComment, GhPull, GhPullDetail } from './protocol.js';
+import type { GhAccount, GhIssue, GhIssueDetail, GhLabel, GhLineComment, GhPull, GhPullDetail, GhRun, GhRunDetail, GhWorkflow } from './protocol.js';
 
 const MINUTE = 60_000;
 const GH = process.env.LIGHTSHELL_GH || 'gh';
@@ -263,6 +263,161 @@ export async function ghPullLog(cwd: string, n: number): Promise<string> {
     parts.push(`Run ${run}\n${log.length > 30_000 ? `…\n${log.slice(-30_000)}` : log}`);
   }
   return parts.join('\n\n');
+}
+
+// ---------- GitHub Actions ----------
+
+const REPO = 'repos/{owner}/{repo}';
+
+/** Asks GitHub's API for something of the repository `cwd` is a checkout of. */
+async function api<T>(cwd: string, path: string, query: Record<string, string | number | undefined> = {}): Promise<T> {
+  const args = ['api', '--method', 'GET', `${REPO}/${path}`];
+  for (const [k, v] of Object.entries(query)) if (v !== undefined && v !== '') args.push('-f', `${k}=${v}`);
+  return JSON.parse(await gh(cwd, args)) as T;
+}
+
+const whole = (n: unknown): number => {
+  if (!Number.isSafeInteger(n) || (n as number) <= 0) throw new Error('not a number');
+  return n as number;
+};
+const statusOf = (s: unknown): GhRun['status'] => (s === 'completed' ? 'done' : s === 'in_progress' ? 'running' : 'queued');
+const text = (s: unknown): string => (typeof s === 'string' ? s : '');
+
+interface RawRun {
+  id: number;
+  name?: string;
+  display_title?: string;
+  head_branch?: string;
+  head_sha?: string;
+  event?: string;
+  status?: string;
+  conclusion?: string | null;
+  created_at?: string;
+  run_started_at?: string;
+  updated_at?: string;
+  html_url?: string;
+  run_number?: number;
+  run_attempt?: number;
+  workflow_id?: number;
+  path?: string;
+  actor?: unknown;
+  triggering_actor?: unknown;
+}
+
+function runOf(r: RawRun, me?: string): GhRun {
+  const actor = login(r.triggering_actor) || login(r.actor);
+  return {
+    id: r.id,
+    title: text(r.display_title) || text(r.name),
+    workflow: text(r.name),
+    workflowId: r.workflow_id ?? 0,
+    // A file of another repository is named with @ref after it.
+    path: text(r.path).split('@')[0] || undefined,
+    number: r.run_number ?? 0,
+    attempt: r.run_attempt ?? 1,
+    branch: text(r.head_branch),
+    sha: text(r.head_sha),
+    event: text(r.event),
+    status: statusOf(r.status),
+    result: r.conclusion || undefined,
+    actor: actor || undefined,
+    mine: !!me && (login(r.actor) === me || login(r.triggering_actor) === me),
+    created: time(r.created_at),
+    started: time(r.run_started_at) || time(r.created_at),
+    updated: time(r.updated_at),
+    url: text(r.html_url),
+  };
+}
+
+const myLogin = async (cwd: string): Promise<string | undefined> => (await ghAccount(cwd).catch(() => undefined))?.login;
+
+/** The latest runs, newest first. */
+export async function ghRuns(cwd: string, only: { branch?: string; workflow?: number } = {}): Promise<GhRun[]> {
+  const path = only.workflow ? `actions/workflows/${whole(only.workflow)}/runs` : 'actions/runs';
+  const [r, me] = await Promise.all([api<{ workflow_runs?: RawRun[] }>(cwd, path, { per_page: 30, branch: only.branch ? String(only.branch) : undefined }), myLogin(cwd)]);
+  return (r.workflow_runs ?? []).map((x) => runOf(x, me));
+}
+
+interface RawJob {
+  id: number;
+  name?: string;
+  status?: string;
+  conclusion?: string | null;
+  started_at?: string;
+  completed_at?: string;
+  html_url?: string;
+  steps?: { number?: number; name?: string; status?: string; conclusion?: string | null; started_at?: string; completed_at?: string }[];
+}
+
+export async function ghRun(cwd: string, id: number): Promise<GhRunDetail> {
+  const [run, jobs, me] = await Promise.all([
+    api<RawRun>(cwd, `actions/runs/${whole(id)}`),
+    api<{ jobs?: RawJob[] }>(cwd, `actions/runs/${whole(id)}/jobs`, { per_page: 100 }),
+    myLogin(cwd),
+  ]);
+  return {
+    ...runOf(run, me),
+    jobs: (jobs.jobs ?? []).map((j) => ({
+      id: j.id,
+      name: text(j.name),
+      status: statusOf(j.status),
+      result: j.conclusion || undefined,
+      started: time(j.started_at) || undefined,
+      ended: time(j.completed_at) || undefined,
+      url: text(j.html_url) || undefined,
+      steps: (j.steps ?? []).map((s, n) => ({
+        number: s.number ?? n + 1,
+        name: text(s.name),
+        status: statusOf(s.status),
+        result: s.conclusion || undefined,
+        started: time(s.started_at) || undefined,
+        ended: time(s.completed_at) || undefined,
+      })),
+    })),
+  };
+}
+
+/** What the failing steps of a run printed: the end of it. */
+export async function ghRunLog(cwd: string, id: number, job?: number): Promise<string> {
+  const args = job ? ['run', 'view', '--job', String(whole(job)), '--log-failed'] : ['run', 'view', String(whole(id)), '--log-failed'];
+  const log = await gh(cwd, args, 2 * MINUTE);
+  return log.length > 30_000 ? `…\n${log.slice(-30_000)}` : log;
+}
+
+export async function ghRunRerun(cwd: string, id: number, failed: boolean): Promise<void> {
+  await gh(cwd, ['run', 'rerun', String(whole(id)), ...(failed ? ['--failed'] : [])]);
+}
+
+export async function ghRunCancel(cwd: string, id: number): Promise<void> {
+  await gh(cwd, ['run', 'cancel', String(whole(id))]);
+}
+
+export async function ghWorkflows(cwd: string): Promise<GhWorkflow[]> {
+  const r = await api<{ workflows?: { id: number; name?: string; path?: string; state?: string }[] }>(cwd, 'actions/workflows', { per_page: 100 });
+  return (r.workflows ?? [])
+    // GitHub's own (Dependabot, Pages) have no file in the repository.
+    .filter((w) => text(w.path).startsWith('.github/'))
+    .map((w) => ({ id: w.id, name: text(w.name) || text(w.path), path: text(w.path), active: w.state === 'active' }));
+}
+
+/** A workflow's file as GitHub has it on a branch; that copy decides what starting it by hand asks for. */
+export async function ghWorkflowFile(cwd: string, path: string, ref?: string): Promise<string> {
+  if (!/^\.github\/workflows\/[^/\\]+\.ya?ml$/.test(path) || path.includes('..')) throw new Error('not a workflow file');
+  const args = ['api', '--method', 'GET', '-H', 'Accept: application/vnd.github.raw+json', `${REPO}/contents/${path.split('/').map(encodeURIComponent).join('/')}`];
+  if (ref) args.push('-f', `ref=${ref}`);
+  const out = await gh(cwd, args);
+  if (out.length > 400_000) throw new Error('The workflow file is too long to read here.');
+  return out;
+}
+
+export async function ghWorkflowRun(cwd: string, workflow: number, ref: string, inputs: Record<string, string> = {}): Promise<void> {
+  if (!ref || ref.startsWith('-')) throw new Error('Pick the branch to run it on.');
+  const args = ['workflow', 'run', String(whole(workflow)), '--ref', ref];
+  for (const [k, v] of Object.entries(inputs)) {
+    if (!/^[\w-]+$/.test(k)) throw new Error(`“${k}” is not the name of an input.`);
+    args.push('-f', `${k}=${String(v)}`);
+  }
+  await gh(cwd, args);
 }
 
 export async function ghPullComment(cwd: string, n: number, body: string): Promise<void> {
