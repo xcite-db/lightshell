@@ -5,6 +5,7 @@ import { conn, useConn, type FileInfo, type FilesTabState } from './conn.ts';
 import { hub } from './hub.ts';
 import { PathContext } from './paths.tsx';
 import { Markdown } from './markdown.tsx';
+import { mdKey, MdToolbar } from './MdTools.tsx';
 import { Splitter, useStoredWidth } from './Splitter.tsx';
 
 type TabView = ProjectView['tabs'][number];
@@ -209,6 +210,8 @@ function Preview({ file, proj, tab, saved, onClose, repo, git }: PreviewProps) {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
       e.preventDefault();
       save();
+    } else if (file.kind === 'markdown' && mdKey(e)) {
+      // Done there.
     } else if (e.key === 'Tab' && !e.shiftKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
       const el = e.currentTarget;
@@ -218,6 +221,7 @@ function Preview({ file, proj, tab, saved, onClose, repo, git }: PreviewProps) {
   };
 
   const canRender = file.kind === 'markdown' || file.kind === 'html';
+  const editArea = useRef<HTMLTextAreaElement>(null);
   const [source, setSource] = useState(false);
   const [wrap, setWrap] = useState(() => localStorage.getItem(WRAP_KEY) === '1');
   const [copied, setCopied] = useState(false);
@@ -244,8 +248,11 @@ function Preview({ file, proj, tab, saved, onClose, repo, git }: PreviewProps) {
   let body: ReactNode;
   if (draft) {
     body = (
+      <div className="editor-col">
+        {file.kind === 'markdown' && <MdToolbar area={() => editArea.current} />}
       <div className="editor">
         <textarea
+          ref={editArea}
           autoFocus
           className={wrap ? 'wrap' : ''}
           value={draft.text}
@@ -259,6 +266,7 @@ function Preview({ file, proj, tab, saved, onClose, repo, git }: PreviewProps) {
             <Markdown text={draft.text} />
           </div>
         )}
+      </div>
       </div>
     );
   } else if (file.kind === 'image') {

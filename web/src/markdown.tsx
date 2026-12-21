@@ -120,9 +120,12 @@ function nest(items: ListItem[], from: number, to: number): ReactNode {
     // An item owns the deeper items that follow it.
     let end = i + 1;
     while (end < to && items[end].depth > depth) end++;
+    // A thing to tick off: `- [ ]`, or `- [x]` when it is done.
+    const task = /^\[([ xX])\]\s+/.exec(items[i].text);
     rows.push(
-      <li key={i}>
-        {inline(items[i].text)}
+      <li key={i} className={task ? 'task' : undefined}>
+        {task && <input type="checkbox" checked={task[1] !== ' '} readOnly tabIndex={-1} aria-label={task[1] !== ' ' ? 'Done' : 'Not done'} />}
+        {inline(task ? items[i].text.slice(task[0].length) : items[i].text)}
         {nest(items, i + 1, end)}
       </li>,
     );
