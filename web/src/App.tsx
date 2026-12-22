@@ -1277,6 +1277,69 @@ type DirListed = Extract<ServerMsg, { type: 'dirListed' }>;
 let dirAsk = 0;
 
 /** Folders on the server, to walk through; every folder opened becomes the picked one. */
+/** Gives a project another folder: its own, renamed or moved on disk, or one that is already there. */
+function MoveForm({ proj, name, root, onDone }: { proj: string; name: string; root: string; onDone: () => void }) {
+  const [to, setTo] = useState(root);
+  const [rename, setRename] = useState(true);
+  const [browsing, setBrowsing] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  const ready = !!to.trim() && to.trim().replace(/[\\/]+$/, '') !== root;
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!ready || busy) return;
+    setBusy(true);
+    setProblem(null);
+    const r = await conn.moveProject(proj, to.trim(), rename);
+    setBusy(false);
+    if (!r.ok) return setProblem(r.error ?? 'The folder was not changed.');
+    if (r.warning) conn.fail(r.warning);
+    onDone();
+  };
+  return (
+    <form className="project-form move-form" onSubmit={(e) => void submit(e)} onClick={(e) => e.stopPropagation()}>
+      <div className="seg" role="group" aria-label="What to do">
+        <button type="button" aria-pressed={rename} title="Rename or move the project's folder on disk" onClick={() => setRename(true)}>
+          Rename folder
+        </button>
+        <button type="button" aria-pressed={!rename} title="The folder was moved already, or the project should use another one: only the project changes" onClick={() => setRename(false)}>
+          Use another
+        </button>
+      </div>
+      <label>
+        {rename ? `New path for the folder of “${name}”` : `Folder “${name}” should use`}
+        <span className="dir-row">
+          <input value={to} onChange={(e) => setTo(e.target.value)} autoFocus spellCheck={false} autoCapitalize="off" onKeyDown={(e) => e.key === 'Escape' && onDone()} />
+          {!rename && (
+            <button type="button" className="ghost small" aria-expanded={browsing} onClick={() => setBrowsing(!browsing)}>
+              Browse…
+            </button>
+          )}
+        </span>
+      </label>
+      {!rename && browsing && <DirPicker start={to.trim() || undefined} onPick={setTo} />}
+      <div className="muted move-note">
+        {rename
+          ? 'The folder is renamed on disk with everything in it. Shells of this project start again in it; tabs must not be working.'
+          : 'Nothing on disk is touched. Tabs go to the same place inside the other folder, where there is one.'}
+      </div>
+      {problem && (
+        <div className="msg error" role="alert">
+          {problem}
+        </div>
+      )}
+      <div className="actions">
+        <button type="button" className="ghost" onClick={onDone}>
+          Cancel
+        </button>
+        <button type="submit" className="primary" disabled={!ready || busy}>
+          {busy ? 'Working…' : rename ? 'Rename' : 'Use it'}
+        </button>
+      </div>
+    </form>
+  );
+}
+
 function DirPicker({ start, onPick }: { start?: string; onPick: (path: string) => void }) {
   const [list, setList] = useState<DirListed | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
@@ -1387,6 +1450,8 @@ export function App() {
   const c = useConn();
   const [sel, setSel] = useState<Selection>(loadSelection);
   const [adding, setAdding] = useState(false);
+  /** The project whose folder is being changed. */
+  const [moving, setMoving] = useState<string | null>(null);
   const [sideWidth, setSideWidth] = useStoredWidth('lightshell.sidebar.width', 230);
   /** Set when the user asks for a new tab, so it is selected once it exists. */
   const awaitingTab = useRef<{ proj: string; had: Set<string>; options?: NewTabOptions } | null>(null);
@@ -1612,6 +1677,18 @@ export function App() {
                 {p.tabs.some((t) => c.unread.has(`${p.id}#${t.id}`)) && <span className="unread-dot" title="Something finished or is waiting for you" />}
                 <button
                   className="x"
+                  title="Rename or change the project's folder"
+                  aria-label={`Change the folder of project ${p.name}`}
+                  aria-expanded={moving === p.id}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setMoving(moving === p.id ? null : p.id);
+                  }}
+                >
+                  ✎
+                </button>
+                <button
+                  className="x"
                   title="Delete project"
                   aria-label={`Delete project ${p.name}`}
                   onClick={(e) => {
@@ -1627,6 +1704,7 @@ export function App() {
               <div className="sub" title={p.root}>
                 {shortPath(p.root, home)}
               </div>
+              {moving === p.id && <MoveForm key={p.root} proj={p.id} name={p.name} root={p.root} onDone={() => setMoving(null)} />}
             </div>
           ))}
         </nav>

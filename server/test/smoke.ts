@@ -5,7 +5,7 @@
 
 import { execFileSync, fork, type ChildProcess } from 'node:child_process';
 import { get as httpsGet } from 'node:https';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1485,6 +1485,73 @@ async function main(): Promise<void> {
   c.send({ type: 'deleteProject', proj });
   await c.wait((m) => m.type === 'projects' && m.projects.length === 0);
   check('tab and project can be deleted', c.projects.length === 0);
+
+  // ---- A project's folder can be renamed, or the project pointed at another folder ----
+  {
+    type Moved = Extract<ServerMsg, { type: 'projectMoved' }>;
+    type Made = Extract<ServerMsg, { type: 'projectMade' }>;
+    const base = mkdtempSync(join(tmpdir(), 'lightshell-move-'));
+    const was = join(base, 'old name');
+    const now = join(base, 'new name');
+    mkdirSync(join(was, 'sub'), { recursive: true });
+    writeFileSync(join(was, 'sub', 'f.txt'), 'kept');
+    selfGit(was, 'init', '-q');
+    selfGit(was, 'add', '-A');
+    selfGit(was, 'commit', '-qm', 'first');
+    const made = c.wait<Made>((m) => m.type === 'projectMade');
+    c.send({ type: 'createProject', name: 'movable', root: was, id: 9001 });
+    const mp = (await made).proj!;
+    const tabsOf = () => c.projects.find((p) => p.id === mp)!.tabs;
+    const sh = tabsOf()[0].id;
+    await c.run(mp, sh, 'cd sub');
+    const treeMade = c.wait<Extract<ServerMsg, { type: 'worktrees' }>>((m) => m.type === 'worktrees' && m.proj === mp && !!m.op);
+    c.send({ type: 'worktreeAdd', proj: mp, name: 'side' });
+    const sidePath = (await treeMade).op?.added ?? '';
+    const move = async (root: string, rename: boolean) => {
+      const got = c.wait<Moved>((m) => m.type === 'projectMoved');
+      c.send({ type: 'moveProject', proj: mp, root, rename, id: 9002 });
+      return got;
+    };
+    check('a folder is not renamed onto one that exists', /already exists/.test((await move(base, true)).error ?? ''));
+    check('nor into itself', /into itself/.test((await move(join(was, 'inner'), true)).error ?? ''));
+    const r = await move(now, true);
+    const proj2 = c.projects.find((p) => p.id === mp)!;
+    check("a project's folder is renamed on disk", r.ok && r.root === now && !existsSync(was) && readFileSync(join(now, 'sub', 'f.txt'), 'utf8') === 'kept' && proj2.root === now, [r, proj2.root]);
+    check('its tabs are at the same place inside it', tabsOf()[0].cwd === join(now, 'sub'), tabsOf()[0].cwd);
+    if (!isPowerShell) {
+      const where = await c.run(mp, sh, 'pwd');
+      check('and the shell starts again there', where.out.trim() === join(now, 'sub') && tabsOf()[0].nextSeq > 2, where.out);
+    }
+    const listed = c.wait<Extract<ServerMsg, { type: 'worktrees' }>>((m) => m.type === 'worktrees' && m.proj === mp && !m.op);
+    c.send({ type: 'worktrees', proj: mp });
+    const side2 = (await listed).list.find((w) => w.branch === 'side');
+    const movedSide = sidePath.replace(was, now);
+    check('worktrees inside the folder still work', !r.warning && !!sidePath && side2?.path === movedSide && !side2.missing && selfGit(movedSide, 'status', '--short') === '', [r.warning, side2, movedSide]);
+    // Moved by other means: the project is pointed at where the folder is now.
+    const third = join(base, 'third');
+    renameSync(now, third);
+    const p3 = await move(third, false);
+    check('a project is pointed at a folder moved by other means', p3.ok && c.projects.find((p) => p.id === mp)!.root === third && tabsOf()[0].cwd === join(third, 'sub'), [p3, tabsOf()[0].cwd]);
+    check('a folder that is not there is refused', /not a directory/.test((await move(join(base, 'nowhere'), false)).error ?? ''));
+    c.send({ type: 'deleteProject', proj: mp });
+    await c.wait((m) => m.type === 'projects' && m.projects.length === 0);
+    rmSync(base, { recursive: true, force: true });
+
+    // A Claude conversation is kept under its folder's path, and is put where it will be looked for.
+    const cfg = mkdtempSync(join(tmpdir(), 'lightshell-claude-'));
+    const before = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = cfg;
+    mkdirSync(join(cfg, 'projects', '-tmp-a-b-c'), { recursive: true });
+    writeFileSync(join(cfg, 'projects', '-tmp-a-b-c', 'abc-123.jsonl'), '{}');
+    const { carryConversation } = await import('../src/claude.js');
+    check(
+      'a Claude conversation follows its folder',
+      carryConversation('abc-123', '/tmp/a.b/c', '/tmp/x y/c') && readFileSync(join(cfg, 'projects', '-tmp-x-y-c', 'abc-123.jsonl'), 'utf8') === '{}' && !carryConversation('none', '/tmp/a.b/c', '/tmp/z') && !carryConversation('../x', '/tmp/a.b/c', '/tmp/z'),
+    );
+    if (before === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = before;
+    rmSync(cfg, { recursive: true, force: true });
+  }
 
   // ---- updating lightshell itself ----
   if (canUpdate) {

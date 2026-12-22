@@ -9,7 +9,7 @@
 // The session is kept in streaming-input mode so one process serves the whole
 // conversation, can be interrupted, and can ask for tool approvals.
 
-import { existsSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import {
@@ -60,6 +60,32 @@ export function findClaude(): string | undefined {
   }
   located = null;
   return undefined;
+}
+
+/**
+ * Claude Code keeps each conversation under the folder it was held in, and resumes it only from there.
+ * When that folder gets a new path, this puts a copy of the conversation where it will be looked for.
+ * It reaches into Claude Code's own files, so nothing rests on it: a conversation that is not found
+ * afterwards starts anew, as one from another machine does.
+ */
+export function carryConversation(sessionId: string, from: string, to: string): boolean {
+  if (!/^[\w-]+$/.test(sessionId)) return false;
+  const home = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
+  // Its name for a folder: the path with everything but letters and digits made a dash.
+  const dirOf = (path: string) => join(home, 'projects', path.replace(/[^a-zA-Z0-9]/g, '-'));
+  try {
+    const file = join(dirOf(from), `${sessionId}.jsonl`);
+    if (!existsSync(file)) return false;
+    mkdirSync(dirOf(to), { recursive: true });
+    const there = join(dirOf(to), `${sessionId}.jsonl`);
+    if (!existsSync(there)) copyFileSync(file, there);
+    // What its subagents said is kept beside it, in a folder of the same name.
+    const side = join(dirOf(from), sessionId);
+    if (existsSync(side) && !existsSync(join(dirOf(to), sessionId))) cpSync(side, join(dirOf(to), sessionId), { recursive: true });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Unbounded async queue feeding user messages to the SDK. */

@@ -775,6 +775,14 @@ export async function addWorktree(cwd: string, name: string): Promise<string> {
   return path;
 }
 
+/**
+ * After a checkout's folder was moved or renamed: mends what git keeps by full path, the links between the
+ * main checkout and its worktrees. `moved` are worktrees that moved along with it, at their new places.
+ */
+export async function repairWorktrees(cwd: string, moved: string[]): Promise<void> {
+  await git(cwd, ['worktree', 'repair', ...moved]);
+}
+
 /** Removes a worktree's folder; its branch is kept. Fails on uncommitted changes unless forced. */
 export async function removeWorktree(cwd: string, path: string, force = false): Promise<void> {
   const trees = await listWorktrees(cwd);

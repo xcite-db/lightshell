@@ -1,7 +1,7 @@
 // Ties storage and shell sessions together: projects, tabs, running commands.
 
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, renameSync, statSync } from 'node:fs';
 import { homedir, totalmem } from 'node:os';
 import type { BrowserHost, BrowserPage, KeyInput, MouseInput } from './browser.js';
 import { agentKind, agentKinds, DEFAULT_AGENT, type AgentKind, type AgentSession } from './agents.js';
@@ -63,6 +63,7 @@ import {
   gitSwitch,
   listWorktrees,
   removeWorktree,
+  repairWorktrees,
   type GitResult,
 } from './git.js';
 import {
@@ -94,6 +95,7 @@ import {
 } from './github.js';
 import { ttyMode, type TtyMode } from './tty.js';
 import { commitMessage, turnsOf, withIssue, type Turn, type Why } from './suggest.js';
+import { carryConversation } from './claude.js';
 import { ShellSession, type ShellSpec } from './shell.js';
 import type { Store } from './store.js';
 
@@ -352,6 +354,90 @@ export class Manager {
     if (!name) throw new Error('project name is empty');
     await this.store.putProject({ ...p, name });
     this.announce();
+  }
+
+  /**
+   * Gives a project another folder. With `rename` the project's folder is itself renamed or moved there on
+   * disk; without, the project is pointed at a folder that is already there (one moved by other means).
+   * Tabs keep their place inside the folder. Says what could not be carried over.
+   */
+  async moveProject(proj: string, to: string, rename: boolean): Promise<{ root: string; warning?: string }> {
+    const p = this.project(proj);
+    const from = p.root;
+    if (!to?.trim()) throw new Error('Say which folder.');
+    const dest = resolve(to.trim());
+    if (dest === from) throw new Error('That is the folder the project has now.');
+    const inside = (dir: string | undefined) => !!dir && (dir === from || dir.startsWith(from + sep));
+    const moved = (dir: string) => dest + dir.slice(from.length);
+    const tabs = this.store.listTabs(proj).map((t) => this.tabCache.get(key(proj, t.id)) ?? t);
+    if (rename) {
+      if (!existsSync(from) || !statSync(from).isDirectory()) throw new Error(`${from} is not there to rename. To point the project at where it is now, do not ask for the folder to be renamed.`);
+      if (existsSync(dest)) throw new Error(`${dest} already exists.`);
+      if (dest.startsWith(from + sep)) throw new Error('A folder cannot be moved into itself.');
+      if (!existsSync(dirname(dest)) || !statSync(dirname(dest)).isDirectory()) throw new Error(`not a directory on the server: ${dirname(dest)}`);
+      // Another project in this folder, or inside it, would be left pointing at nothing.
+      const other = this.store.listProjects().find((x) => x.id !== p.id && inside(x.root));
+      if (other) throw new Error(`The project “${other.name}” is in that folder too (${other.root}). Move or delete it first.`);
+    } else if (!existsSync(dest) || !statSync(dest).isDirectory()) throw new Error(`not a directory on the server: ${dest}`);
+    const busy = tabs.find((t) => this.isBusy(key(proj, t.id)));
+    if (busy) throw new Error(`“${busy.title}” is working. Stop it first, or wait for it.`);
+
+    // Worktrees inside the folder move with it; git knows them by full path and has to be told.
+    const trees = rename ? await listWorktrees(from).then((l) => l.filter((w) => !w.main && inside(w.path)).map((w) => moved(w.path)), () => []) : [];
+    // A shell or a Claude session that stands in the folder would be left in one that is gone (and on Windows keeps it from being renamed).
+    for (const t of tabs) {
+      const k = key(proj, t.id);
+      const s = this.sessions.get(k);
+      if (s) {
+        s.removeAllListeners();
+        s.kill();
+        this.sessions.delete(k);
+      }
+      this.agents.get(k)?.close();
+    }
+    const notes: string[] = [];
+    if (rename) {
+      if (tabs.length) await new Promise((r) => setTimeout(r, 300));
+      try {
+        renameSync(from, dest);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        throw new Error(
+          code === 'EXDEV'
+            ? `${dest} is on another disk, and a folder is not copied across disks from here. Move it yourself (mv, or your file manager), then point the project at it without renaming.`
+            : `Could not rename the folder: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      if (existsSync(join(dest, '.git'))) await repairWorktrees(dest, trees).catch((err: Error) => notes.push(`git could not mend its worktrees (${err.message.split('\n')[0]}); run “git worktree repair” in the folder.`));
+    }
+    await this.store.putProject({ ...p, root: dest });
+    let lost = 0;
+    for (const t of tabs) {
+      const cur = this.tab(proj, t.id);
+      // A tab that was somewhere in the folder is at the same place in the new one, when there is such a place.
+      const at = (dir: string) => (existsSync(moved(dir)) ? moved(dir) : dest);
+      const cwd = inside(cur.cwd) ? at(cur.cwd) : cur.cwd;
+      let sessionId = cur.sessionId;
+      if (sessionId && cwd !== cur.cwd && cur.type === 'claude') {
+        // Claude Code resumes a conversation only from the folder it was held in.
+        if (!(cur.agent === undefined || cur.agent === DEFAULT_AGENT) || !carryConversation(sessionId, cur.cwd, cwd)) {
+          sessionId = undefined;
+          lost++;
+        }
+      }
+      await this.saveTab({
+        ...cur,
+        cwd,
+        tree: inside(cur.tree) ? (existsSync(moved(cur.tree!)) ? moved(cur.tree!) : undefined) : cur.tree,
+        file: inside(cur.file) ? (existsSync(moved(cur.file!)) ? moved(cur.file!) : undefined) : cur.file,
+        sessionId,
+      });
+      if (cwd !== cur.cwd) this.broadcast({ type: 'tabCwd', proj, tab: t.id, cwd });
+    }
+    if (lost) notes.push(`${lost === 1 ? 'One Claude conversation' : `${lost} Claude conversations`} could not be carried to the new folder: what was said stays on screen, and the next message starts afresh.`);
+    this.announce();
+    this.worktreesChanged(proj);
+    return { root: dest, warning: notes.join(' ') || undefined };
   }
 
   async deleteProject(proj: string): Promise<void> {

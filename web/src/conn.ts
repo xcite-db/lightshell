@@ -631,6 +631,11 @@ class Conn {
     return this.ask((id) => ({ type: 'createProject', id, ...m }));
   }
 
+  /** Gives a project another folder: renamed on disk, or pointed at one that is already there. */
+  moveProject(proj: string, root: string, rename: boolean): Promise<Extract<ServerMsg, { type: 'projectMoved' }>> {
+    return this.ask((id) => ({ type: 'moveProject', id, proj, root, rename }));
+  }
+
   private completions = new Map<number, (m: Extract<ServerMsg, { type: 'completed' }>) => void>();
   private completionId = 0;
 
@@ -739,7 +744,8 @@ class Conn {
       case 'gitLog':
       case 'gitShow':
       case 'gitMessage':
-      case 'projectMade': {
+      case 'projectMade':
+      case 'projectMoved': {
         const fn = this.asks.get(m.id);
         this.asks.delete(m.id);
         fn?.(m as never);

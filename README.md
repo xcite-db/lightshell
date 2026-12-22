@@ -279,6 +279,15 @@ like), or clones a repository; see [GitHub](#github).
 In the project list, a project shows ● when it has changes to commit, and
 ↑ and ↓ with the number of commits to push and pull.
 
+**✎** on a project changes its folder. *Rename folder* renames or moves the
+folder on disk (within one disk) and the project follows; *Use another*
+points the project at a folder that is already there, for one you moved
+yourself. Tabs stay at the same place inside the folder, shells start again
+there, and git worktrees inside it are mended. No tab may be working at the
+time. A Claude conversation is carried along by copying Claude Code's record
+of it to where the new path is looked for; if it cannot be resumed, what was
+said stays on screen and the next message starts afresh.
+
 **Ctrl+K** (or ⌕ beside the tabs) opens a box to type a few letters of a tab
 in any project, a file or a branch of this one, or one of its open issues,
 and go there.

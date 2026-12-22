@@ -401,6 +401,12 @@ async function handle(ws: WebSocket, viewer: Viewer, m: ClientMsg): Promise<void
     }
     case 'renameProject':
       return manager.renameProject(m.proj, String(m.name ?? ''));
+    case 'moveProject':
+      try {
+        return send(ws, { type: 'projectMoved', id: Number(m.id), ok: true, ...(await manager.moveProject(m.proj, String(m.root ?? ''), m.rename === true)) });
+      } catch (err) {
+        return send(ws, { type: 'projectMoved', id: Number(m.id), ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
     case 'deleteProject':
       return manager.deleteProject(m.proj);
     case 'createTab':

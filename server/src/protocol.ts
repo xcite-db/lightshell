@@ -654,6 +654,11 @@ export type ClientMsg =
    */
   | { type: 'createProject'; name: string; root?: string; id?: number; make?: 'folder' | 'clone'; git?: boolean; github?: 'private' | 'public'; repo?: string }
   | { type: 'renameProject'; proj: string; name: string }
+  /**
+   * Gives a project another folder. With `rename` its folder is renamed or moved to `root` on disk;
+   * without, the project is pointed at `root`, which is already there. projectMoved answers.
+   */
+  | { type: 'moveProject'; proj: string; root: string; rename: boolean; id: number }
   | { type: 'deleteProject'; proj: string }
   /** `cwd`: the folder the tab starts in, such as a worktree; the project's folder when left out. */
   /** `agent`: for an agent tab (kind "claude"), which agent; the default one when left out. */
@@ -842,6 +847,8 @@ export type ServerMsg =
   | { type: 'gitMessage'; id: number; ok: boolean; text?: string; error?: string; sig?: string; same?: boolean; from?: { issue?: number; turns: number } }
   /** Answer to a createProject that had an id. `warning`: the project was made, but not all that was asked. */
   | { type: 'projectMade'; id: number; ok: boolean; proj?: string; error?: string; warning?: string }
+  /** Answer to moveProject. `warning`: the project has its new folder, but not everything came along. */
+  | { type: 'projectMoved'; id: number; ok: boolean; root?: string; error?: string; warning?: string }
   | { type: 'gitDiff'; proj: string; tab: string; path: string; diff: string; clipped: boolean; error?: string }
   | { type: 'completed'; proj: string; tab: string; id: number; from: number; to: number; items: { insert: string; label: string; dir?: boolean }[] }
   /** A full-screen program took over (`open`), drew something (`data`), or gave the screen back (`close`). Not stored. */
