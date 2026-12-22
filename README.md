@@ -84,18 +84,21 @@ Options (flags or environment variables):
 | | `LIGHTSHELL_TOOLS` | `~/.lightshell/tools`, where `install.sh` puts programs |
 | | `LIGHTSHELL_CODEX` | `codex` found on `PATH`; for [Codex tabs](#codex-tabs) |
 | | `LIGHTSHELL_AGENTS` | none; files of [other agents](#other-agents) to offer beside Claude |
-| | `LIGHTSHELL_AGENT_IDLE` | `30`; minutes after which an agent's idle process is let go, `0` for never |
-| | `LIGHTSHELL_BROWSER_IDLE` | `15`; minutes after which a Browser tab nobody looks at is closed, `0` for never |
+| | `LIGHTSHELL_AGENT_IDLE` | `30`, `15` under 16 GB of memory, `8` under 8 GB; minutes after which an agent's idle process is let go, `0` for never |
+| | `LIGHTSHELL_BROWSER_IDLE` | `15`, `10` under 16 GB, `5` under 8 GB; minutes after which a Browser tab nobody looks at is closed, `0` for never |
+| | `LIGHTSHELL_LOW_MEMORY` | 15% of the machine's memory, at most `1536`; megabytes left below which idle things go after a minute, `0` to switch that off |
 | | `LIGHTSHELL_SMALL_MODEL` | `haiku`; the model for small jobs such as commit messages, empty for the default one |
 
-**Keeping it light.** An agent's process holds a few hundred megabytes, so one
+**Keeping it light.** An agent's process holds a hundred megabytes or two, so one
 that has had nothing to do for a while is let go: no turn under way, no
 background task, no question waiting. The next message starts a process that
 carries the same conversation on, a second or two slower than usual; anything
 allowed "for this session" is asked about again. A Browser tab's page is closed
 in the same way when nobody looks at it and no agent uses it, and the browser
 itself goes with the last page; the tab opens again at its address. What a tab
-shows is sent only to the browsers that have opened it.
+shows is sent only to the browsers that have opened it. A machine with less
+memory keeps idle things for a shorter time, and when little memory is left
+(on Linux and Windows, where the system says how much) they go after a minute.
 
 ### Updating and restarting
 

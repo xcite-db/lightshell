@@ -2,7 +2,7 @@
 
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, totalmem } from 'node:os';
 import type { BrowserHost, BrowserPage, KeyInput, MouseInput } from './browser.js';
 import { agentKind, agentKinds, DEFAULT_AGENT, type AgentKind, type AgentSession } from './agents.js';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
@@ -147,13 +147,43 @@ function minutes(name: string, fallback: number): number {
   const n = Number(process.env[name] ?? '');
   return (process.env[name]?.trim() && Number.isFinite(n) && n >= 0 ? n : fallback) * 60_000;
 }
+/** The memory this server can count on: the machine's, or less where a container sets a limit. */
+const TOTAL_MEMORY = (() => {
+  const limit = process.constrainedMemory?.() ?? 0;
+  return limit > 0 && limit < totalmem() ? limit : totalmem();
+})();
+const GB = 1024 ** 3;
+/** How long idle things are kept depends on how much room the machine has. */
+const ROOM = TOTAL_MEMORY >= 16 * GB ? 'large' : TOTAL_MEMORY >= 8 * GB ? 'medium' : 'small';
 /**
  * An agent's process is let go after this long with nothing to do; the next message starts one
- * again that carries the conversation on. Each holds a few hundred megabytes while it lives.
+ * again that carries the conversation on. Each holds a hundred megabytes or two while it lives.
  */
-const AGENT_IDLE_MS = minutes('LIGHTSHELL_AGENT_IDLE', 30);
+const AGENT_IDLE_MS = minutes('LIGHTSHELL_AGENT_IDLE', { large: 30, medium: 15, small: 8 }[ROOM]);
 /** A Browser tab's page is closed after this long with nobody looking and no agent using it; the browser goes with the last one. */
-const BROWSER_IDLE_MS = minutes('LIGHTSHELL_BROWSER_IDLE', 15);
+const BROWSER_IDLE_MS = minutes('LIGHTSHELL_BROWSER_IDLE', { large: 15, medium: 10, small: 5 }[ROOM]);
+/**
+ * With less memory than this left to be had, idle things are let go after a minute instead.
+ * In megabytes in LIGHTSHELL_LOW_MEMORY; 0 switches it off.
+ */
+const LOW_MEMORY = (() => {
+  const n = Number(process.env.LIGHTSHELL_LOW_MEMORY ?? '');
+  return process.env.LIGHTSHELL_LOW_MEMORY?.trim() && Number.isFinite(n) && n >= 0 ? n * 1024 * 1024 : Math.min(1.5 * GB, TOTAL_MEMORY * 0.15);
+})();
+const PRESSED_IDLE_MS = 60_000;
+
+/** Memory that can be had without swapping, where the system gives a figure that means that. */
+function memoryLeft(): number | undefined {
+  // On macOS the figure is what is free, which is little on a machine that is doing fine.
+  if (process.platform === 'darwin') return undefined;
+  try {
+    const n = process.availableMemory?.();
+    return typeof n === 'number' && n > 0 ? n : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Settled tool calls a running session keeps at hand; storage has them all. */
 const KEEP_TOOLS = 100;
 
@@ -219,7 +249,7 @@ export class Manager {
     this.recover();
     const shortest = Math.min(AGENT_IDLE_MS || Infinity, BROWSER_IDLE_MS || Infinity);
     if (Number.isFinite(shortest)) {
-      this.sweeper = setInterval(() => this.sweep(), Math.max(1000, Math.min(60_000, shortest / 2)));
+      this.sweeper = setInterval(() => this.sweep(), Math.max(1000, Math.min(LOW_MEMORY ? PRESSED_IDLE_MS / 2 : 60_000, shortest / 2)));
       this.sweeper.unref();
     }
   }
@@ -568,6 +598,11 @@ export class Manager {
   private sweep(): void {
     if (this.stopping) return;
     const now = Date.now();
+    // Short of memory, what is idle goes after a minute: starting it again costs seconds, swapping costs everything.
+    const left = LOW_MEMORY && (this.agents.size || this.pageUsed.size) ? memoryLeft() : undefined;
+    const pressed = left !== undefined && left < LOW_MEMORY;
+    const agentIdle = pressed ? Math.min(AGENT_IDLE_MS, PRESSED_IDLE_MS) : AGENT_IDLE_MS;
+    const pageIdle = pressed ? Math.min(BROWSER_IDLE_MS, PRESSED_IDLE_MS) : BROWSER_IDLE_MS;
     if (AGENT_IDLE_MS) {
       for (const [k, a] of this.agents) {
         if (!a.alive || a.busy || this.queue.get(k)?.length) continue;
@@ -578,13 +613,13 @@ export class Manager {
         if (waiting) continue;
         const used = this.agentUsed.get(k);
         if (used === undefined) this.agentUsed.set(k, now);
-        else if (now - used >= AGENT_IDLE_MS) a.close();
+        else if (now - used >= agentIdle) a.close();
       }
     }
     if (BROWSER_IDLE_MS) {
       for (const [k, used] of this.pageUsed) {
         if (!this.browser.has(k)) this.pageUsed.delete(k);
-        else if (!this.viewers.get(k)?.size && now - used >= BROWSER_IDLE_MS) {
+        else if (!this.viewers.get(k)?.size && now - used >= pageIdle) {
           this.pageUsed.delete(k);
           // It opens again at the tab's address when someone looks or an agent needs it.
           void this.browser.close(k);
