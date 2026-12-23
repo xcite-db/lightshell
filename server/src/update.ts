@@ -163,6 +163,9 @@ export class Updater {
   private looking?: Promise<void>;
   private running?: UpdateState['running'];
   private last?: UpdateState['last'];
+  private waiting = false;
+  /** Called when an update or restart that was started did not go through. */
+  onFail?: () => void;
 
   constructor(
     dataDir: string,
@@ -209,6 +212,7 @@ export class Updater {
       supervised: this.supervised || undefined,
       running: this.running,
       last: this.last,
+      waiting: this.waiting || undefined,
     };
   }
 
@@ -286,6 +290,7 @@ export class Updater {
         this.running = undefined;
         this.checked = undefined;
         this.last = { ok: false, at: Date.now(), text: s.text ?? 'The updater did not start.', log: this.logTail() };
+        this.onFail?.();
         return this.tell();
       }
       this.running = { step: s.state === 'restarting' ? 'Restarting' : (s.step ?? 'Starting'), n: s.n, of: s.of, log: this.logTail(), restarting: s.state === 'restarting' || undefined };
@@ -295,6 +300,13 @@ export class Updater {
       // Let the browsers hear it before the line goes quiet.
       setTimeout(() => this.leave(this.supervised ? RESTART_CODE : 0), 300);
     }, 500);
+  }
+
+  /** Says that a restart is waiting for the agents to finish, or no longer is. */
+  wait(on: boolean): void {
+    if (this.waiting === on) return;
+    this.waiting = on;
+    this.tell();
   }
 
   private tell(): void {

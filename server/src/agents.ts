@@ -17,6 +17,7 @@
 import { delimiter, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { BrowserPage } from './browser.js';
+import type { WorkApi } from './work.js';
 import { claudeAgent } from './claude.js';
 import { codexAgent } from './codex.js';
 import type { AgentInfo, AgentMode, ClaudeContext, ClaudeEventBody, ClaudeQuota, ClaudeTask, ImageData, ModelChoice, SlashCmd } from './protocol.js';
@@ -120,8 +121,12 @@ export interface AgentStart {
   mode: string;
   /** The model the person picked, if any. */
   model?: string;
+  /** More for the environment of what the agent runs, as the variables of the project's screen. */
+  env?: Record<string, string>;
   /** The project's Browser tab, for an agent that can be given tools to drive it. */
   browser(): Promise<BrowserPage>;
+  /** The project's work queue, when it has one, for an agent that can be given tools to read and add to it. */
+  work?: WorkApi;
 }
 
 export interface AgentKind {

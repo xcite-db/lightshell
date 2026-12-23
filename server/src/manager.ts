@@ -4,6 +4,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, renameSync, statSync } from 'node:fs';
 import { homedir, totalmem } from 'node:os';
 import type { BrowserHost, BrowserPage, KeyInput, MouseInput } from './browser.js';
+import { Displays } from './display.js';
 import { agentKind, agentKinds, DEFAULT_AGENT, type AgentKind, type AgentSession } from './agents.js';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { describeFile, fileOp, listDir, resolvePath, writeText, type FileOp } from './files.js';
@@ -15,8 +16,13 @@ import type {
   ClaudeQuota,
   ClaudeTask,
   ClientMsg,
+  DisplayInput,
   CommandRec,
   GhAsk,
+  WorkAsk,
+  WorkItem,
+  WorkPlan,
+  WorkTest,
   GitAsk,
   CommandWithOutput,
   ImageData,
@@ -42,6 +48,8 @@ import {
   gitRange,
   gitRangeDiff,
   gitSnapshot,
+  gitHead,
+  gitWorkDone,
   gitLog,
   gitShow,
   gitStash,
@@ -66,6 +74,9 @@ import {
   repairWorktrees,
   type GitResult,
 } from './git.js';
+import { addPlan, addWork, listPlans, listWork, PLAN_DIR, readSettings, removePlan, removeWork, updatePlan, updateWork, WORK_DIR, workBrief, writeSettings, type WorkApi, type WorkPatch } from './work.js';
+import { mirrorWork } from './mirror.js';
+import { guessTest, TestRuns } from './worktest.js';
 import {
   ghAccount,
   ghClone,
@@ -208,6 +219,12 @@ export interface Viewer {
 }
 
 const newId = () => randomBytes(5).toString('hex');
+
+/** A turn that a restart cut off is taken up again by itself when the server is back within this long. */
+const CARRY_ON_WITHIN_MS = 15 * 60_000;
+const CARRY_ON =
+  '(From lightshell, not typed by the user.) The lightshell server was restarted while you were working, which cut your turn off. ' +
+  'A command, background task or subagent that was running at that moment was stopped and may have to be started again. Carry on from where you were.';
 const key = (proj: string, tab: string) => `${proj}#${tab}`;
 
 export class Manager {
@@ -224,6 +241,13 @@ export class Manager {
   /** Claude tabs: messages sent while a turn was running, delivered when it ends. */
   private queue = new Map<string, Queued[]>();
   private queueId = 0;
+  /**
+   * Set while a restart waits for the agents to finish: no new turn is started, and what is sent
+   * waits for the server that comes next. A function is what to do once all of them are idle.
+   */
+  private held: (() => void) | true | undefined;
+  /** Agent tabs in the middle of a turn, kept in the store so that a server that stops can say which were cut off. */
+  private working = new Set<string>();
   /** Claude tabs: slash commands each tab's session reported, and the latest list from any tab. */
   private commands = new Map<string, SlashCmd[]>();
   /** By agent, as last reported and kept across restarts: commands, models, and what is used of the plan's limits. */
@@ -232,6 +256,9 @@ export class Manager {
   private quota = new Map<string, ClaudeQuota>();
   /** Claude tabs: how full each session's context was when last measured. */
   private contexts = new Map<string, ClaudeContext>();
+  /** The projects' screens, and the clients each is being shown to. */
+  private displays = new Displays();
+  private watchers = new Map<string, Set<Viewer>>();
   /** Browser tabs: the clients each page is being streamed to. */
   private viewers = new Map<string, Set<Viewer>>();
   private stopping = false;
@@ -253,6 +280,8 @@ export class Manager {
       if (quota) this.quota.set(id, quota);
     }
     this.recover();
+    // After the browsers have had a moment to connect: they are told what happens as it does.
+    setTimeout(() => this.carryOn(), 1500).unref();
     const shortest = Math.min(AGENT_IDLE_MS || Infinity, BROWSER_IDLE_MS || Infinity);
     if (Number.isFinite(shortest)) {
       this.sweeper = setInterval(() => this.sweep(), Math.max(1000, Math.min(LOW_MEMORY ? PRESSED_IDLE_MS / 2 : 60_000, shortest / 2)));
@@ -275,6 +304,78 @@ export class Manager {
         }
       }
     }
+  }
+
+  /**
+   * What a server that stopped left for this one: messages that were waiting, which are sent now,
+   * and turns it cut off, which are taken up again when it stopped on purpose and not long ago.
+   */
+  private carryOn(): void {
+    if (this.stopping) return;
+    const cut = this.store.getMeta<string[]>('working') ?? [];
+    const stopped = this.store.getMeta<number>('stopped') ?? 0;
+    void this.store.putMeta('working', []);
+    void this.store.putMeta('stopped', 0);
+    const soon = Date.now() - stopped < CARRY_ON_WITHIN_MS;
+    for (const p of this.store.listProjects()) {
+      for (const t of this.store.listTabs(p.id)) {
+        if (t.type !== 'claude') continue;
+        const k = key(p.id, t.id);
+        const waiting = this.store.getMeta<Queued[]>(`queue ${k}`) ?? [];
+        if (waiting.length) {
+          this.queue.set(k, waiting.map((m) => ({ ...m, id: ++this.queueId, handed: undefined })));
+          this.announceQueue(p.id, t.id);
+        }
+        try {
+          if (cut.includes(k) && t.sessionId) {
+            const who = this.kindOf(t).name;
+            if (soon) {
+              this.addEvent(p.id, t.id, { k: 'note', text: `lightshell was restarted while ${who} was working. ${who} was asked to carry on.` });
+              this.deliver(p.id, t.id, this.agent(p.id, t.id), CARRY_ON, []);
+            } else this.addEvent(p.id, t.id, { k: 'note', text: `The server stopped while ${who} was working, which cut its turn off. Send a message for it to carry on.` });
+          }
+        } catch (err) {
+          this.addEvent(p.id, t.id, { k: 'error', text: `The turn that the restart cut off could not be taken up again: ${err instanceof Error ? err.message : String(err)}` });
+        }
+        if (waiting.length) this.drain(p.id, t.id);
+      }
+    }
+  }
+
+  /** Notes in the store whether an agent tab is in the middle of a turn. */
+  private mark(k: string, on: boolean): void {
+    if (this.stopping || this.working.has(k) === on) return;
+    if (on) this.working.add(k);
+    else this.working.delete(k);
+    void this.store.putMeta('working', [...this.working]);
+  }
+
+  /** Whether any agent is in the middle of a turn. */
+  agentsBusy(): boolean {
+    return [...this.agents.values()].some((a) => a.alive && a.busy);
+  }
+
+  /** Starts no more turns, and calls `then` once every agent has finished the one it is in. */
+  hold(then?: () => void): void {
+    this.held = then ?? true;
+    this.heldCheck();
+  }
+
+  /** Ends `hold`: the restart was called off or failed. Messages that waited are sent. */
+  release(): void {
+    if (!this.held) return;
+    this.held = undefined;
+    for (const k of this.queue.keys()) {
+      const [proj, tab] = k.split('#');
+      this.drain(proj, tab);
+    }
+  }
+
+  private heldCheck(): void {
+    if (typeof this.held !== 'function' || this.agentsBusy()) return;
+    const then = this.held;
+    this.held = true;
+    then();
   }
 
   projectsView(): ProjectView[] {
@@ -447,12 +548,14 @@ export class Manager {
   async deleteProject(proj: string): Promise<void> {
     this.project(proj);
     for (const t of this.store.listTabs(proj)) this.dropSession(proj, t.id);
+    this.displayStop(proj);
+    this.watchers.delete(proj);
     await this.store.deleteProject(proj);
     this.announce();
   }
 
   async createTab(proj: string, title?: string, kind: TabType = 'shell', cwd?: string, agent?: string): Promise<TabMeta> {
-    if (!['shell', 'claude', 'files', 'browser', 'changes', 'issues'].includes(kind)) throw new Error('unknown tab type');
+    if (!['shell', 'claude', 'files', 'browser', 'changes', 'issues', 'display', 'work'].includes(kind)) throw new Error('unknown tab type');
     const ai = kind === 'claude' ? agentKind(agent) : undefined;
     if (kind === 'claude' && !ai) throw new Error(`this server has no agent called "${agent}"`);
     const why = ai?.unavailable?.();
@@ -580,9 +683,11 @@ export class Manager {
 
   async closeTab(proj: string, tab: string): Promise<void> {
     const p = this.project(proj);
-    this.tab(proj, tab);
+    const closing = this.tab(proj, tab);
     this.dropSession(proj, tab);
     await this.store.deleteTab(proj, tab);
+    // A screen nobody can look at any more is not kept.
+    if (closing.type === 'display' && !this.store.listTabs(proj).some((t) => t.type === 'display')) this.displayStop(proj);
     await this.store.putProject({ ...p, tabOrder: p.tabOrder.filter((id) => id !== tab) });
     this.announce();
   }
@@ -720,8 +825,13 @@ export class Manager {
 
   /** Closes open commands and stops every shell; used on server shutdown. */
   async shutdown(): Promise<void> {
+    // `working` stays as it is from here: closing the agents is not them finishing.
     this.stopping = true;
+    void this.store.putMeta('stopped', Date.now());
     clearInterval(this.sweeper);
+    this.tests.stopAll();
+    for (const t of this.mirrorTimers.values()) clearTimeout(t);
+    this.mirrorTimers.clear();
     for (const k of [...this.running.keys()]) {
       const [proj, tab] = k.split('#');
       this.finish(proj, tab, { exit: null, cwd: this.sessions.get(k)?.cwd ?? '' }, true);
@@ -734,6 +844,8 @@ export class Manager {
     for (const a of this.agents.values()) a.close();
     this.agents.clear();
     this.viewers.clear();
+    this.watchers.clear();
+    this.displays.shutdown();
     await this.browser.shutdown();
     await this.store.flush();
   }
@@ -761,7 +873,7 @@ export class Manager {
     if (s?.alive) return s;
     const t = this.tab(proj, tab);
     if (t.type !== 'shell') throw new Error('not a shell tab');
-    s = new ShellSession(this.shell, k.replace('#', '-'), t.cwd);
+    s = new ShellSession(this.shell, k.replace('#', '-'), t.cwd, undefined, undefined, this.displays.get(proj)?.state.env);
     this.sessions.set(k, s);
     s.on('output', (data) => this.onOutput(proj, tab, data));
     s.on('end', (result) => this.finish(proj, tab, result));
@@ -783,7 +895,8 @@ export class Manager {
     if (run?.timer) clearTimeout(run.timer);
     this.running.delete(k);
     this.tabCache.delete(k);
-    this.queue.delete(k);
+    if (this.queue.delete(k)) void this.store.putMeta(`queue ${k}`, []);
+    this.mark(k, false);
     this.contexts.delete(k);
     this.commands.delete(k);
     this.viewers.delete(k);
@@ -1155,7 +1268,12 @@ export class Manager {
       }
     }
     turns.sort((a, b) => a.ts - b.ts);
-    const number = Number(/^issue-(\d+)(?:-|$)/.exec(sum.branch)?.[1] ?? 0);
+    let number = Number(/^issue-(\d+)(?:-|$)/.exec(sum.branch)?.[1] ?? 0);
+    // Or the branch is the one an item of the work queue is being done on, and the item has an issue.
+    if (!number && sum.branch) {
+      const item = await listWork(this.project(proj).root).then((all) => all.find((w) => w.branch === sum.branch && w.issue && (w.status === 'doing' || w.status === 'review')), () => undefined);
+      number = item?.issue ?? 0;
+    }
     const found = number ? await ghIssue(dir, number).catch(() => undefined) : undefined;
     return { number, issue: found && { number, title: found.title, body: found.body }, turns: turns.slice(-6) };
   }
@@ -1177,6 +1295,253 @@ export class Manager {
     } catch (err) {
       return { type: 'gitMessage', id, ok: false, error: err instanceof Error ? err.message : String(err) };
     }
+  }
+
+  // ---------- The work queue ----------
+
+  private tests = new TestRuns();
+  /** When each project's queue was last brought in line with GitHub, and what went wrong. */
+  private mirrored = new Map<string, { at: number; error?: string }>();
+  private mirroring = new Set<string>();
+  private mirrorTimers = new Map<string, NodeJS.Timeout>();
+
+  /** The queue or the plans changed: the browsers read them again, and GitHub hears of it shortly. */
+  private workChanged(proj: string): void {
+    this.broadcast({ type: 'workChanged', proj });
+    this.mirrorSoon(proj);
+  }
+
+  private mirrorSoon(proj: string, delay = 4000): void {
+    if (this.stopping || this.mirrorTimers.has(proj)) return;
+    this.mirrorTimers.set(
+      proj,
+      setTimeout(() => {
+        this.mirrorTimers.delete(proj);
+        void this.mirrorNow(proj).catch(() => undefined);
+      }, delay),
+    );
+  }
+
+  /** Brings the project's GitHub issues and its queue in line, when the project asks for that. */
+  private async mirrorNow(proj: string, asked = false): Promise<string> {
+    const root = this.project(proj).root;
+    if (!(await readSettings(root)).mirror) {
+      if (asked) throw new Error('This project does not keep its queue on GitHub.');
+      return '';
+    }
+    if (this.mirroring.has(proj)) return 'Already at it.';
+    this.mirroring.add(proj);
+    try {
+      const r = await mirrorWork(root);
+      this.mirrored.set(proj, { at: Date.now() });
+      if (r.changed) this.broadcast({ type: 'workChanged', proj });
+      return r.text;
+    } catch (err) {
+      const had = this.mirrored.get(proj)?.error;
+      const error = err instanceof Error ? err.message : String(err);
+      this.mirrored.set(proj, { at: Date.now(), error });
+      if (had !== error) this.broadcast({ type: 'workChanged', proj });
+      throw err;
+    } finally {
+      this.mirroring.delete(proj);
+    }
+  }
+
+  /** An item with what git shows of the work on it. One whose work has reached the default branch is done. */
+  private async withEvidence(proj: string, root: string, item: WorkItem): Promise<WorkItem> {
+    if (!item.branch || !item.base || item.status === 'todo') return item;
+    const evidence = await gitWorkDone(root, item.branch, item.base);
+    if (!evidence) return item;
+    if (evidence.merged && item.status === 'review') {
+      item = await updateWork(root, item.id, { status: 'done', note: 'Its commits are in the default branch.' });
+      this.workChanged(proj);
+    }
+    return { ...item, evidence };
+  }
+
+  /** The checkout a question about tests is for: a tab's, or the project's own folder. */
+  private testDir(proj: string, tab?: string): string {
+    if (!tab) return this.project(proj).root;
+    const t = this.tab(proj, String(tab));
+    return t.tree ?? t.cwd;
+  }
+
+  /** How the tests stand in the project's folder and in every checkout a tab of it is in. */
+  private async testStates(proj: string, root: string, command: string | undefined): Promise<WorkTest[]> {
+    const known = new Set(this.tests.dirs());
+    const dirs = [root, ...new Set(this.store.listTabs(proj).map((t) => t.tree ?? t.cwd))].filter((d, i, all) => all.indexOf(d) === i && (d === root || known.has(d)));
+    return Promise.all(dirs.map((d) => this.tests.state(d, command ?? '')));
+  }
+
+  /** A test run is over: the items being worked on in that checkout get a line about it. */
+  private async testsRan(proj: string, root: string, dir: string, command: string, last: NonNullable<WorkTest['last']>): Promise<void> {
+    try {
+      const tabs = new Set(this.store.listTabs(proj).filter((t) => t.type === 'claude' && (t.tree ?? t.cwd) === dir).map((t) => t.id));
+      const how = `Tests ${last.ok ? 'passed' : 'failed'} (${command}, ${Math.max(1, Math.round(last.ms / 1000))} s)${last.head ? ` at ${last.head}` : ''}${last.dirty ? ' with uncommitted changes' : ''}.`;
+      for (const w of await listWork(root)) {
+        if (w.tab && tabs.has(w.tab) && (w.status === 'doing' || w.status === 'review')) await updateWork(root, w.id, { note: how });
+      }
+    } catch {
+      /* the project is gone */
+    }
+    this.workChanged(proj);
+  }
+
+  async work(proj: string, id: number, ask: WorkAsk): Promise<ServerMsg> {
+    const answer = (rest: Partial<Extract<ServerMsg, { type: 'workAnswer' }>>): ServerMsg => ({ type: 'workAnswer', id, ok: true, ...rest });
+    try {
+      const root = this.project(proj).root;
+      const changed = async (item: WorkItem) => {
+        this.workChanged(proj);
+        return answer({ item: await this.withEvidence(proj, root, item) });
+      };
+      const planned = (plan: WorkPlan) => {
+        this.workChanged(proj);
+        return answer({ plan });
+      };
+      switch (ask.q) {
+        case 'list': {
+          const settings = await readSettings(root);
+          const guess = guessTest(root);
+          const state = this.mirrored.get(proj);
+          // Someone is looking: what was closed on GitHub meanwhile should show before long.
+          if (settings.mirror && Date.now() - (state?.at ?? 0) > 3 * 60_000) this.mirrorSoon(proj, 0);
+          return answer({
+            items: await Promise.all((await listWork(root)).map((w) => this.withEvidence(proj, root, w))),
+            plans: await listPlans(root),
+            settings,
+            testGuess: guess,
+            tests: await this.testStates(proj, root, settings.test ?? guess),
+            mirror: settings.mirror ? state : undefined,
+            folder: join(root, '.lightshell'),
+          });
+        }
+        case 'add':
+          return await changed(await addWork(root, { title: String(ask.title ?? ''), body: ask.body, tags: ask.tags, issue: ask.issue, plan: ask.plan }));
+        case 'update': {
+          const n = Number(ask.item);
+          const patch: WorkPatch = { title: ask.title, body: ask.body, tags: ask.tags, status: ask.status, rank: ask.rank, issue: ask.issue, plan: ask.plan, progress: ask.progress, note: ask.note };
+          // Back in the queue: whoever had it has it no longer.
+          if (ask.status === 'todo') Object.assign(patch, { tab: null, branch: null, base: null });
+          return await changed(await updateWork(root, n, patch));
+        }
+        case 'give': {
+          const t = this.tab(proj, String(ask.tab));
+          const kind = this.kindOf(t);
+          const head = await gitHead(t.tree ?? t.cwd);
+          const item = await updateWork(root, Number(ask.item), {
+            status: 'doing',
+            tab: t.id,
+            branch: head?.branch || null,
+            base: head?.branch ? head.sha : null,
+            note: `Given to ${kind.name} in the tab “${t.title}”${head?.branch ? `, on the branch ${head.branch}` : ''}.`,
+          });
+          // The session is on the item's plan from now on.
+          if ((item.plan ?? undefined) !== t.plan) {
+            await this.saveTab({ ...t, plan: item.plan });
+            this.announce();
+          }
+          return await changed(item);
+        }
+        case 'remove':
+          await removeWork(root, Number(ask.item));
+          this.workChanged(proj);
+          return answer({});
+        case 'planAdd':
+          return planned(await addPlan(root, { title: String(ask.title ?? ''), body: ask.body }));
+        case 'planUpdate':
+          return planned(await updatePlan(root, String(ask.plan), { title: ask.title, body: ask.body, status: ask.status }));
+        case 'planRemove': {
+          const name = String(ask.plan);
+          await removePlan(root, name);
+          for (const w of await listWork(root)) if (w.plan === name) await updateWork(root, w.id, { plan: null });
+          for (const t of this.store.listTabs(proj)) if (t.plan === name) await this.saveTab({ ...(this.tabCache.get(key(proj, t.id)) ?? t), plan: undefined });
+          this.announce();
+          this.workChanged(proj);
+          return answer({});
+        }
+        case 'attach': {
+          const t = this.tab(proj, String(ask.tab));
+          this.kindOf(t);
+          const name = ask.plan ? String(ask.plan) : undefined;
+          if (name && !(await listPlans(root)).some((p) => p.id === name)) throw new Error(`There is no plan called ${name}.`);
+          await this.saveTab({ ...t, plan: name });
+          this.announce();
+          return answer({});
+        }
+        case 'brief':
+          return answer({ text: await workBrief(root, { plan: ask.plan === undefined ? undefined : String(ask.plan), item: ask.item === undefined ? undefined : Number(ask.item) }) });
+        case 'settings': {
+          const settings = await writeSettings(root, { test: ask.test, mirror: ask.mirror === undefined ? undefined : !!ask.mirror });
+          this.broadcast({ type: 'workChanged', proj });
+          if (ask.mirror) this.mirrorSoon(proj, 0);
+          return answer({ settings });
+        }
+        case 'test': {
+          const settings = await readSettings(root);
+          const command = settings.test ?? guessTest(root);
+          if (!command) throw new Error('Say first which command runs the tests of this project.');
+          const dir = this.testDir(proj, ask.tab);
+          this.tests.start(dir, command, (last) => void this.testsRan(proj, root, dir, command, last));
+          this.broadcast({ type: 'workChanged', proj });
+          return answer({ tests: await this.testStates(proj, root, command) });
+        }
+        case 'testStop':
+          this.tests.stop(this.testDir(proj, ask.tab));
+          return answer({});
+        case 'mirror':
+          return answer({ text: await this.mirrorNow(proj, true) });
+        default:
+          throw new Error('unknown question');
+      }
+    } catch (err) {
+      return { type: 'workAnswer', id, ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  /**
+   * A turn ended in an agent tab: the items given to that tab get a line saying what the turn left
+   * behind, and one that left something to look at waits for a person from now on.
+   */
+  private async workTurnEnded(proj: string, tab: string, ok: boolean): Promise<void> {
+    try {
+      const root = this.project(proj).root;
+      const mine = (await listWork(root)).filter((w) => w.tab === tab && w.status === 'doing');
+      if (!mine.length) return;
+      const t = this.tabCache.get(key(proj, tab)) ?? this.tab(proj, tab);
+      const who = this.kindOf(t).name;
+      // The queue's own files are not what the turn was for.
+      const waiting = await gitSummary(t.tree ?? t.cwd).then((sum) => sum.files.filter((f) => !/(^|\/)\.lightshell\//.test(f.path)).length, () => 0);
+      for (const w of mine) {
+        const commits = w.branch && w.base ? ((await gitWorkDone(root, w.branch, w.base))?.commits ?? 0) : 0;
+        const left = [commits ? `${commits} commit${commits === 1 ? '' : 's'} since the start` : '', waiting ? `${waiting} changed file${waiting === 1 ? '' : 's'} not committed` : ''].filter(Boolean).join(', ');
+        await updateWork(root, w.id, {
+          ...(left ? { status: 'review' as const } : {}),
+          note: `${who} ${ok ? 'ended its turn' : 'was stopped'}: ${left || 'nothing changed in the checkout'}.`,
+        });
+      }
+      this.workChanged(proj);
+    } catch {
+      /* the project or the tab is gone */
+    }
+  }
+
+  /** The queue as an agent working in the project gets it; undefined while the project has none. */
+  private workFor(proj: string): WorkApi | undefined {
+    const root = this.project(proj).root;
+    if (!existsSync(join(root, WORK_DIR)) && !existsSync(join(root, PLAN_DIR))) return undefined;
+    const told = <T>(x: T): T => {
+      this.workChanged(proj);
+      return x;
+    };
+    return {
+      list: () => listWork(root),
+      plans: () => listPlans(root),
+      add: (item) => addWork(root, { ...item, note: 'Added by an agent.' }).then(told),
+      note: (n, text) => updateWork(root, n, { note: text }).then(told),
+      progress: (n, progress) => updateWork(root, n, { progress }).then(told),
+      brief: (what) => workBrief(root, what),
+    };
   }
 
   async gh(proj: string | undefined, tab: string | undefined, id: number, ask: GhAsk): Promise<ServerMsg> {
@@ -1376,6 +1741,74 @@ export class Manager {
     }
   }
 
+  // ---------- Display tabs ----------
+
+  /** Starts showing a project's screen to a client. */
+  displayOpen(viewer: Viewer, proj: string, tab: string): void {
+    if (this.tab(proj, tab).type !== 'display') throw new Error('not a Display tab');
+    let set = this.watchers.get(proj);
+    if (!set) this.watchers.set(proj, (set = new Set()));
+    set.add(viewer);
+    const s = this.displays.get(proj);
+    viewer.send({ type: 'displayState', proj, state: s?.state ?? null });
+    if (!s) return;
+    viewer.send({ type: 'displayFrame', proj, ...s.full() });
+    s.watch(true);
+  }
+
+  /** Stops showing it: one project's, or every one when the client disconnects. */
+  displayLeave(viewer: Viewer, proj?: string): void {
+    for (const [p, set] of this.watchers) {
+      if (proj !== undefined && p !== proj) continue;
+      if (!set.delete(viewer) || set.size) continue;
+      this.watchers.delete(p);
+      this.displays.get(p)?.watch(false);
+    }
+  }
+
+  async displayStart(proj: string, width: number, height: number): Promise<void> {
+    this.project(proj);
+    const watching = () => [...(this.watchers.get(proj) ?? [])];
+    try {
+      const had = this.displays.get(proj);
+      const s = await this.displays.start(proj, width, height, {
+        frame: (f) => {
+          const msg: ServerMsg = { type: 'displayFrame', proj, ...f };
+          for (const v of watching()) v.send(msg);
+        },
+        // A client on a slow link gets fewer pictures, not a growing line of old ones.
+        busy: () => watching().some((v) => v.backlog() > 1_500_000),
+        gone: (error) => {
+          this.displays.stop(proj);
+          if (!this.stopping) this.broadcast({ type: 'displayState', proj, state: null, error });
+        },
+      });
+      this.broadcast({ type: 'displayState', proj, state: s.state });
+      if (had || !watching().length) return;
+      const full: ServerMsg = { type: 'displayFrame', proj, ...s.full() };
+      for (const v of watching()) v.send(full);
+      s.watch(true);
+    } catch (err) {
+      this.broadcast({ type: 'displayState', proj, state: null, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  displayStop(proj: string): void {
+    if (!this.displays.get(proj)) return;
+    this.displays.stop(proj);
+    this.broadcast({ type: 'displayState', proj, state: null });
+  }
+
+  displayInput(proj: string, input: DisplayInput): void {
+    if (!input || typeof input !== 'object') return;
+    this.displays.get(proj)?.input(input);
+  }
+
+  /** For the checks: where the pointer is on a project's screen. */
+  displayPointer(proj: string): Promise<{ x: number; y: number }> | undefined {
+    return this.displays.get(proj)?.pointer();
+  }
+
   // ---------- Browser tabs ----------
 
   /** The page behind a Browser tab, opened at the tab's last address when needed. */
@@ -1485,7 +1918,7 @@ export class Manager {
     if (!text.trim() && !images.length) return;
     const k = key(proj, tab);
     const a = this.agent(proj, tab);
-    if (a.busy || this.queue.get(k)?.length) {
+    if (a.busy || this.held || this.queue.get(k)?.length) {
       this.queue.set(k, [...(this.queue.get(k) ?? []), { id: ++this.queueId, text, images, ...(wait ? { wait } : {}) }]);
       this.hand(proj, tab, a);
       this.announceQueue(proj, tab);
@@ -1563,6 +1996,7 @@ export class Manager {
     this.turnBase.set(key(proj, tab), gitSnapshot(t.tree ?? t.cwd).catch(() => undefined));
     this.agentUsed.set(key(proj, tab), Date.now());
     a.send(text, images);
+    this.mark(key(proj, tab), true);
     this.announce();
   }
 
@@ -1572,6 +2006,8 @@ export class Manager {
 
   private announceQueue(proj: string, tab: string): void {
     this.broadcast({ type: 'claudeQueue', proj, tab, queued: this.queueView(key(proj, tab)) });
+    // Kept for the server that comes after this one, should this one stop first.
+    if (!this.stopping) void this.store.putMeta(`queue ${key(proj, tab)}`, (this.queue.get(key(proj, tab)) ?? []).map(({ text, images, wait }) => ({ id: 0, text, images, wait })));
   }
 
   /** Sends the next queued message once Claude is free. */
@@ -1580,7 +2016,7 @@ export class Manager {
     setTimeout(() => {
       const k = key(proj, tab);
       const q = this.queue.get(k);
-      if (this.stopping || !q?.length) return;
+      if (this.stopping || this.held || !q?.length) return;
       try {
         const a = this.agent(proj, tab);
         // The agent starts the next turn itself with a message it already has.
@@ -1727,7 +2163,7 @@ export class Manager {
 
     const cwd = existsSync(t.cwd) && statSync(t.cwd).isDirectory() ? t.cwd : homedir();
     const mode = kind.modes?.some((m) => m.id === t.mode) ? t.mode! : (kind.modes?.[0]?.id ?? '');
-    const created: AgentSession = kind.start({ cwd, resume: t.sessionId, mode, model: t.wantModel, browser: () => this.browserFor(proj) }, {
+    const created: AgentSession = kind.start({ cwd, resume: t.sessionId, mode, model: t.wantModel, env: this.displays.get(proj)?.state.env, browser: () => this.browserFor(proj), work: this.workFor(proj) }, {
       event: (body) => {
         this.agentUsed.set(k, Date.now());
         if (body.k === 'tool') {
@@ -1738,7 +2174,10 @@ export class Manager {
         }
         if (body.k === 'text' && !body.parent) this.live.delete(k);
         const e = this.addEvent(proj, tab, body);
-        if (e && body.k === 'result') this.noteTurnChanges(proj, tab, e);
+        if (e && body.k === 'result') {
+          this.noteTurnChanges(proj, tab, e);
+          void this.workTurnEnded(proj, tab, body.ok);
+        }
       },
       delta: (text) => {
         this.live.set(k, (this.live.get(k) ?? '') + text);
@@ -1774,10 +2213,15 @@ export class Manager {
       idle: () => {
         this.agentUsed.set(k, Date.now());
         this.live.delete(k);
+        this.mark(k, false);
         this.announce();
         this.drain(proj, tab);
+        this.heldCheck();
       },
-      woke: () => this.announce(),
+      woke: () => {
+        this.mark(k, true);
+        this.announce();
+      },
       taken: (ref) => this.taken(proj, tab, ref),
       context: (context) => {
         this.contexts.set(k, context);
@@ -1814,6 +2258,8 @@ export class Manager {
           if (this.tools.get(k) === tools) this.tools.delete(k);
         }
         this.live.delete(k);
+        this.mark(k, false);
+        setTimeout(() => this.heldCheck(), 0);
         // What it was handed and never read goes to the next session.
         if (this.queue.get(k)?.some((m) => m.handed)) {
           for (const m of this.queue.get(k)!) m.handed = false;

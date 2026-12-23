@@ -19,13 +19,17 @@ export const TAB_KINDS: TabKind[] = [
   { kind: 'browser', label: 'Browser', glyph: '◎', about: 'Open a web page, or an app running here' },
   { kind: 'changes', label: 'Changes', glyph: '±', about: 'What changed in git: commit, push, pull, branches' },
   { kind: 'issues', label: 'Issues', glyph: '◉', about: "The repository's issues on GitHub" },
+  { kind: 'work', label: 'Work', glyph: '☰', about: 'The queue of things to do, for you and the agents' },
+  { kind: 'display', label: 'Display', glyph: '▣', about: 'A screen for programs that open windows' },
 ];
 
 /** The kinds there are on a server: an entry for each agent it can run, where the list has the one for Claude. */
-export function tabKinds(agents: AgentInfo[] | undefined): TabKind[] {
-  if (!agents?.length) return TAB_KINDS;
+export function tabKinds(agents: AgentInfo[] | undefined, platform?: string): TabKind[] {
+  // A screen for windows can be had only where the server runs Linux.
+  const kinds = platform && platform !== 'linux' ? TAB_KINDS.filter((k) => k.kind !== 'display') : TAB_KINDS;
+  if (!agents?.length) return kinds;
   // One that is not installed is listed too, saying so; picking it says how to install it.
-  return TAB_KINDS.flatMap((k) =>
+  return kinds.flatMap((k) =>
     k.kind !== 'claude'
       ? [k]
       : agents.map((a) => ({ kind: k.kind, label: a.name, glyph: a.glyph ?? k.glyph, about: a.unavailable ? 'Not installed on this server' : (a.about ?? `Ask ${a.name} to work on the project`), agent: a.id })),

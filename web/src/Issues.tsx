@@ -200,6 +200,7 @@ function IssuesView({
   };
 
   // Work on an issue: a branch here, or a worktree of its own, and a Claude tab that is told about it.
+  const [queued, setQueued] = useState(0);
   const wantTree = useRef<GhIssue | null>(null);
   const newTabRef = useRef(onNewTab);
   newTabRef.current = onNewTab;
@@ -365,6 +366,16 @@ function IssuesView({
               </button>
               <button className="ghost bordered small" disabled={!!busy} title={`Makes the branch ${issueBranch(issue)} in this checkout and opens a Claude tab`} onClick={() => void onBranch(issue)}>
                 On a new branch here
+              </button>
+              <button
+                className="ghost bordered small"
+                disabled={!!busy || queued === issue.number}
+                title="Adds it to the project's work queue, to be done later; see the Work tab"
+                onClick={() =>
+                  void conn.work(proj, { q: 'add', title: issue.title, issue: issue.number, tags: issue.labels.map((l) => l.name), body: `GitHub issue #${issue.number}: ${issue.url}` }).then((r) => (r.ok ? setQueued(issue.number) : setIssueProblem(r.error ?? 'It was not added.')))
+                }
+              >
+                {queued === issue.number ? 'In the queue ✓' : 'Add to the work queue'}
               </button>
               <span className="grow" />
               <button className="ghost bordered small" disabled={!!busy} onClick={() => void act('state', { q: 'issueState', number: issue.number, open: !issue.open })}>

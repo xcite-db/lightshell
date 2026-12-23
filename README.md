@@ -7,7 +7,8 @@ with a Claude agent working in the project directory. A Files tab browses the
 server's files and previews them. A Changes tab shows what git says has
 changed and commits, pushes, pulls and merges it. An Issues tab works with the
 repository's GitHub issues. A Browser tab shows a page running in a
-browser on the server, which you and Claude can both drive. Everything (tabs, history,
+browser on the server, which you and Claude can both drive. A Display tab shows
+a screen on the server for programs that open windows. Everything (tabs, history,
 output, conversations, working directory) is stored in LMDB, so it is still there
 after a restart or from another computer.
 
@@ -124,6 +125,18 @@ The box has one button, which does what there is to do:
 - Otherwise it reads **Restart**: it only stops the server and starts it
   again. **Restart only**, under the button, does that whenever the button
   offers more.
+- While an agent is in the middle of a turn there is also **…when agents
+  finish**: the same, once every agent has finished its turn. None starts a new
+  one meanwhile, and what you send waits for the server that comes back. The
+  wait can be called off, or cut short with **Do it now**. Commands running in
+  shell tabs are not waited for.
+
+A restart that cuts an agent off does not end its work: when the server is back
+within a quarter of an hour, the agent is told what happened and asked to carry
+on, in the same conversation. A command, background task or subagent that was
+running at that moment is gone, and the agent starts it again if it still needs
+it. After a longer stop, or one that was not asked for (a crash, a power cut),
+the tab only says that the turn was cut off.
 
 Both stop everything running in tabs (shells, commands, agents in the middle
 of a turn; their history and conversations are kept), so both ask first and
@@ -482,6 +495,89 @@ in an agent the server can reach, because there is nobody to type it.
   console errors. `gh` cannot attach pictures, so the screenshot is copied to
   your clipboard to paste into the issue on GitHub.
 
+## Work tabs
+
+A Work tab shows what is being done in the project, what comes next and the
+plans it belongs to, for you and for the agents. It has three views: **Now**,
+**Queue** and **Plans**.
+
+- **Everything is a file.** An item is
+  `.lightshell/work/012-fix-the-login-redirect.md` in the project's folder: a
+  short heading (title, status, tags, plan) and Markdown below it. A plan is
+  `.lightshell/plans/portability.md`. The files are the queue; nothing about it
+  is kept anywhere else. Edit them in any editor, keep them in git, read them
+  without lightshell. Lines of the heading that lightshell does not know are
+  left as they are.
+- **Now: how is it going?** For each item being worked on: the session that
+  has it and whether it is working, how many of its steps are done, the step it
+  is on, where things stand in a sentence, and any problem it ran into. Then
+  what waits for you to review, what comes next in each active plan, how the
+  tests stand, and the GitHub mirror.
+- **Progress is written in the item.** Under `## Progress`: a task list
+  (`- [x] done`, `- [ ] not yet`) for the steps, lines that start with
+  `- Problem:` for trouble, and plain text for where things stand. Whoever does
+  the work keeps it up to date; the page reads it. An agent tab shows the same
+  in a strip at its top: the plan, the item, the bar and the current step.
+- **Queue.** Type what is to be done and press Enter; words that start with
+  `#` become tags. Grouped by status, tag or plan, and narrowed to one tag. The
+  arrows move an item within its group. An issue can be put in the queue from
+  the Issues tab.
+- **Plans.** A project usually has several lines of work going (portability,
+  speed, a new feature). Each gets a plan: a document saying what is wanted,
+  and the items that get it there, in order. A plan is active, paused or done.
+- **Sessions pass, plans stay.** A session can be started on a plan or on an
+  item at any time: a tab of the agent you pick opens with a briefing built
+  from the files (the plan, what is done, the progress and problems of what is
+  under way, what comes next, and where to keep the progress written). So a
+  session can be closed or cleared when its context is spent, and the next one
+  carries on from the files. A tab shows which plan it is on.
+- **Giving an item to an agent.** In a new worktree on a branch of its own
+  (`work-12-fix-the-login-redirect`), or in the project's folder. Nothing is
+  sent until you send it. The words are the same for every agent.
+- **Status follows what happened, not what an agent says.** Giving an item
+  makes it *doing*. When the agent's turn ends, the item gets a line saying
+  what the turn left (commits, changed files) and, if it left anything, waits
+  *to review*. When its commits are in the default branch it is *done*. You can
+  set any status by hand; where that disagrees with git (marked done with
+  nothing merged), the item says so.
+- **Tests.** Say once which command runs the project's tests (it is found for
+  npm, cargo, go, make and pytest projects); it is kept in
+  `.lightshell/settings.json`. Run it from the Now page or from an item, in the
+  project's folder or in the worktree where the work is. The last result is
+  kept per checkout: passed or failed, when, at which commit, what it printed,
+  and whether the checkout has changed since. Items being worked on in that
+  checkout get a line about each run.
+- **For the agents.** Claude tabs in a project that has a queue get tools for
+  it: list the queue and the plans, read the briefing of a plan or item, write
+  down progress, add a note, and add an item (for work found along the way that
+  is out of scope). Any other agent does the same by reading and writing the
+  files; the briefing tells it how.
+
+The queue belongs to the project, not to a branch: it is read from the
+project's own folder, also for work that goes on in a worktree.
+
+### Keeping the queue on GitHub too
+
+For a project on GitHub, the Now page can turn on *Keep the items and plans as
+GitHub issues too* (`"github": { "mirror": true }` in
+`.lightshell/settings.json`). It is off unless you turn it on, and turning it
+on says how many issues it will open.
+
+- Each open item and each plan gets one issue: its title, its text, its
+  progress as a task list; a plan's issue lists its items. Changes to the files
+  reach the issues a few seconds later.
+- Finishing an item closes its issue. Closing an issue on GitHub finishes the
+  item, and reopening it puts the item back in the queue. Nothing else is taken
+  from GitHub: the files stay what the queue is.
+- An issue that was there before its item (one put in the queue from the
+  Issues tab) keeps its own words; only open or closed is shared.
+- Agents never write to GitHub themselves. They add to the queue, and the
+  queue is mirrored.
+- A commit message drafted for work on an item's branch names its issue.
+
+With the files in git and the issues on GitHub, others who clone the project
+see the same plans, queue and progress, with or without lightshell.
+
 ## Claude tabs
 
 Claude tabs run through the Claude Agent SDK, which drives the unmodified
@@ -501,7 +597,7 @@ store those credentials. See
 - Each tab keeps its agent session id, so the conversation resumes after a server restart.
 - When Claude asks a multiple-choice question, the tab shows a form; pick options or type your own answer.
 - Attach images with the Image button, by pasting, or by dropping them on the message box (up to 8 per message; large ones are scaled down in the browser).
-- A message sent while Claude is working is handed to it at once, and Claude reads it at its next step: after the tool call under way, or when the turn ends if there is no further step. It joins the conversation where it was read. **Queue**, shown beside **Send** while Claude works, holds a message until the turn ends instead. Commands (`/…`), messages sent with **Queue**, and messages to an agent that cannot read mid-turn, wait for the turn to end; those can be removed while they wait. Waiting messages are lost if the server restarts.
+- A message sent while Claude is working is handed to it at once, and Claude reads it at its next step: after the tool call under way, or when the turn ends if there is no further step. It joins the conversation where it was read. **Queue**, shown beside **Send** while Claude works, holds a message until the turn ends instead. Commands (`/…`), messages sent with **Queue**, and messages to an agent that cannot read mid-turn, wait for the turn to end; those can be removed while they wait. Waiting messages are kept when the server stops, and sent by the one that starts next.
 
 A dot marks a tab where Claude finished or is waiting for an answer, or a
 command that ran over ten seconds ended, while you were looking elsewhere; the
@@ -612,6 +708,30 @@ the first agent when no agent tab is open in the checkout, and driving the
 Browser tab is wired up for Claude only (an agent is handed the page, and
 has to offer it to its program itself).
 
+## Display tabs
+
+A Display tab is a screen on the server for programs that open windows, for
+when lightshell is used from another computer and the server's own screen is
+out of sight. **Start the screen** makes one for the project, at the size of
+the tab or one you choose. Type a program in the bar and press **Start**: it
+runs in the “run” shell tab and its window opens on the screen, where it takes
+this computer's mouse and keyboard, pasted text included. Shell and agent tabs
+opened in the project after the screen started send their windows there too;
+**Copy shell setup** gives the line that makes an older shell do so.
+
+**Fit** shrinks the screen to the tab, **1:1** shows it at its own size.
+**Stop** ends the screen and the programs on it, as does closing the project's
+last Display tab. On a phone or tablet a tap clicks, a drag drags, a long press
+is a right click, two fingers scroll, and **⌨** brings up the keyboard.
+
+This needs a Linux server with Xvfb installed (`sudo apt install xvfb`); the
+tab says so when it is missing. The screen is not accelerated, so programs
+draw with the processor; sound and the clipboard are not carried, and the
+screen keeps the size it was started with. When `openbox` is installed
+(or the window manager named in `LIGHTSHELL_WM`; `none` for none) windows have
+a title bar and can be moved and resized. Only the parts of the picture that
+change are sent, which suits ordinary programs better than video.
+
 ## Files tabs
 
 A Files tab lists a folder on the server and previews the file you choose:
@@ -620,6 +740,9 @@ images, video, audio, plain text, Markdown (rendered or as source) and HTML
 remembers its folder and file.
 
 The list has a clickable path, a name filter, and sorting by name, size or date.
+The Size and Modified columns can be made wider or narrower by dragging the line
+at their left edge (double-click puts one back). Modified appears when the list
+is wide enough, and shows the time as well as the day when the column has room.
 Arrow keys move through it, Enter opens, Backspace goes up a folder. Drag the
 divider between the list and the preview to resize them (double-click resets);
 the project list on the left resizes the same way.
@@ -731,6 +854,7 @@ npm run test:claude -w server   # live Claude tab test; uses the signed-in accou
 - `server/src/update.ts` and `server/updater.mjs`: looking for a newer lightshell, and the program that brings it in and starts the server again
 - `server/src/browser.ts`: the server-side browser behind Browser tabs
 - `server/src/browsertools.ts`: the browser tools given to Claude tabs
+- `server/src/work.ts`: the work queue, kept as files in the project; `server/src/worktools.ts`: the tools Claude tabs get for it; `server/src/worktest.ts`: runs of the project's tests; `server/src/mirror.ts`: the queue as GitHub issues
 - `server/src/auth.ts`: access token, password and wrong-guess limits
 - `server/src/net.ts`: which clients may use plain HTTP
 - `server/src/selfsign.ts`: the certificate made for `--https`

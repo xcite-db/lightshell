@@ -465,3 +465,13 @@ export async function ghPublish(root: string, name: string, priv: boolean, push:
 export async function ghClone(repo: string, dir: string, cwd: string): Promise<void> {
   await gh(cwd, ['repo', 'clone', repo, dir, '--', '--quiet'], 15 * MINUTE);
 }
+
+/** Every issue of the repository, open or closed, by number: whether it is open, and its title. */
+export async function ghIssueStates(cwd: string): Promise<Map<number, { open: boolean; title: string }>> {
+  const list = JSON.parse(await gh(cwd, ['issue', 'list', '--state', 'all', '--limit', '1000', '--json', 'number,state,title'])) as { number: number; state: string; title: string }[];
+  return new Map(list.map((i) => [i.number, { open: i.state.toUpperCase() === 'OPEN', title: i.title }]));
+}
+
+export async function ghIssueEdit(cwd: string, n: number, title: string, body: string): Promise<void> {
+  await gh(cwd, ['issue', 'edit', number(n), '--title', title, '--body', body]);
+}

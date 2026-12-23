@@ -14,6 +14,8 @@ import qrcode from 'qrcode-generator';
 import type { GhAccount, NetworkView, ProjectView, ServerMsg, TabType } from '../../server/src/protocol.ts';
 import type { AnsiScreen, Style } from './ansi.ts';
 import { BrowserPane } from './Browser.tsx';
+import { DisplayPane } from './Display.tsx';
+import { WorkPane } from './Work.tsx';
 import { ago, ChangesPane, OwnerPick, useOwner } from './Changes.tsx';
 import { addClaudeDraft, ClaudePane } from './Claude.tsx';
 import { NewTabMenu, tabGlyph, tabKinds } from './NewTab.tsx';
@@ -876,10 +878,13 @@ function ServerBox() {
   const go = (how: 'update' | 'build' | 'restart') => {
     const what = how === 'restart' ? 'Restart lightshell?' : how === 'build' ? 'Build lightshell from its sources and restart it?' : `Update lightshell (${newThings}) and restart it?`;
     const cost =
-      'Everything running in tabs stops with the server: shells, commands and agents in the middle of a turn. What they printed and the conversations are kept.' +
+      'Everything running in tabs stops with the server: shells, commands and agents in the middle of a turn. What they printed and the conversations are kept, ' +
+      'and an agent that was cut off is asked to carry on when the server is back.' +
       (busy.length ? `\n\nBusy now: ${busy.join(', ')}` : '\n\nNothing is busy now.');
     if (window.confirm(`${what}\n\n${cost}`)) conn.runUpdate(how);
   };
+  /** Agents in the middle of a turn, which a restart can wait for. */
+  const working = c.projects.flatMap((p) => p.tabs.filter((t) => t.busy && t.type === 'claude').map((t) => `${p.name} › ${t.title}`));
   /** What the one button does: whatever there is to do. */
   const main = can ? 'update' : u?.stale ? 'build' : 'restart';
   const unit = u?.install === 'npm' ? 'version' : 'commit';
@@ -917,6 +922,22 @@ function ServerBox() {
         </>
       ) : !u ? (
         <div className="muted">Looking…</div>
+      ) : u.waiting ? (
+        <>
+          <div className="row" role="status">
+            <span className="spinner" />
+            Waiting for {working.length ? working.join(', ') : 'the agents'} to finish.
+          </div>
+          <div className="muted">Then lightshell {main === 'restart' ? 'restarts' : main === 'build' ? 'is built and restarts' : 'is updated and restarts'}. No agent starts a new turn meanwhile: messages you send wait for the server that comes back.</div>
+          <div className="row">
+            <button className="ghost bordered small" title="Does not wait: agents in the middle of a turn are cut off, and asked to carry on afterwards" onClick={() => go(main)}>
+              Do it now
+            </button>
+            <button className="ghost small" onClick={() => conn.cancelUpdate()}>
+              Cancel
+            </button>
+          </div>
+        </>
       ) : (
         <>
           {u.last && (
@@ -973,6 +994,15 @@ function ServerBox() {
             >
               {main === 'update' ? 'Update and restart' : main === 'build' ? 'Build and restart' : 'Restart'}
             </button>
+            {working.length > 0 && (
+              <button
+                className="ghost bordered small"
+                title={`Waits for ${working.join(', ')} to finish, starting no new turn meanwhile, and then does the same. Commands running in shell tabs are not waited for.`}
+                onClick={() => conn.runUpdate(main, true)}
+              >
+                …when agents finish
+              </button>
+            )}
             <button className="ghost small" onClick={() => conn.checkUpdate(true)}>
               Look again
             </button>
@@ -1577,7 +1607,20 @@ export function App() {
     awaitingTab.current = { proj: projectId, had: new Set(project?.tabs.map((t) => t.id)), options };
     conn.send({ type: 'createTab', proj: projectId, kind, cwd, title: options?.title, agent: options?.agent });
   };
-  const kinds = tabKinds(c.info?.agents);
+  const kinds = tabKinds(c.info?.agents, c.info?.platform);
+  /**
+   * Runs a command where it can be watched: in the shell tab kept for this, named "run", or
+   * a new one while something is still running in that.
+   */
+  const runInShell = (cwd: string, text: string) => {
+    if (!project) return;
+    const proj = project.id;
+    const free = project.tabs.find((t) => t.type === 'shell' && t.title === 'run' && !t.busy);
+    if (!free) return newTab('shell', cwd, { title: 'run', then: (key) => conn.send({ type: 'run', proj, tab: key.slice(key.indexOf('#') + 1), text }) });
+    const go = free.cwd === cwd ? '' : windows ? `cd "${cwd}"; ` : `cd '${cwd.replace(/'/g, `'\\''`)}' && `;
+    conn.send({ type: 'run', proj, tab: free.id, text: go + text });
+    pickTab(proj, free.id);
+  };
   /** The checkout a folder is in: a worktree's folder, or the project's for the main one. */
   const checkoutOf = (path: string | undefined): string => treeOf(path, trees, windows)?.path ?? project?.root ?? '';
   /** Shows the Changes tab of a checkout (the project's own without one), making it when there is none. */
@@ -1605,6 +1648,14 @@ export function App() {
   hub.newTab = newTab;
   hub.openChanges = openChanges;
   hub.openIssues = openIssues;
+  hub.openWork = (w) => {
+    if (!project) return;
+    const have = project.tabs.find((t) => t.type === 'work');
+    if (have) {
+      want(`${project.id}#${have.id}`, w);
+      pickTab(project.id, have.id);
+    } else newTab('work', undefined, { then: (key) => want(key, w) });
+  };
   hub.showTab = (id) => project && pickTab(project.id, id);
   hub.claudeTabs = claudeTabs;
   hub.workingClaude = (cwd) => claudeTabs(cwd).find((t) => t.busy);
@@ -1871,7 +1922,11 @@ export function App() {
             ) : tab && isBrowser ? (
               <BrowserPane key={tab.id} proj={project.id} tab={tab} />
             ) : tab && isFiles ? (
-              <FilesPane key={tab.id} proj={project.id} tab={tab} root={project.root} onNewTab={newTab} onShowTab={(id) => pickTab(project.id, id)} />
+              <FilesPane key={tab.id} proj={project.id} tab={tab} root={project.root} onRun={runInShell} />
+            ) : tab && tab.type === 'work' ? (
+              <WorkPane key={tab.id} proj={project.id} tab={tab} tabs={project.tabs} onNewTab={newTab} />
+            ) : tab && tab.type === 'display' ? (
+              <DisplayPane key={tab.id} proj={project.id} tab={tab} root={project.root} onRun={runInShell} />
             ) : tab && claudeState ? (
               <ClaudePane key={tab.id} proj={project.id} tab={tab} state={claudeState} />
             ) : tab && state ? (

@@ -1,7 +1,7 @@
 // Wire protocol and record shapes shared by the server and the web client.
 // Everything travels as JSON over a single WebSocket, so a relay can carry it later.
 
-export type TabType = 'shell' | 'claude' | 'files' | 'browser' | 'changes' | 'issues';
+export type TabType = 'shell' | 'claude' | 'files' | 'browser' | 'changes' | 'issues' | 'display' | 'work';
 
 /** A file git reports as changed. */
 export interface GitFile {
@@ -305,6 +305,32 @@ export interface GhWorkflow {
   active: boolean;
 }
 
+/** A project's screen, where programs started with these variables open their windows. */
+export interface DisplayState {
+  /** As in DISPLAY: `:1`. */
+  display: string;
+  width: number;
+  height: number;
+  /** What a program needs in its environment to open its windows on this screen. */
+  env: Record<string, string>;
+  /** A file that sets them in a shell that sources it. */
+  envFile: string;
+  /** The window manager running on the screen, when there is one. */
+  wm?: string;
+}
+
+/** What a person does on a screen. Positions are in the screen's pixels. `button`: 0 left, 1 middle, 2 right. */
+export type DisplayInput =
+  | { k: 'move'; x: number; y: number }
+  | { k: 'down' | 'up'; x: number; y: number; button: number }
+  | { k: 'wheel'; x: number; y: number; dx: number; dy: number }
+  /** `key` and `code` as in a browser's keyboard event. */
+  | { k: 'key'; down: boolean; key: string; code: string }
+  /** Text to type, as from a paste. */
+  | { k: 'text'; text: string }
+  /** Lets go of every key and button held. */
+  | { k: 'release' };
+
 /** What a Browser tab's page is showing. */
 export interface BrowserState {
   url: string;
@@ -497,6 +523,8 @@ export interface TabMeta {
   wantModel?: string;
   /** Claude tabs: the worktree Claude moved its work into, while it is in one. */
   tree?: string;
+  /** Agent tabs: the plan this session works on, by its name; see WorkPlan. */
+  plan?: string;
 }
 
 export interface CommandRec {
@@ -631,6 +659,8 @@ export interface UpdateState {
   running?: { step: string; n?: number; of?: number; log: string; restarting?: boolean };
   /** How the last update or restart ended. */
   last?: { ok: boolean; at: number; text: string; log?: string };
+  /** An update or restart was asked for and waits for the agents to finish their turns. */
+  waiting?: boolean;
 }
 
 /** A network other computers could reach lightshell on: one this computer is on now, or one it remembers. */
@@ -651,6 +681,144 @@ export interface NetworkView {
   /** Why it is allowed but not served. */
   error?: string;
 }
+
+/**
+ * Where an item of the work queue stands. `doing` is set when it is given to someone, `review`
+ * when work on it has stopped and left something to look at, `done` by a person or when git shows
+ * the work in the default branch.
+ */
+export type WorkStatus = 'todo' | 'doing' | 'review' | 'done';
+
+/** What git shows of the work on an item since it was started. */
+export interface WorkEvidence {
+  /** Commits made on the item's branch since it was started. */
+  commits: number;
+  /** Those commits are in the default branch. */
+  merged: boolean;
+  /** The branch is no longer there. */
+  gone: boolean;
+}
+
+/**
+ * One thing to do in a project. Each is a file in the project's folder, .lightshell/work/N-words.md,
+ * which people and agents can read and edit as text and keep in git; this is that file, read.
+ */
+export interface WorkItem {
+  id: number;
+  title: string;
+  status: WorkStatus;
+  /** Topics it belongs to, lower case. */
+  tags: string[];
+  /** What is to be done, as Markdown. */
+  body: string;
+  /** What happened to it, oldest first: "2026-12-23 14:02 — given to Claude". */
+  log: string[];
+  created: number;
+  updated: number;
+  /** Its place in the queue: lower comes first. */
+  rank: number;
+  /** The GitHub issue it is for. */
+  issue?: number;
+  /** A planning document it belongs to, as a path in the project. */
+  plan?: string;
+  /** The agent tab it was given to. */
+  tab?: string;
+  /** The branch the work is on, and the commit it started from. */
+  branch?: string;
+  base?: string;
+  /** The file, as a path in the project's folder. */
+  file: string;
+  /** Where the work stands, as whoever does it last wrote it down. */
+  progress?: WorkProgress;
+  /** What was last sent to GitHub for it, for the mirror to tell which side changed. */
+  mirrored?: string;
+  evidence?: WorkEvidence;
+}
+
+/**
+ * Where the work on an item stands, kept in the item's file under "## Progress" by whoever does
+ * the work. It is what a look at the item shows, and what a new session carries on from.
+ */
+export interface WorkProgress {
+  /** The steps, in order; the first that is not done is the one under way. */
+  steps: { text: string; done: boolean }[];
+  /** What unexpectedly stands in the way. */
+  problems: string[];
+  /** A few words on the state of things. */
+  standing: string;
+}
+
+/**
+ * One line of work in a project: a document (.lightshell/plans/NAME.md) saying what is wanted and
+ * how, whose steps are the queue's items that name it. It outlives the sessions that work on it.
+ */
+export interface WorkPlan {
+  /** Its file's name without the ending; what items and tabs name it by. */
+  id: string;
+  title: string;
+  status: 'active' | 'paused' | 'done';
+  /** The plan itself, as Markdown. */
+  body: string;
+  created: number;
+  updated: number;
+  /** The GitHub issue that follows it, when the project is mirrored. */
+  issue?: number;
+  mirrored?: string;
+  file: string;
+}
+
+/** What a project has set for its work; kept in .lightshell/settings.json. */
+export interface WorkSettings {
+  /** The command that runs the project's tests. */
+  test?: string;
+  /** Items and plans are kept as GitHub issues too. */
+  mirror: boolean;
+}
+
+/** The tests of one checkout: whether they run now, and how the last run went. */
+export interface WorkTest {
+  /** The checkout's folder. */
+  dir: string;
+  command: string;
+  /** When the run under way started. */
+  running?: number;
+  last?: {
+    ok: boolean;
+    exit: number | null;
+    ms: number;
+    at: number;
+    /** The commit the checkout was at, and how many files were changed and not committed. */
+    head?: string;
+    dirty: number;
+    /** The end of what the run printed. */
+    tail: string;
+    /** The checkout has changed since: another commit, or other files changed. */
+    stale?: boolean;
+  };
+}
+
+export type WorkAsk =
+  | { q: 'list' }
+  | { q: 'add'; title: string; body?: string; tags?: string[]; issue?: number; plan?: string }
+  /** `null` takes a value away. `note` adds a line to the item's log. */
+  | { q: 'update'; item: number; title?: string; body?: string; tags?: string[]; status?: WorkStatus; rank?: number; issue?: number | null; plan?: string | null; progress?: WorkProgress | null; note?: string }
+  | { q: 'planAdd'; title: string; body?: string }
+  | { q: 'planUpdate'; plan: string; title?: string; body?: string; status?: WorkPlan['status'] }
+  /** Its items stay, belonging to no plan. */
+  | { q: 'planRemove'; plan: string }
+  /** Says which plan an agent tab works on; null for none. */
+  | { q: 'attach'; tab: string; plan: string | null }
+  /** What a new session is told to carry on with a plan or an item; answered in `text`. */
+  | { q: 'brief'; plan?: string; item?: number }
+  | { q: 'settings'; test?: string | null; mirror?: boolean }
+  /** Runs the project's tests: in the checkout of a tab, or in the project's folder. */
+  | { q: 'test'; tab?: string }
+  | { q: 'testStop'; tab?: string }
+  /** Brings the GitHub issues and the queue in line now; `text` says what was done. */
+  | { q: 'mirror' }
+  /** Gives the item to an agent tab: it is being done from now on, on the branch that tab's checkout is on. */
+  | { q: 'give'; item: number; tab: string }
+  | { q: 'remove'; item: number };
 
 export type ClientMsg =
   /** The stored access token, or what the user typed in the sign-in box (password or token). */
@@ -713,6 +881,13 @@ export type ClientMsg =
   | { type: 'fsList'; proj: string; tab: string; path?: string }
   /** Describes a file for preview and remembers it on the tab; null closes the preview. */
   | { type: 'fsOpen'; proj: string; tab: string; path: string | null }
+  /** Starts showing the project's screen to this client; `displayLeave` stops it. */
+  | { type: 'displayOpen'; proj: string; tab: string }
+  | { type: 'displayLeave'; proj: string }
+  /** Starts the project's screen at this size in pixels, or ends it and the programs on it. */
+  | { type: 'displayStart'; proj: string; width: number; height: number }
+  | { type: 'displayStop'; proj: string }
+  | { type: 'displayInput'; proj: string; input: DisplayInput }
   /** Starts showing a Browser tab's page to this client, at this size in CSS pixels. */
   | { type: 'browserOpen'; proj: string; tab: string; width: number; height: number; scale?: number }
   /** Stops the stream to this client; the page stays open on the server. */
@@ -779,10 +954,13 @@ export type ClientMsg =
   | { type: 'gitOp'; proj: string; tab?: string; id: number; ask: GitAsk }
   /** Answered by ghAnswer. The account question needs no project. */
   | { type: 'gh'; proj?: string; tab?: string; id: number; ask: GhAsk }
+  /** Reads or changes the project's work queue. Answered by workAnswer. */
+  | { type: 'work'; proj: string; id: number; ask: WorkAsk }
   /** Asks whether a newer lightshell is there; `fresh` looks now instead of taking what was found lately. Answered by update. */
   | { type: 'updateCheck'; fresh?: boolean }
   /** Brings lightshell up to date and restarts it; with `build` only builds what is there first, with `restartOnly` just restarts it. Everything running in tabs stops. */
-  | { type: 'updateRun'; restartOnly?: boolean; build?: boolean }
+  /** `whenIdle`: not before every agent has finished its turn; none starts a new one meanwhile. `cancel` calls that wait off. */
+  | { type: 'updateRun'; restartOnly?: boolean; build?: boolean; whenIdle?: boolean; cancel?: boolean }
   /** Lists the folders inside a folder, for picking a project directory. No path means the home folder. */
   | { type: 'dirList'; id: number; path?: string }
   /** Sets or changes the password, or removes it with `password: null`. `current` is needed when one is set. */
@@ -824,6 +1002,26 @@ export type ServerMsg =
    * `unmerged`: the branch was not deleted because it has commits that are nowhere else.
    */
   | { type: 'gitDone'; proj: string; tab?: string; id: number; op: GitAsk['op']; ok: boolean; text?: string; error?: string; diverged?: boolean; conflicts?: string[]; url?: string; unmerged?: boolean }
+  | {
+      type: 'workAnswer';
+      id: number;
+      ok: boolean;
+      error?: string;
+      items?: WorkItem[];
+      item?: WorkItem;
+      plans?: WorkPlan[];
+      plan?: WorkPlan;
+      settings?: WorkSettings;
+      /** The test command lightshell would use when none is set, from what the project holds. */
+      testGuess?: string;
+      tests?: WorkTest[];
+      /** When the mirror last ran, and what went wrong with it. */
+      mirror?: { at: number; error?: string };
+      text?: string;
+      folder?: string;
+    }
+  /** The project's work queue changed: an item was added, changed or removed, here or in its files. */
+  | { type: 'workChanged'; proj: string }
   | {
       type: 'ghAnswer';
       id: number;
@@ -925,6 +1123,10 @@ export type ServerMsg =
       error?: string;
     }
   | { type: 'browserState'; proj: string; tab: string; state: BrowserState | null; error?: string }
+  /** A project's screen started, ended (null), or could not be started (`error`). */
+  | { type: 'displayState'; proj: string; state: DisplayState | null; error?: string }
+  /** Parts of a screen that changed: `rects` are x, y, width, height; `data` their RGBA pixels in turn, deflated, in base64. */
+  | { type: 'displayFrame'; proj: string; width: number; height: number; full: boolean; rects: number[][]; data: string }
   /** A JPEG of the page, base64; sent only to clients showing the tab. */
   | { type: 'browserFrame'; proj: string; tab: string; data: string; width: number; height: number }
   /** Answers fsReveal: the Files tab that now shows the path. */

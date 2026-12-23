@@ -37,6 +37,12 @@ export interface IssuesWant {
   draft?: { title: string; body: string; shot?: boolean };
 }
 
+/** What a Work tab is asked to show. */
+export interface WorkWant {
+  item?: number;
+  plan?: string;
+}
+
 const wants = new Map<string, unknown>();
 const listeners = new Set<() => void>();
 const subscribe = (fn: () => void) => {
@@ -45,7 +51,7 @@ const subscribe = (fn: () => void) => {
 };
 
 /** Leaves a request for the tab with this proj#tab key; it takes it when it is on screen. */
-export function want(key: string, w: ChangesWant | IssuesWant): void {
+export function want(key: string, w: ChangesWant | IssuesWant | WorkWant): void {
   wants.set(key, { ...w });
   for (const fn of listeners) fn();
 }
@@ -73,6 +79,8 @@ export const hub = {
   openChanges: (_cwd?: string, _w?: ChangesWant): void => undefined,
   /** Shows the project's Issues tab. */
   openIssues: (_w: IssuesWant): void => undefined,
+  /** Shows the project's Work tab, at an item or a plan. */
+  openWork: (_w: WorkWant): void => undefined,
   showTab: (_tab: string): void => undefined,
   /** A Claude tab that is in the middle of a turn in the checkout `cwd` is in. */
   workingClaude: (_cwd: string | undefined): TabView | undefined => undefined,

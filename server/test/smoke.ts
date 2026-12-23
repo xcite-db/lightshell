@@ -1634,6 +1634,163 @@ async function main(): Promise<void> {
     check('the server that comes up says it was updated', up.state.last?.ok === true && /updated and restarted/.test(up.state.last.text), up);
   }
 
+  // The work queue: its items are files in the project, and an agent's turn leaves its mark on them.
+  {
+    type Ans = Extract<ServerMsg, { type: 'workAnswer' }>;
+    type Ev = Extract<ServerMsg, { type: 'claudeEvent' }>;
+    type Ask = Extract<ClientMsg, { type: 'work' }>['ask'];
+    const dir = mkdtempSync(join(tmpdir(), 'lightshell-work-'));
+    const commit = (message: string) => {
+      execFileSync('git', ['add', '-A'], { cwd: dir });
+      execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m', message], { cwd: dir });
+    };
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: dir });
+    writeFileSync(join(dir, 'a.txt'), 'one');
+    commit('first');
+    c.send({ type: 'createProject', name: 'queue', root: dir });
+    await c.wait((m) => m.type === 'projects' && m.projects.some((p) => p.name === 'queue'));
+    const mine = () => c.projects.find((p) => p.name === 'queue')!;
+    const proj = mine().id;
+    let asked = 9000;
+    const work = (ask: Ask) => {
+      const id = ++asked;
+      const got = c.wait<Ans>((m) => m.type === 'workAnswer' && m.id === id);
+      c.send({ type: 'work', proj, id, ask });
+      return got;
+    };
+    const one = (a: Ans) => a.items?.find((w) => w.id === 1);
+
+    const made = await work({ q: 'add', title: 'Fix the login page', tags: ['Auth', 'ui'], body: 'The details.' });
+    const file = join(dir, made.item?.file ?? 'none');
+    check('an item of the work queue is a file in the project', made.ok && made.item?.id === 1 && made.item.tags.join() === 'auth,ui' && existsSync(file) && /status: todo/.test(readFileSync(file, 'utf8')), made);
+    // Edited by hand, with a line that is not lightshell's.
+    writeFileSync(file, readFileSync(file, 'utf8').replace('status: todo', 'status: todo\nowner: someone'));
+    const second = await work({ q: 'add', title: 'Second thing' });
+    await work({ q: 'update', item: 1, note: 'looked at it', rank: 5 });
+    const listed = await work({ q: 'list' });
+    check('the queue is read in its order, and a note is kept', listed.items?.map((w) => w.id).join() === '2,1' && !!one(listed)?.log.some((l) => /looked at it/.test(l)), listed);
+    check('a line of the heading that is not lightshell\'s survives a change', /owner: someone/.test(readFileSync(file, 'utf8')), readFileSync(file, 'utf8'));
+    check('an item without a title is refused', !(await work({ q: 'add', title: '  ' })).ok);
+
+    const had = mine().tabs.length;
+    c.send({ type: 'createTab', proj, kind: 'claude', agent: 'echo', cwd: dir });
+    await c.wait((m) => m.type === 'projects' && m.projects.some((p) => p.id === proj && p.tabs.length === had + 1));
+    const tab = mine().tabs[had].id;
+    const given = await work({ q: 'give', item: 1, tab });
+    check('an item given to an agent is being done, on the branch of that tab', given.item?.status === 'doing' && given.item.branch === 'main' && !!given.item.base && given.item.tab === tab, given);
+    const ended = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === tab && m.event.k === 'result');
+    c.send({ type: 'claudeSend', proj, tab, text: 'write made.txt' });
+    await ended;
+    let after = await work({ q: 'list' });
+    for (let i = 0; i < 20 && one(after)?.status !== 'review'; i++) {
+      await new Promise((r) => setTimeout(r, 250));
+      after = await work({ q: 'list' });
+    }
+    check('a turn that left changes puts the item up for review, saying what it left', one(after)?.status === 'review' && !!one(after)?.log.some((l) => /Echo ended its turn: 1 changed file not committed/.test(l)), one(after));
+    commit('the work');
+    const merged = await work({ q: 'list' });
+    check('work whose commits are in the default branch is done', one(merged)?.status === 'done' && one(merged)?.evidence?.commits === 1 && one(merged)?.evidence?.merged === true, one(merged));
+    const gone = await work({ q: 'remove', item: 2 });
+    check('an item can be removed, and its file with it', gone.ok && !existsSync(join(dir, second.item?.file ?? 'none')) && (await work({ q: 'list' })).items?.length === 1);
+
+    // Plans, progress, what a new session is told, the tests, and the issues on GitHub.
+    const until = async (ok: (a: Ans) => boolean | undefined): Promise<Ans> => {
+      let a = await work({ q: 'list' });
+      for (let i = 0; i < 60 && !ok(a); i++) {
+        await new Promise((r) => setTimeout(r, 250));
+        a = await work({ q: 'list' });
+      }
+      return a;
+    };
+    const plan = await work({ q: 'planAdd', title: 'Portability', body: 'Run everywhere.' });
+    const planFile = join(dir, plan.plan?.file ?? 'none');
+    check('a plan is a document in the project', plan.ok && plan.plan?.id === 'portability' && plan.plan.status === 'active' && existsSync(planFile) && /Run everywhere\./.test(readFileSync(planFile, 'utf8')), plan);
+    const part = await work({ q: 'add', title: 'Build on Windows', plan: 'portability' });
+    const partId = part.item?.id ?? 0;
+    const partFile = join(dir, part.item?.file ?? 'none');
+    const it = (a: Ans) => a.items?.find((w) => w.id === partId);
+    await work({ q: 'update', item: partId, progress: { steps: [{ text: 'Find what breaks', done: true }, { text: 'Fix the paths', done: false }], problems: ['The linker is missing'], standing: 'Half way there.' } });
+    const written = readFileSync(partFile, 'utf8');
+    check('progress is written in the item as a task list', /## Progress/.test(written) && /- \[x\] Find what breaks/.test(written) && /- \[ \] Fix the paths/.test(written) && /- Problem: The linker is missing/.test(written) && /Half way there\./.test(written), written);
+    // An agent without the tools edits the file itself.
+    writeFileSync(partFile, written.replace('- [ ] Fix the paths', '- [x] Fix the paths\n- [ ] Run the tests'));
+    let now = await work({ q: 'list' });
+    const p = it(now)?.progress;
+    check('and read back when the file is edited by hand', it(now)?.plan === 'portability' && p?.steps.length === 3 && p.steps.filter((s) => s.done).length === 2 && p.problems.join() === 'The linker is missing' && p.standing === 'Half way there.', it(now));
+    check('the plans come with the queue', now.plans?.length === 1 && now.plans[0].title === 'Portability' && !!now.folder, now.plans);
+    let brief = await work({ q: 'brief', plan: 'portability' });
+    check('a session started on a plan is told the plan and where its items stand', brief.ok && /Portability/.test(brief.text ?? '') && /Run everywhere\./.test(brief.text ?? '') && /Build on Windows/.test(brief.text ?? ''), brief);
+    brief = await work({ q: 'brief', item: partId });
+    check('one started on an item is told its progress and where to keep it', brief.ok && /Run the tests/.test(brief.text ?? '') && /The linker is missing/.test(brief.text ?? '') && (brief.text ?? '').includes(part.item?.file ?? 'none'), brief);
+    let tied = await work({ q: 'attach', tab, plan: 'portability' });
+    check('a session can be put on a plan', tied.ok && mine().tabs.find((t) => t.id === tab)?.plan === 'portability', [tied, mine().tabs]);
+    check('but not on one that is not there', !(await work({ q: 'attach', tab, plan: 'nothing' })).ok);
+
+    check('the test command is found or said', (await work({ q: 'settings', test: 'echo all fine' })).settings?.test === 'echo all fine' && /"test": "echo all fine"/.test(readFileSync(join(dir, '.lightshell', 'settings.json'), 'utf8')));
+    await work({ q: 'test' });
+    now = await until((a) => !!a.tests?.[0]?.last);
+    check('a test run is kept with what it printed', now.tests?.[0]?.last?.ok === true && /all fine/.test(now.tests[0].last.tail) && !now.tests[0].last.stale && !now.tests[0].running, now.tests);
+    writeFileSync(join(dir, 'later.txt'), 'changed since');
+    now = await work({ q: 'list' });
+    check('and is said to be old once the checkout changes', now.tests?.[0]?.last?.stale === true, now.tests);
+    await work({ q: 'settings', test: 'echo broken; exit 3' });
+    await work({ q: 'test' });
+    now = await until((a) => a.tests?.[0]?.last?.ok === false);
+    check('a failing run says so', now.tests?.[0]?.last?.exit === 3 && /broken/.test(now.tests[0].last.tail), now.tests);
+
+    if (process.env.FAKE_GH_DIR) {
+      type Issue = { number: number; title: string; body: string; state: string };
+      const ghFile = join(process.env.FAKE_GH_DIR, 'state.json');
+      const hub = () => JSON.parse(readFileSync(ghFile, 'utf8')) as { issues: Issue[] };
+      const issue = (n: number | undefined) => hub().issues.find((i) => i.number === n);
+      const sync = async () => {
+        let r = await work({ q: 'mirror' });
+        for (let i = 0; i < 40 && r.text === 'Already at it.'; i++) {
+          await new Promise((res) => setTimeout(res, 250));
+          r = await work({ q: 'mirror' });
+        }
+        return r;
+      };
+      check('the issues are left alone unless the project asks', !(await work({ q: 'mirror' })).ok);
+      // An issue that was there before its item keeps its own text.
+      execFileSync(process.execPath, [process.env.LIGHTSHELL_GH!, 'issue', 'create', '--title', 'Reported by someone', '--body', 'Their own words.'], { cwd: dir, env: process.env });
+      const theirs = hub().issues.find((i) => i.title === 'Reported by someone')!.number;
+      const adopted = await work({ q: 'add', title: 'Look at the report', issue: theirs });
+      const adoptedId = adopted.item?.id ?? 0;
+      const before = hub().issues.length;
+      await work({ q: 'settings', mirror: true });
+      now = await until((a) => !!it(a)?.issue && !!a.plans?.[0]?.issue && !!a.mirror?.at);
+      await sync();
+      now = await work({ q: 'list' });
+      const mineIssue = issue(it(now)?.issue);
+      const planIssue = issue(now.plans?.[0]?.issue);
+      check('an item and a plan each get an issue, and what is done gets none', hub().issues.length === before + 2 && mineIssue?.title === 'Build on Windows' && planIssue?.title === 'Plan: Portability' && !one(now)?.issue, [hub().issues.map((i) => i.title), now.items]);
+      check('the issue carries the progress, and the plan lists its items by issue', /- \[x\] Fix the paths/.test(mineIssue?.body ?? '') && /- Problem: The linker is missing/.test(mineIssue?.body ?? '') && (planIssue?.body ?? '').includes(`- [ ] #${mineIssue?.number}`), [mineIssue, planIssue]);
+      check("an issue that was there first keeps its words", issue(theirs)?.body === 'Their own words.' && issue(theirs)?.title === 'Reported by someone' && now.items?.find((w) => w.id === adoptedId)?.issue === theirs, issue(theirs));
+      await work({ q: 'update', item: partId, progress: { steps: [{ text: 'Find what breaks', done: true }, { text: 'Fix the paths', done: true }, { text: 'Run the tests', done: true }], problems: [], standing: 'All of it works.' } });
+      await sync();
+      check('a change of the item reaches its issue', /All of it works\./.test(issue(mineIssue?.number)?.body ?? '') && !/Problem/.test(issue(mineIssue?.number)?.body ?? ''), issue(mineIssue?.number));
+      await work({ q: 'update', item: partId, status: 'done' });
+      await work({ q: 'update', item: adoptedId, status: 'done' });
+      await sync();
+      check('finishing an item closes its issue', issue(mineIssue?.number)?.state === 'CLOSED' && issue(theirs)?.state === 'CLOSED' && issue(theirs)?.body === 'Their own words.' && issue(planIssue?.number)?.state === 'OPEN', hub().issues.slice(-3));
+      execFileSync(process.execPath, [process.env.LIGHTSHELL_GH!, 'issue', 'reopen', String(mineIssue?.number)], { cwd: dir, env: process.env });
+      execFileSync(process.execPath, [process.env.LIGHTSHELL_GH!, 'issue', 'close', String(planIssue?.number)], { cwd: dir, env: process.env });
+      await sync();
+      now = await work({ q: 'list' });
+      check('reopening the issue puts the item back in the queue', it(now)?.status === 'todo' && !!it(now)?.log.some((l) => /reopened on GitHub/.test(l)), it(now));
+      check('closing the issue of a plan finishes the plan', now.plans?.[0]?.status === 'done', now.plans);
+      const said = await sync();
+      check('and then the two agree', /already agree/.test(said.text ?? '') && !(await work({ q: 'list' })).mirror?.error, said);
+      await work({ q: 'settings', mirror: false });
+    }
+
+    tied = await work({ q: 'planRemove', plan: 'portability' });
+    now = await work({ q: 'list' });
+    check('a plan that is removed lets go of its items and sessions', tied.ok && !existsSync(planFile) && !it(now)?.plan && !mine().tabs.find((t) => t.id === tab)?.plan && !!it(now), [it(now), mine().tabs]);
+    rmSync(dir, { recursive: true, force: true });
+  }
+
   // What is idle is let go, and a tab's content goes only to the browsers that opened it.
   {
     type Ev = Extract<ServerMsg, { type: 'claudeEvent' }>;
@@ -1680,6 +1837,98 @@ async function main(): Promise<void> {
     check('once it has opened the tab it gets all of it', loaded.events.some((e) => e.k === 'text') && got.includes('event:text') && got.includes('claudeDelta'), got);
     check('an idle agent is let go and the next message carries the conversation on', first.startsWith('echo') && second.startsWith('echo') && third.startsWith('again'), [first, second, third]);
     other.close();
+  }
+
+  // ---- A restart: a turn it cuts off is taken up again, and messages that waited are sent ----
+  {
+    type Hist = Extract<ServerMsg, { type: 'claudeHistory' }>;
+    const root = join(dataDir, 'lasting');
+    mkdirSync(root, { recursive: true });
+    c.send({ type: 'createProject', name: 'lasting', root });
+    await c.wait((m) => m.type === 'projects' && m.projects.some((p) => p.name === 'lasting'));
+    const mine = () => c.projects.find((p) => p.name === 'lasting')!;
+    const lp = mine().id;
+    c.send({ type: 'createTab', proj: lp, kind: 'claude', agent: 'echo' });
+    await c.wait((m) => m.type === 'projects' && !!m.projects.find((p) => p.id === lp)?.tabs.some((t) => t.type === 'claude'));
+    const lt = mine().tabs.find((t) => t.type === 'claude')!.id;
+    c.send({ type: 'openTab', proj: lp, tab: lt });
+    c.send({ type: 'claudeSend', proj: lp, tab: lt, text: 'slow work' });
+    await c.wait((m) => m.type === 'projects' && !!m.projects.find((p) => p.id === lp)?.tabs.find((t) => t.id === lt)?.busy);
+    const queued = c.wait((m) => m.type === 'claudeQueue' && m.tab === lt && m.queued.length === 1);
+    c.send({ type: 'claudeSend', proj: lp, tab: lt, text: 'later' });
+    await queued;
+    // A restart can wait for the agents, and the wait can be called off.
+    type Upd = Extract<ServerMsg, { type: 'update' }>;
+    let upd = c.wait<Upd>((m) => m.type === 'update' && !!m.state.waiting, 8000).then(() => true, () => false);
+    c.send({ type: 'updateRun', restartOnly: true, whenIdle: true });
+    check('a restart waits for an agent in the middle of a turn', await upd);
+    upd = c.wait<Upd>((m) => m.type === 'update' && !m.state.waiting && !m.state.running, 8000).then(() => true, () => false);
+    c.send({ type: 'updateRun', cancel: true });
+    check('and the wait can be called off', await upd);
+    await new Promise((r) => setTimeout(r, 300));
+    c.close();
+    await stopServer(server);
+    server = await startServer();
+    await c.connect(server.token);
+    let events: Hist['events'] = [];
+    for (let i = 0; i < 20 && !events.some((e) => e.k === 'text' && e.text.endsWith(': later')); i++) {
+      await new Promise((r) => setTimeout(r, 500));
+      const h = c.wait<Hist>((m) => m.type === 'claudeHistory' && m.tab === lt);
+      c.send({ type: 'openTab', proj: lp, tab: lt });
+      events = (await h).events;
+    }
+    const said = events.map((e) => (e.k === 'user' || e.k === 'text' || e.k === 'note' ? `${e.k}:${e.text.slice(0, 40)}` : e.k));
+    const at = (test: (e: Hist['events'][number]) => boolean) => events.findIndex(test);
+    const note = at((e) => e.k === 'note' && /restarted while Echo was working/.test(e.text));
+    const asked = at((e) => e.k === 'user' && e.text.startsWith('(From lightshell'));
+    const went = at((e) => e.k === 'text' && e.text.startsWith('again') && e.text.includes('(From lightshell'));
+    const later = at((e) => e.k === 'user' && e.text === 'later');
+    check('a turn cut off by a restart is taken up again', note >= 0 && asked > note && went > asked, said);
+    check('and a message that was waiting is sent after it', later > went && at((e) => e.k === 'text' && e.text.endsWith(': later')) > later, said);
+    c.send({ type: 'deleteProject', proj: lp });
+    await c.wait((m) => m.type === 'projects' && !m.projects.some((p) => p.id === lp));
+  }
+
+  // ---- Display tabs: a screen for windows, on a Linux server that has Xvfb ----
+  const onPath = (name: string) => (process.env.PATH ?? '').split(':').some((d) => d && existsSync(join(d, name)));
+  if (process.platform === 'linux' && onPath('Xvfb')) {
+    const { inflateRawSync } = await import('node:zlib');
+    type State = Extract<ServerMsg, { type: 'displayState' }>;
+    type Frame = Extract<ServerMsg, { type: 'displayFrame' }>;
+    const root = join(dataDir, 'screen');
+    mkdirSync(root, { recursive: true });
+    c.send({ type: 'createProject', name: 'screen', root });
+    await c.wait((m) => m.type === 'projects' && m.projects.some((p) => p.name === 'screen'));
+    const mine = () => c.projects.find((p) => p.name === 'screen')!;
+    const sp = mine().id;
+    c.send({ type: 'createTab', proj: sp, kind: 'display' });
+    await c.wait((m) => m.type === 'projects' && !!m.projects.find((p) => p.id === sp)?.tabs.some((t) => t.type === 'display'));
+    const dtab = mine().tabs.find((t) => t.type === 'display')!.id;
+    let st = c.wait<State>((m) => m.type === 'displayState' && m.proj === sp);
+    c.send({ type: 'displayOpen', proj: sp, tab: dtab });
+    check('a project has no screen until one is started', (await st).state === null);
+    st = c.wait<State>((m) => m.type === 'displayState' && m.proj === sp);
+    const whole = c.wait<Frame>((m) => m.type === 'displayFrame' && m.proj === sp && m.full);
+    c.send({ type: 'displayStart', proj: sp, width: 640, height: 480 });
+    const on = await st;
+    check('a screen starts at the size asked', on.state?.width === 640 && on.state.height === 480 && /^:\d+$/.test(on.state.display), on);
+    const first = await whole;
+    check('whoever looks gets the whole picture', first.rects.join() === '0,0,640,480' && inflateRawSync(Buffer.from(first.data, 'base64')).length === 640 * 480 * 4, first.rects);
+    const shell = mine().tabs.find((t) => t.type === 'shell')!.id;
+    const said = await c.run(sp, shell, 'echo "d=$DISPLAY"');
+    check('a shell opened after it has its windows go there', said.out === `d=${on.state?.display}`, said.out);
+    if (onPath('xsetroot')) {
+      const part = c.wait<Frame>((m) => m.type === 'displayFrame' && m.proj === sp && !m.full, 10_000).catch(() => undefined);
+      await c.run(sp, shell, "xsetroot -solid '#00ff00'");
+      const f = await part;
+      const px = f && inflateRawSync(Buffer.from(f.data, 'base64'));
+      check('what a program draws is sent as the parts that changed', !!f && !!px && px.length === f.rects.reduce((n, r) => n + r[2] * r[3] * 4, 0) && [...px.subarray(0, 4)].join() === '0,255,0,255', f?.rects);
+    }
+    st = c.wait<State>((m) => m.type === 'displayState' && m.proj === sp && m.state === null);
+    c.send({ type: 'closeTab', proj: sp, tab: dtab });
+    check('the screen ends when its last tab is closed', (await st).state === null);
+    c.send({ type: 'deleteProject', proj: sp });
+    await c.wait((m) => m.type === 'projects' && !m.projects.some((p) => p.id === sp));
   }
 
   c.close();

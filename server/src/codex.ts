@@ -124,7 +124,7 @@ class CodexSession implements AgentSession {
     for (const p of pictures) args.push('--image', p);
     if (this.thread) args.push('--', this.thread);
 
-    const child = spawn(codex.file, args, { cwd: this.opts.cwd, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(codex.file, args, { cwd: this.opts.cwd, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...this.opts.env } });
     this.child = child;
     let stderr = '';
     let failure: string | undefined;

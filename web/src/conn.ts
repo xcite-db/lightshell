@@ -3,6 +3,7 @@
 import { useSyncExternalStore } from 'react';
 import type {
   BrowserState,
+  DisplayState,
   ModelChoice,
   NetworkView,
   SlashCmd,
@@ -21,7 +22,8 @@ import type {
   ProjectView,
   QueuedMsg,
   ServerInfo,
-  ServerMsg, AgentInfo } from '../../server/src/protocol.ts';
+  ServerMsg, AgentInfo, WorkAsk,
+} from '../../server/src/protocol.ts';
 import { AnsiScreen } from './ansi.ts';
 
 export interface CmdView {
@@ -72,6 +74,7 @@ export interface WorktreeState {
 type FsListMsg = Extract<ServerMsg, { type: 'fsList' }>;
 export type GitDone = Extract<ServerMsg, { type: 'gitDone' }>;
 export type GhAnswer = Extract<ServerMsg, { type: 'ghAnswer' }>;
+export type WorkAnswer = Extract<ServerMsg, { type: 'workAnswer' }>;
 /** Set in sessionStorage while the server restarts for an update. */
 export const UPDATING_KEY = 'lightshell.updating';
 
@@ -95,6 +98,15 @@ export interface BrowserTabState {
 }
 
 type BrowserFrame = Extract<ServerMsg, { type: 'browserFrame' }>;
+
+export interface DisplayTabState {
+  /** The server has said whether the project has a screen. */
+  loaded: boolean;
+  state: DisplayState | null;
+  error?: string;
+}
+
+export type DisplayFrame = Extract<ServerMsg, { type: 'displayFrame' }>;
 
 export interface FilesTabState {
   /** The folder listing, once it has arrived. */
@@ -128,6 +140,9 @@ class Conn {
   claude = new Map<string, ClaudeTabState>();
   files = new Map<string, FilesTabState>();
   browsers = new Map<string, BrowserTabState>();
+  /** By project: its screen for windows. */
+  displays = new Map<string, DisplayTabState>();
+  private displayListeners = new Map<string, (f: DisplayFrame) => void>();
   /** What is used of the Claude plan's limits; they are the account's, shared by every tab. */
   /** By agent: what is used of the limits of the plan it runs on. */
   quotas = new Map<string, ClaudeQuota>();
@@ -229,6 +244,7 @@ class Conn {
       // File links are only valid for the server process that issued them.
       this.files.clear();
       this.browsers.clear();
+      this.displays.clear();
       this.worktreesAsked.clear();
       // Whoever waits for an answer on this connection will not get one.
       for (const [id, fn] of this.asks) fn({ id, ok: false, error: 'The connection was lost before the server answered.', list: [], commits: [], files: [] });
@@ -419,9 +435,14 @@ class Conn {
   }
 
   /** Brings lightshell up to date and restarts the server, or only restarts it. */
-  runUpdate(how: 'update' | 'build' | 'restart'): void {
+  runUpdate(how: 'update' | 'build' | 'restart', whenIdle = false): void {
     this.updateProblem = null;
-    this.send({ type: 'updateRun', restartOnly: how === 'restart', build: how === 'build' });
+    this.send({ type: 'updateRun', restartOnly: how === 'restart', build: how === 'build', whenIdle: whenIdle || undefined });
+  }
+
+  /** Calls off a restart that waits for the agents to finish. */
+  cancelUpdate(): void {
+    this.send({ type: 'updateRun', cancel: true });
   }
 
   setNetwork(id: string, allow: boolean | null): void {
@@ -623,6 +644,35 @@ class Conn {
   }
 
   /** Asks GitHub something through the server's gh. */
+  /** How many times each project's work queue is known to have changed; a Work tab reads it again when this moves. */
+  workVersion = new Map<string, number>();
+
+  /** Reads or changes a project's work queue. */
+  work(proj: string, ask: WorkAsk): Promise<WorkAnswer> {
+    return this.ask((id) => ({ type: 'work', proj, id, ask }));
+  }
+
+  /** Each project's queue, plans and tests as last read. */
+  workData = new Map<string, WorkAnswer>();
+  private workLoading = new Map<string, Promise<WorkAnswer>>();
+
+  /** Reads a project's queue, plans and tests; whoever asks at the same moment shares the answer. */
+  loadWork(proj: string): Promise<WorkAnswer> {
+    let going = this.workLoading.get(proj);
+    if (!going) {
+      going = this.work(proj, { q: 'list' }).then((r) => {
+        this.workLoading.delete(proj);
+        if (r.ok) {
+          this.workData.set(proj, r);
+          this.notify();
+        }
+        return r;
+      });
+      this.workLoading.set(proj, going);
+    }
+    return going;
+  }
+
   gh(proj: string | undefined, tab: string | undefined, ask: GhAsk): Promise<GhAnswer> {
     return this.ask((id) => ({ type: 'gh', proj, tab, id, ask }));
   }
@@ -654,6 +704,18 @@ class Conn {
       });
       this.send({ type: 'complete', proj, tab, id, text, pos });
     });
+  }
+
+  displayOf(proj: string): DisplayTabState {
+    return this.displays.get(proj) ?? { loaded: false, state: null };
+  }
+
+  /** Pictures of a project's screen go straight to the pane showing it. */
+  onDisplayFrame(proj: string, fn: (f: DisplayFrame) => void): () => void {
+    this.displayListeners.set(proj, fn);
+    return () => {
+      if (this.displayListeners.get(proj) === fn) this.displayListeners.delete(proj);
+    };
   }
 
   /** Pictures of a Browser tab's page go straight to its pane, without repainting the app. */
@@ -733,12 +795,16 @@ class Conn {
         if (sig(was) === sig(m)) return;
         break;
       }
+      case 'workChanged':
+        this.workVersion.set(m.proj, (this.workVersion.get(m.proj) ?? 0) + 1);
+        break;
       case 'gitDiff':
         return;
       case 'gitRange':
       case 'gitFiles':
       case 'browserShot':
       case 'gitDone':
+      case 'workAnswer':
       case 'ghAnswer':
       case 'gitBranches':
       case 'gitLog':
@@ -981,6 +1047,12 @@ class Conn {
       case 'browserFrame':
         this.frameListeners.get(tabKey(m.proj, m.tab))?.(m);
         return;
+      case 'displayFrame':
+        this.displayListeners.get(m.proj)?.(m);
+        return;
+      case 'displayState':
+        this.displays.set(m.proj, { loaded: true, state: m.state, error: m.error });
+        break;
       case 'browserState':
         this.browsers.set(tabKey(m.proj, m.tab), { loaded: true, state: m.state, error: m.error });
         break;

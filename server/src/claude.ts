@@ -25,6 +25,7 @@ import {
 } from '@anthropic-ai/claude-agent-sdk';
 import type { AgentCallbacks, AgentKind, AgentSession } from './agents.js';
 import { BROWSER_READ_ONLY, BROWSER_SERVER, browserTools } from './browsertools.js';
+import { WORK_READ_ONLY, WORK_RECORD, WORK_SERVER, workTools } from './worktools.js';
 import type { ClaudeMode, ClaudeTask, ImageData, SlashCmd } from './protocol.js';
 
 /** The tool Claude uses to ask the user multiple-choice questions. */
@@ -182,7 +183,7 @@ export class ClaudeSession implements AgentSession {
     mode: ClaudeMode,
     private cb: AgentCallbacks,
     /** Extra tools for this session, and the names among them that need no approval. */
-    extra: { mcpServers?: Record<string, McpServerConfig>; allow?: Set<string>; model?: string } = {},
+    extra: { mcpServers?: Record<string, McpServerConfig>; allow?: Set<string>; model?: string; env?: Record<string, string> } = {},
   ) {
     this.q = query({
       prompt: this.inbox,
@@ -194,6 +195,8 @@ export class ClaudeSession implements AgentSession {
         includePartialMessages: true,
         // Each message comes back when Claude takes it up, which is how `steer` learns it was read.
         extraArgs: { 'replay-user-messages': null },
+        // Given at all, this is the whole environment and not an addition to it.
+        env: extra.env && Object.keys(extra.env).length ? { ...process.env, ...extra.env } : undefined,
         pathToClaudeCodeExecutable: findClaude(),
         systemPrompt: { type: 'preset', preset: 'claude_code' },
         mcpServers: extra.mcpServers,
@@ -768,9 +771,10 @@ export const claudeAgent: AgentKind = {
   ],
   start: (opts, cb) =>
     new ClaudeSession(opts.cwd, opts.resume, opts.mode as ClaudeMode, cb, {
-      mcpServers: { [BROWSER_SERVER]: browserTools(opts.browser) },
-      allow: BROWSER_READ_ONLY,
+      mcpServers: { [BROWSER_SERVER]: browserTools(opts.browser), ...(opts.work ? { [WORK_SERVER]: workTools(opts.work) } : {}) },
+      allow: new Set([...BROWSER_READ_ONLY, ...WORK_READ_ONLY, ...WORK_RECORD]),
       model: opts.model,
+      env: opts.env,
     }),
   async ask({ cwd, system, prompt, signal }) {
     const once = async (model: string | undefined) => {

@@ -118,8 +118,15 @@ if (group === 'auth' && verb === 'status') {
   console.log('acme\nother-org');
 } else if (group === 'issue' && verb === 'list') {
   const want = flag('--state') === 'closed' ? 'CLOSED' : 'OPEN';
+  const all = flag('--state') === 'all';
   const search = (flag('--search') ?? '').toLowerCase();
-  console.log(JSON.stringify(state.issues.filter((i) => i.state === want && i.title.toLowerCase().includes(search)).reverse()));
+  console.log(JSON.stringify(state.issues.filter((i) => (all || i.state === want) && i.title.toLowerCase().includes(search)).reverse()));
+} else if (group === 'issue' && verb === 'edit') {
+  const i = issue(args[2]);
+  if (flag('--title') !== undefined) i.title = flag('--title');
+  if (flag('--body') !== undefined) i.body = flag('--body');
+  i.updatedAt = now();
+  save();
 } else if (group === 'issue' && verb === 'view') {
   console.log(JSON.stringify(issue(args[2])));
 } else if (group === 'issue' && verb === 'create') {

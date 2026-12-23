@@ -155,6 +155,8 @@ export class ShellSession extends EventEmitter<ShellEvents> {
     cwd: string,
     cols = 120,
     rows = 40,
+    /** More for its environment, as the variables of the project's screen. */
+    more: Record<string, string> = {},
   ) {
     super();
     this.cwd = existsSync(cwd) ? cwd : process.cwd();
@@ -172,6 +174,7 @@ export class ShellSession extends EventEmitter<ShellEvents> {
       PAGER: 'cat',
       GIT_PAGER: 'cat',
     });
+    Object.assign(env, more);
 
     // Programs must ask for passwords in the tab, not in a window on the server's own screen,
     // which someone at another computer never sees.

@@ -792,3 +792,33 @@ export async function removeWorktree(cwd: string, path: string, force = false): 
   if (w.missing) return void (await git(trees[0].path, ['worktree', 'prune']));
   await git(trees[0].path, ['worktree', 'remove', ...(force ? ['--force'] : []), w.path]);
 }
+
+/** Where a checkout stands: its branch ('' when on none) and the commit it is at; undefined outside a repository or before the first commit. */
+export async function gitHead(cwd: string): Promise<{ branch: string; sha: string } | undefined> {
+  try {
+    const sha = (await git(cwd, ['rev-parse', '--verify', 'HEAD'])).trim();
+    const branch = (await git(cwd, ['symbolic-ref', '--quiet', '--short', 'HEAD'], [0, 1])).trim();
+    return sha ? { branch, sha } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * What git shows of work that started at the commit `base` on `branch`: the commits made since,
+ * and whether they are in the default branch. `gone`: the branch is no longer there.
+ */
+export async function gitWorkDone(cwd: string, branch: string, base: string): Promise<{ commits: number; merged: boolean; gone: boolean } | undefined> {
+  try {
+    const sum = await gitSummary(cwd);
+    const tip = (await git(sum.root, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], [0, 1])).trim();
+    if (!tip) return { commits: 0, merged: false, gone: true };
+    const commits = Number((await git(sum.root, ['rev-list', '--count', `${base}..${tip}`])).trim()) || 0;
+    const main = sum.defaultBranch;
+    // Work done on the default branch itself is where it should be as soon as it is committed.
+    const merged = commits > 0 && (!main || main === branch || (await gitIsMerged(sum.root, branch, main)));
+    return { commits, merged, gone: false };
+  } catch {
+    return undefined;
+  }
+}

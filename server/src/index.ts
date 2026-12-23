@@ -167,6 +167,7 @@ try {
 }
 const manager = new Manager(store, shell, broadcast, new BrowserHost(join(dataDir, 'browser-profile')));
 const updater = new Updater(dataDir, VERSION, broadcast, (code) => void stop(code));
+updater.onFail = () => manager.release();
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -360,6 +361,16 @@ async function askAbout(n: Found): Promise<void> {
 
 async function handle(ws: WebSocket, viewer: Viewer, m: ClientMsg): Promise<void> {
   switch (m.type) {
+    case 'displayOpen':
+      return manager.displayOpen(viewer, m.proj, m.tab);
+    case 'displayLeave':
+      return manager.displayLeave(viewer, m.proj);
+    case 'displayStart':
+      return manager.displayStart(m.proj, Number(m.width), Number(m.height));
+    case 'displayStop':
+      return manager.displayStop(m.proj);
+    case 'displayInput':
+      return manager.displayInput(m.proj, m.input);
     case 'browserOpen':
       return manager.browserOpen(viewer, m.proj, m.tab, Number(m.width), Number(m.height), m.scale === undefined ? undefined : Number(m.scale));
     case 'browserLeave':
@@ -503,13 +514,28 @@ async function handle(ws: WebSocket, viewer: Viewer, m: ClientMsg): Promise<void
     }
     case 'updateCheck':
       return send(ws, { type: 'update', state: await updater.check(!!m.fresh) });
-    case 'updateRun':
-      try {
-        await updater.start(!!m.restartOnly, !!m.build);
-      } catch (err) {
-        send(ws, { type: 'update', state: updater.state(), problem: err instanceof Error ? err.message : String(err) });
+    case 'updateRun': {
+      const run = async () => {
+        updater.wait(false);
+        // Until this server is gone, or the update has failed, no agent starts a new turn.
+        manager.hold();
+        try {
+          await updater.start(!!m.restartOnly, !!m.build);
+        } catch (err) {
+          manager.release();
+          broadcast({ type: 'update', state: updater.state(), problem: err instanceof Error ? err.message : String(err) });
+        }
+      };
+      if (m.cancel) {
+        manager.release();
+        return updater.wait(false);
       }
-      return;
+      if (m.whenIdle && manager.agentsBusy()) {
+        updater.wait(true);
+        return manager.hold(() => void run());
+      }
+      return run();
+    }
     case 'lanSet': {
       if (!lan || !ownClients.has(ws)) throw new Error('Which networks are allowed can be changed only on the computer running lightshell.');
       if (m.allow === true && !auth.hasPassword) throw new Error('Set a password first: other computers sign in with it.');
@@ -534,6 +560,8 @@ async function handle(ws: WebSocket, viewer: Viewer, m: ClientMsg): Promise<void
     case 'gitOp':
       send(ws, await manager.gitOp(m.proj, m.tab, Number(m.id), m.ask ?? ({} as never)));
       return send(ws, await manager.gitStatus(m.proj, m.tab).catch(() => ({ type: 'gitStatus', proj: m.proj, tab: m.tab, files: [], error: 'This tab is gone.' })));
+    case 'work':
+      return send(ws, await manager.work(String(m.proj), Number(m.id), m.ask));
     case 'gh':
       return send(ws, await manager.gh(m.proj, m.tab, Number(m.id), m.ask ?? ({} as never)));
     case 'gitDiff':
@@ -609,6 +637,7 @@ wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
     clients.delete(ws);
     ownClients.delete(ws);
     manager.browserLeave(viewer);
+    manager.displayLeave(viewer);
   });
   ws.on('error', () => ws.close());
 });

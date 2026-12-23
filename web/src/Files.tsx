@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import type { FsEntry, ProjectView, TabType } from '../../server/src/protocol.ts';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react';
+import type { FsEntry, ProjectView } from '../../server/src/protocol.ts';
 import { DiffView } from './Changes.tsx';
 import { conn, useConn, type FileInfo, type FilesTabState } from './conn.ts';
-import { hub, type NewTabOptions } from './hub.ts';
+import { hub } from './hub.ts';
 import { PathContext } from './paths.tsx';
 import { Markdown } from './markdown.tsx';
 import { mdKey, MdToolbar, put } from './MdTools.tsx';
@@ -31,6 +31,28 @@ function size(n: number): string {
     u++;
   }
   return `${v < 10 ? v.toFixed(1) : Math.round(v)} ${units[u]}`;
+}
+
+/** Widths of the Size and Modified columns; the name has the rest. Each can be dragged at its left edge. */
+const COLS = {
+  size: { key: 'lightshell.files.col.size', initial: 64, min: 40, max: 160 },
+  date: { key: 'lightshell.files.col.date', initial: 92, min: 56, max: 280 },
+} as const;
+/** With room for it, the Modified column is this wide by itself and has the time as well as the day. */
+const DATE_WITH_TIME = 150;
+const TIME_FROM = 128;
+const ROOM_FOR_TIME = 540;
+
+const storedCol = (which: keyof typeof COLS): number | null => {
+  const n = Number(localStorage.getItem(COLS[which].key));
+  return n >= COLS[which].min && n <= COLS[which].max ? n : null;
+};
+
+/** The day and the time, for a Modified column wide enough to hold both. */
+function longWhen(ms: number): string {
+  if (!ms) return '';
+  const d = new Date(ms);
+  return d.toLocaleString(undefined, { month: 'short', day: 'numeric', year: d.getFullYear() === new Date().getFullYear() ? undefined : 'numeric', hour: 'numeric', minute: '2-digit' });
 }
 
 function when(ms: number): string {
@@ -518,10 +540,9 @@ function runLine(e: FsEntry): string | undefined {
   return RUN_WITH[ext] ? `${RUN_WITH[ext]} ${name}` : undefined;
 }
 
-/** The name of the shell tab that files are run in. */
 const RUN_TAB = 'run';
 
-export function FilesPane({ proj, tab, root, onNewTab, onShowTab }: { proj: string; tab: TabView; root: string; onNewTab: (kind: TabType, cwd?: string, options?: NewTabOptions) => void; onShowTab: (id: string) => void }) {
+export function FilesPane({ proj, tab, root, onRun }: { proj: string; tab: TabView; root: string; onRun: (cwd: string, text: string) => void }) {
   const c = useConn();
   const st = c.filesTab(proj, tab.id);
   const [showHidden, setShowHidden] = useState(() => localStorage.getItem(HIDDEN_KEY) === '1');
@@ -568,16 +589,7 @@ export function FilesPane({ proj, tab, root, onNewTab, onShowTab }: { proj: stri
     if (!act) return;
     if (act.kind !== 'delete' && !act.name.trim()) return;
     if (act.kind === 'run') {
-      // In a shell tab kept for this, so what it prints and how it ends stay to read. The same tab
-      // serves the next run, unless something is still running in it.
-      const text = act.name.trim();
-      const free = c.projects.find((p) => p.id === proj)?.tabs.find((t) => t.type === 'shell' && t.title === RUN_TAB && !t.busy);
-      if (free) {
-        const windows = /^[A-Za-z]:|^\\\\/.test(here);
-        const go = free.cwd === here ? '' : windows ? `cd "${here}"; ` : `cd '${here.replace(/'/g, `'\\''`)}' && `;
-        conn.send({ type: 'run', proj, tab: free.id, text: go + text });
-        onShowTab(free.id);
-      } else onNewTab('shell', here, { title: RUN_TAB, then: (key) => conn.send({ type: 'run', proj, tab: key.slice(key.indexOf('#') + 1), text }) });
+      onRun(here, act.name.trim());
       return setAct(null);
     }
     conn.send({ type: 'fsOp', proj, tab: tab.id, op: act.kind, path: act.path, name: act.kind === 'delete' ? undefined : act.name.trim() });
@@ -671,12 +683,53 @@ export function FilesPane({ proj, tab, root, onNewTab, onShowTab }: { proj: stri
 
   const crumbs = crumbsOf(here);
   const wide = width >= DATE_COLUMN_FROM;
+  const [cols, setCols] = useState(() => ({ size: storedCol('size'), date: storedCol('date') }));
+  const colSize = cols.size ?? COLS.size.initial;
+  const colDate = cols.date ?? (width >= ROOM_FOR_TIME ? DATE_WITH_TIME : COLS.date.initial);
+  /** The handle at a column's left edge: dragging it left widens the column, a double click undoes that. */
+  const grip = (which: keyof typeof COLS, now: number) => (
+    <span
+      className="col-grip"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label={`Width of the ${which === 'size' ? 'Size' : 'Modified'} column`}
+      title="Drag to resize; double-click to reset"
+      onPointerDown={(e) => {
+        e.preventDefault();
+        const el = e.currentTarget;
+        const from = e.clientX;
+        try {
+          el.setPointerCapture(e.pointerId);
+        } catch {
+          /* the pointer is gone already */
+        }
+        let to = now;
+        const move = (m: PointerEvent) => {
+          to = Math.round(Math.min(COLS[which].max, Math.max(COLS[which].min, now + from - m.clientX)));
+          setCols((c) => ({ ...c, [which]: to }));
+        };
+        const up = () => {
+          el.removeEventListener('pointermove', move);
+          el.removeEventListener('pointerup', up);
+          el.removeEventListener('pointercancel', up);
+          if (to !== now) localStorage.setItem(COLS[which].key, String(to));
+        };
+        el.addEventListener('pointermove', move);
+        el.addEventListener('pointerup', up);
+        el.addEventListener('pointercancel', up);
+      }}
+      onDoubleClick={() => {
+        localStorage.removeItem(COLS[which].key);
+        setCols((c) => ({ ...c, [which]: null }));
+      }}
+    />
+  );
 
   return (
     <div className={`files${st.file || st.fileError ? ' has-file' : ''}`}>
       <div
         className={`files-list${wide ? ' wide' : ''}${dropping ? ' dropping' : ''}`}
-        style={{ width }}
+        style={{ width, '--col-size': `${colSize}px`, '--col-date': `${colDate}px` } as CSSProperties}
         onDragOver={(e) => {
           if (!e.dataTransfer.types.includes('Files')) return;
           e.preventDefault();
@@ -808,12 +861,18 @@ export function FilesPane({ proj, tab, root, onNewTab, onShowTab }: { proj: stri
           <button className="col-name" onClick={() => sortBy('name')} title="Sort by name">
             Name{arrow('name')}
           </button>
-          <button className="col-size" onClick={() => sortBy('size')} title="Sort by size">
-            Size{arrow('size')}
-          </button>
-          <button className="col-date" onClick={() => sortBy('mtime')} title="Sort by date modified">
-            Modified{arrow('mtime')}
-          </button>
+          <div className="col-size">
+            {grip('size', colSize)}
+            <button onClick={() => sortBy('size')} title="Sort by size">
+              Size{arrow('size')}
+            </button>
+          </div>
+          <div className="col-date">
+            {grip('date', colDate)}
+            <button onClick={() => sortBy('mtime')} title="Sort by date modified">
+              Modified{arrow('mtime')}
+            </button>
+          </div>
         </div>
         <div className="entries" role="list" ref={entriesEl} onKeyDown={onListKey}>
           {!list && <div className="hint">Loading…</div>}
@@ -898,7 +957,7 @@ export function FilesPane({ proj, tab, root, onNewTab, onShowTab }: { proj: stri
                 </span>
               )}
               <span className="entry-size">{e.dir ? '' : size(e.size)}</span>
-              <span className="entry-date">{shortWhen(e.mtime)}</span>
+              <span className="entry-date">{colDate >= TIME_FROM ? longWhen(e.mtime) : shortWhen(e.mtime)}</span>
             </button>
               <span className="entry-tools">
                 {runLine(e) && (

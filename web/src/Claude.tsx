@@ -1,6 +1,7 @@
 import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import type { ClaudeEvent, ClaudeTask, ImageData, ProjectView, QuotaWindow } from '../../server/src/protocol.ts';
 import { conn, useConn, type ClaudeTabState } from './conn.ts';
+import { WorkStrip } from './Work.tsx';
 import { hub } from './hub.ts';
 import { Markdown } from './markdown.tsx';
 import { PathContext } from './paths.tsx';
@@ -906,6 +907,7 @@ export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; s
   return (
     <div className="terminal claude">
       <div className="claude-main">
+      <WorkStrip proj={proj} tab={tab} />
       <div
         className="scroll"
         ref={scroller}
