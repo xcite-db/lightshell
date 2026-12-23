@@ -129,27 +129,107 @@ function Progress({ p, full }: { p: WorkProgress | undefined; full?: boolean }) 
   );
 }
 
+const span = (since: number): string => ago(since).replace(' ago', '');
+
+/** What tells whether work is moving or stuck: how long on the step, how long with a problem, what is run again and again. */
+function Pace({ w, a }: { w?: WorkItem; a: WorkActivity | undefined }) {
+  const live = a && !a.over;
+  const facts: { text: string; warn?: boolean }[] = [];
+  const step = w?.progress?.steps.find((x) => !x.done);
+  if (w?.stepSince && step) facts.push({ text: `on this step for ${span(w.stepSince)}`, warn: Date.now() - w.stepSince > 20 * 60_000 });
+  if (w?.troubleSince) facts.push({ text: `a problem open for ${span(w.troubleSince)}`, warn: Date.now() - w.troubleSince > 10 * 60_000 });
+  if (live && a.again) facts.push({ text: `ran “${a.again.what.slice(0, 60)}” ${a.again.times} times${a.again.failed ? `, ${a.again.failed} failed` : ''}`, warn: a.again.times >= 5 });
+  if (live && Date.now() - a.since > 5 * 60_000) {
+    if (a.wroteAt) Date.now() - a.wroteAt > 5 * 60_000 && facts.push({ text: `no file changed for ${span(a.wroteAt)}`, warn: Date.now() - a.wroteAt > 15 * 60_000 });
+    else facts.push({ text: 'no file changed in this turn' });
+  }
+  if (w?.progress && live && Date.now() - w.updated > 60_000) facts.push({ text: `progress recorded ${ago(w.updated)}` });
+  if (!facts.length) return null;
+  return (
+    <div className="work-pace">
+      {facts.map((f, i) => (
+        <span key={i} className={f.warn ? 'badge warn' : 'badge'}>
+          {f.text}
+        </span>
+      ))}
+    </div>
+  );
+}
+
+/** Has a working agent say now where its item stands. */
+function AskNow({ tab, asked, busy, act }: { tab: TabView; asked?: boolean; busy: string | null; act: Act }) {
+  if (asked) return <span className="muted">asked; it answers at its next step…</span>;
+  return (
+    <button className="ghost bordered small" disabled={!!busy} title="Has it record now what it is doing, the steps, and what is holding it up. It reads this at its next step and carries on; it costs one round of the model." onClick={() => void act('ask', { q: 'ask', tab: tab.id })}>
+      Ask how it is going
+    </button>
+  );
+}
+
 /** What the agent is seen doing, whatever it says: its tool calls of the turn, summed up. */
 function Seen({ a, brief, going }: { a: WorkActivity | undefined; brief?: boolean; going?: boolean }) {
-  // A turn has begun and made no call yet: what is known is of the turn before it.
-  if (going && (!a || a.over) && !a?.reporting) return <div className="work-seen muted">This turn: just started, no tool call yet.</div>;
-  if (!a) return null;
+  if (!a) return going ? <div className="work-seen muted">This turn: just started.</div> : null;
   if (a.reporting && !a.tools) return <div className="work-seen">Being asked where the work stands…</div>;
+  // A turn has begun and what is known is of the turn before it.
+  const stale = !!going && !!a.over && !a.reporting;
   const parts = [
     `${a.tools} tool call${a.tools === 1 ? '' : 's'}`,
     a.files.length ? `${a.files.length} file${a.files.length === 1 ? '' : 's'} changed` : '',
     a.failed ? `${a.failed} failed` : '',
     a.over ? `ended ${ago(a.at)}` : `going since ${ago(a.since).replace(' ago', '')}`,
   ].filter(Boolean);
+  const recent = a.recent ?? [];
   return (
-    <div className="work-seen" title={a.files.length ? `Changed:\n${a.files.join('\n')}` : undefined}>
-      <span className="muted">{a.reporting ? 'Being asked where the work stands · ' : a.over ? 'Last turn: ' : 'This turn: '}</span>
-      {parts.join(' · ')}
-      {!brief && a.last && (
-        <>
-          <span className="muted"> · {a.over ? 'last' : 'now'}: </span>
-          <code>{a.last}</code>
-        </>
+    <div className="work-seen-box">
+      {!brief && a.asked && (
+        <div className="work-said">
+          <span className="muted">{a.over ? 'Was asked: ' : 'Asked: '}</span>
+          {a.asked}
+          {a.then && (
+            <>
+              <span className="muted"> · then: </span>
+              {a.then}
+            </>
+          )}
+        </div>
+      )}
+      {!brief && a.said && (
+        <div className="work-said">
+          <span className="muted">{a.over ? 'It ended saying: ' : 'It last said: '}</span>
+          {a.said}
+        </div>
+      )}
+      {stale ? (
+        <div className="work-seen muted">A new turn has just started; the above is of the turn before.</div>
+      ) : (
+        <div className="work-seen" title={a.files.length ? `Changed:\n${a.files.join('\n')}` : undefined}>
+          <span className="muted">{a.reporting ? 'Being asked where the work stands · ' : a.over ? 'Last turn: ' : 'This turn: '}</span>
+          {parts.join(' · ')}
+          {!brief && a.last && recent.length < 2 && (
+            <>
+              <span className="muted"> · {a.over ? 'last' : 'now'}: </span>
+              <code>{a.last}</code>
+            </>
+          )}
+        </div>
+      )}
+      {!brief && !stale && (recent.length > 1 || a.files.length > 0) && (
+        <details className="work-calls" open={!a.over}>
+          <summary className="muted">{a.over ? 'Its last calls' : 'What it is at'}</summary>
+          <ol>
+            {recent.map((l, i) => (
+              <li key={i} className={i === recent.length - 1 && !a.over ? 'now' : ''}>
+                <code>{l}</code>
+              </li>
+            ))}
+          </ol>
+          {a.files.length > 0 && (
+            <div className="muted">
+              Changed: {a.files.slice(0, 8).map((f) => f.split('/').pop()).join(', ')}
+              {a.files.length > 8 ? ` and ${a.files.length - 8} more` : ''}
+            </div>
+          )}
+        </details>
       )}
     </div>
   );
@@ -730,11 +810,13 @@ function Now({ proj, data, tab, tabs, busy, act, open, onNewTab }: { proj: strin
                 {title(w)}
                 {planChip(w)}
                 <span className="grow" />
+                <AskNow tab={its} asked={w.asked} busy={busy} act={act} />
                 <button className="link" onClick={() => hub.showTab(its.id)} title="Show the session">
                   {hub.agentName(its)} · working now
                 </button>
               </div>
-              <Progress p={w.progress} />
+              <Progress p={w.progress} full />
+              <Pace w={w} a={w.activity} />
               <Seen a={w.activity} going />
               <div className="muted work-foot">{[ev?.text, `changed ${ago(w.updated)}`, lastLine(w)].filter(Boolean).join(' · ')}</div>
             </div>
@@ -747,6 +829,11 @@ function Now({ proj, data, tab, tabs, busy, act, open, onNewTab }: { proj: strin
               <button className="link work-open" onClick={() => hub.showTab(t.id)} title="Show the session">
                 {t.title}
               </button>
+              {planOf(t.plan) && (
+                <button className="work-plan" onClick={() => open({ plan: t.plan })}>
+                  {planOf(t.plan)!.title}
+                </button>
+              )}
               {lastOf(t) ? (
                 <span className="muted">
                   given no item now; it last had {title(lastOf(t)!)}
@@ -757,10 +844,12 @@ function Now({ proj, data, tab, tabs, busy, act, open, onNewTab }: { proj: strin
                 </span>
               )}
               <span className="grow" />
+              <AskNow tab={t} busy={busy} act={act} />
               <button className="link" onClick={() => hub.showTab(t.id)} title="Show the session">
                 {hub.agentName(t)} · working now
               </button>
             </div>
+            <Pace a={data.seen?.[t.id]} />
             <Seen a={data.seen?.[t.id]} going />
           </div>
         ))}

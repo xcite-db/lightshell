@@ -765,6 +765,11 @@ export interface WorkItem {
   evidence?: WorkEvidence;
   /** What the agent it was given to is seen doing, while its session is open. */
   activity?: WorkActivity;
+  /** Since when the step it is on has been the one it is on, and since when it has had a problem written down. Of the running server. */
+  stepSince?: number;
+  troubleSince?: number;
+  /** Its agent was asked where the work stands and has not answered yet. */
+  asked?: boolean;
 }
 
 /** What an agent is seen doing in a turn, from the tool calls it reports. Not kept: it is of the running server. */
@@ -778,6 +783,17 @@ export interface WorkActivity {
   last?: string;
   /** The files it changed. */
   files: string[];
+  /** What the user asked for that started the turn, and what came after it while it went on: a line each. */
+  asked?: string;
+  then?: string;
+  /** What the agent last said in the conversation, cut short. */
+  said?: string;
+  /** Its last few calls, oldest first, each in a few words. */
+  recent?: string[];
+  /** When it last changed a file in this turn. */
+  wroteAt?: number;
+  /** A command it has run several times in this turn, and how many of those runs failed. */
+  again?: { what: string; times: number; failed: number };
   /** Calls that failed. */
   failed: number;
   /** The turn is over: this is what it came to. */
@@ -909,6 +925,8 @@ export type WorkAsk =
   | { q: 'scanBrief' }
   /** Gives the item to an agent tab: it is being done from now on, on the branch that tab's checkout is on. */
   | { q: 'give'; item: number; tab: string }
+  /** Has the agent of a tab that is working record now where its item stands, without waiting for the clock. */
+  | { q: 'ask'; tab: string }
   /** Gives an item to an agent tab and sends it there: the one named, or the next to do that the filter lets through. */
   | { q: 'send'; tab: string; item?: number; filter?: WorkFilter }
   /** Has an agent tab work through the items the filter lets through, one after the other, until none is left or it needs the user. */

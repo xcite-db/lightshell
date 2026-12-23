@@ -23,6 +23,7 @@ import { formatProgress } from './work.js';
 
 /** Tools that change the checkout, by the names the agents here give them. */
 const CHANGES = /^(edit|write|multiedit|notebookedit|delete|bash|powershell|shell|apply_patch)$/i;
+const RUNS = /^(bash|powershell|shell)$/i;
 const WRITES_FILE = /^(edit|write|multiedit|notebookedit|delete|apply_patch)$/i;
 
 const str = (x: unknown): string => (typeof x === 'string' ? x : '');
@@ -47,6 +48,25 @@ export class TurnWatch {
   private recordedAt = 0;
   private toldAt = 0;
 
+  /** The user said something to the agent: it starts a turn, or reaches one that is under way. */
+  ask(text: string): void {
+    const now = Date.now();
+    const line = (text.split('\n').find((l) => l.trim()) ?? '').replace(/\s+/g, ' ').trim().slice(0, 240);
+    if (!line) return;
+    if (this.cur) this.cur.then = line;
+    else this.cur = { since: now, at: now, tools: 0, files: [], failed: 0, asked: line };
+  }
+
+  /** The agent said something in the conversation. */
+  say(text: string): void {
+    const said = text.replace(/\s+/g, ' ').trim();
+    if (!said) return;
+    const now = Date.now();
+    const c = (this.cur ??= { since: now, at: now, tools: 0, files: [], failed: 0 });
+    c.said = said.length > 400 ? `${said.slice(0, 399)}…` : said;
+    c.at = now;
+  }
+
   /** Answers the file the call writes when it is the first file the turn writes. */
   tool(name: string, input: unknown): string | undefined {
     const now = Date.now();
@@ -54,9 +74,18 @@ export class TurnWatch {
     c.tools++;
     c.at = now;
     c.last = toolLabel(name, input);
+    c.recent = [...(c.recent ?? []), c.last].slice(-6);
+    // The same command again and again is what being stuck often looks like.
+    if (RUNS.test(name)) {
+      const n = (this.runs.get(c.last) ?? 0) + 1;
+      this.runs.set(c.last, n);
+      this.lastRun = c.last;
+      if (n >= 3 && n >= (c.again?.what === c.last ? 0 : (c.again?.times ?? 0))) c.again = { what: c.last, times: n, failed: this.fails.get(c.last) ?? 0 };
+    } else this.lastRun = '';
     if (CHANGES.test(name)) this.changing++;
     const i = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
     const file = str(i.file_path) || str(i.path) || str(i.notebook_path);
+    if (file && WRITES_FILE.test(name)) c.wroteAt = now;
     if (!file || !WRITES_FILE.test(name) || c.files.includes(file) || c.files.length >= 50) return undefined;
     c.files.push(file);
     return this.wrote++ ? undefined : file;
@@ -69,8 +98,15 @@ export class TurnWatch {
   }
 
   failed(): void {
-    if (this.cur) this.cur.failed++;
+    if (!this.cur) return;
+    this.cur.failed++;
+    if (!this.lastRun) return;
+    this.fails.set(this.lastRun, (this.fails.get(this.lastRun) ?? 0) + 1);
+    if (this.cur.again?.what === this.lastRun) this.cur.again.failed = this.fails.get(this.lastRun)!;
   }
+  private runs = new Map<string, number>();
+  private fails = new Map<string, number>();
+  private lastRun = '';
 
   /** How long the agent has worked since where its item stands was last recorded, in ms. */
   worked(now = Date.now()): number {
@@ -100,6 +136,9 @@ export class TurnWatch {
     const n = this.changing;
     this.changing = 0;
     this.wrote = 0;
+    this.runs.clear();
+    this.fails.clear();
+    this.lastRun = '';
     this.before = this.worked(this.cur?.at);
     this.recordedAt = 0;
     if (this.cur) this.last = { ...this.cur, over: true };
@@ -122,15 +161,22 @@ const recorded = (w: WorkItem): string => (w.progress ? `What is recorded now:\n
 export function holdAsk(w: WorkItem): string {
   return [
     `Before you stop: this turn changed things while item ${w.id} ("${w.title}") of the work queue is yours, and its recorded progress was not updated.`,
-    `Call the progress tool of the work queue for item ${w.id} now: every step with whether it is done, any unexpected problem you are dealing with, and a sentence on where things stand. If the work on the item is finished, mark every step done and say so there. ${recorded(w)}`,
+    `Call the progress tool of the work queue for item ${w.id} now. ${WHAT_TO_SAY} If the work on the item is finished, mark every step done and say so there. ${recorded(w)}`,
     'Then stop. This is bookkeeping the user sees elsewhere: say nothing about it in your answer.',
   ].join('\n');
 }
 
 /** For an agent that can be told something in the middle of a turn. */
-export function tellAsk(w: WorkItem, minutes: number): string {
-  return `A note from the development environment, not from the user: you have been at item ${w.id} ("${w.title}") of the work queue for ${minutes} minute${minutes === 1 ? '' : 's'} since its progress was last recorded, and the user may be wondering how it goes. At a point that suits you, call the progress tool of the work queue once for item ${w.id} (every step with whether it is done, any unexpected problem, a sentence on where things stand), then carry on. Do not mention this in your answer.`;
+export function tellAsk(w: WorkItem, minutes: number, now = false): string {
+  const why = now
+    ? `the user is looking at item ${w.id} ("${w.title}") of the work queue and wants to know how it is going`
+    : `you have been at item ${w.id} ("${w.title}") of the work queue for ${minutes} minute${minutes === 1 ? '' : 's'} since its progress was last recorded, and the user may be wondering how it goes`;
+  return `A note from the development environment, not from the user: ${why}. ${now ? 'Now' : 'At a point that suits you'}, call the progress tool of the work queue once for item ${w.id}, then carry on. ${WHAT_TO_SAY} Do not mention this in your answer.`;
 }
+
+/** What a record of progress is to answer: what someone asking "how are you doing?" wants to know. */
+export const WHAT_TO_SAY =
+  'Give the steps as the parts and milestones the work really has, each with whether it is done, breaking a long one into its parts so that the one you are on shows. As a problem, give anything that is holding the work up, such as a bug you have been chasing: what it is, what you tried, and what you will try next. In where things stand, say what you are doing right now and, if it is taking long, why.';
 
 /** How long into the work on an item with nothing recorded its agent is told to record the steps. */
 export const START_AFTER = 30_000;

@@ -95,9 +95,9 @@ export function workTools(work: WorkApi) {
         'Record where the work on an item stands, replacing what was recorded before: every step with whether it is done, and what unexpectedly stands in the way. Call it once the steps are known, when a problem turns up or is solved, when a large part is finished, and when you are told it is due; not after every small step.',
         {
           item: z.number().int().describe("The item's number."),
-          steps: z.array(z.object({ text: z.string().describe('The step, in a few words.'), done: z.boolean() })).describe('All the steps in order, done and not done.'),
-          problems: z.array(z.string()).optional().describe('Unexpected problems being dealt with now; leave out the solved ones.'),
-          standing: z.string().optional().describe('One or two sentences on the state of things, when the steps do not say it.'),
+          steps: z.array(z.object({ text: z.string().describe('The step, in a few words.'), done: z.boolean() })).describe('All the steps in order, done and not done: the parts and milestones the work really has. A long step is broken into its parts, so that the one being worked on shows.'),
+          problems: z.array(z.string()).optional().describe('What is holding the work up now, such as a bug being chased: what it is, what was tried, what is tried next. Leave out the solved ones.'),
+          standing: z.string().optional().describe('One or two sentences: what is being done right now and, if it is taking long, why.'),
         },
         async ({ item, steps, problems, standing }) => {
           try {

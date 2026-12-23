@@ -226,6 +226,8 @@ export interface Viewer {
 const newId = () => randomBytes(5).toString('hex');
 
 /** A turn that a restart cut off is taken up again by itself when the server is back within this long. */
+/** A turn with this many tool calls is work, whether or not it has changed a file. */
+const LONG_TURN_CALLS = 12;
 const CARRY_ON_WITHIN_MS = 15 * 60_000;
 const CARRY_ON =
   '(From lightshell, not typed by the user.) The lightshell server was restarted while you were working, which cut your turn off. ' +
@@ -1416,6 +1418,7 @@ export class Manager {
             items: (await Promise.all((await listWork(root)).map((w) => this.withEvidence(proj, root, w)))).map((w) => {
               const k = w.tab && w.status !== 'done' ? key(proj, w.tab) : '';
               const seen = k ? this.watches.get(k)?.view() : undefined;
+              w = { ...w, ...this.timing(proj, w), ...(k && this.askNow.has(k) ? { asked: true } : {}) };
               return this.asides.has(k) ? { ...w, activity: { since: Date.now(), at: Date.now(), tools: 0, files: [], failed: 0, ...seen, reporting: true } } : seen ? { ...w, activity: seen } : w;
             }),
             plans: await listPlans(root),
@@ -1447,6 +1450,15 @@ export class Manager {
         }
         case 'give':
           return await changed(await this.giveItem(proj, Number(ask.item), String(ask.tab)));
+        case 'ask': {
+          const k = key(proj, String(ask.tab));
+          if (!this.agents.get(k)?.busy) throw new Error('That session is not working now. Ask it in its tab.');
+          if (!this.kindOf(this.tab(proj, String(ask.tab))).reports) throw new Error('This agent can only be asked when its turn is over.');
+          if (!(await listWork(root)).some((w) => w.tab === ask.tab && w.status === 'doing')) await this.itemFromAsked(proj, String(ask.tab));
+          this.askNow.add(k);
+          this.workChanged(proj);
+          return answer({});
+        }
         case 'send':
           return await changed(await this.sendItem(proj, String(ask.tab), ask.item === undefined ? undefined : Number(ask.item), ask.filter));
         case 'run': {
@@ -1592,6 +1604,26 @@ export class Manager {
     return item;
   }
 
+  /** Tabs whose agent is to record where its item stands at its next step, whatever the clock says. */
+  private askNow = new Set<string>();
+  private stepAt = new Map<string, { step: string; since: number; trouble: number }>();
+
+  /** Since when an item has been on the step it is on, and has had a problem written down: kept as its progress is seen to change. */
+  private timing(proj: string, w: WorkItem): { stepSince?: number; troubleSince?: number } {
+    const id = `${proj}#${w.id}`;
+    if (w.status !== 'doing' || !w.progress) {
+      this.stepAt.delete(id);
+      return {};
+    }
+    const step = w.progress.steps.find((x) => !x.done)?.text ?? '';
+    const had = this.stepAt.get(id);
+    // First seen by this server: the file's own time is the best there is.
+    const now = had ? Date.now() : w.updated;
+    const at = { step, since: had && had.step === step ? had.since : now, trouble: w.progress.problems.length ? had?.trouble || now : 0 };
+    this.stepAt.set(id, at);
+    return { stepSince: step ? at.since : undefined, troubleSince: at.trouble || undefined };
+  }
+
   /** What the user last asked for in each agent tab. */
   private lastAsked = new Map<string, string>();
   /** Tabs for which that is being found out; the end of their turn waits for it, so it is said of the right item. */
@@ -1609,10 +1641,20 @@ export class Manager {
     const inside = (dir: string | undefined) => !!dir && (path === dir || path.startsWith(dir + sep));
     // The queue's own files, and files outside the project (a plan being drafted), are not the project's work.
     if (!t || path.includes(`${sep}.lightshell${sep}`) || !(inside(root) || inside(t.tree) || inside(t.cwd))) return void this.watches.get(k)?.notWork();
+    void this.itemFromAsked(proj, tab);
+  }
+
+  /** Makes an item of what the user asked for in a tab that has none being done, and gives it to that tab. */
+  private itemFromAsked(proj: string, tab: string): Promise<void> {
+    const k = key(proj, tab);
     const asked = this.lastAsked.get(k);
-    if (!asked || this.itemizing.has(k) || this.asides.has(k)) return;
+    const going = this.itemizing.get(k);
+    if (going) return going;
+    if (!asked || this.asides.has(k)) return Promise.resolve();
     const doing = (async () => {
       try {
+        const root = this.project(proj).root;
+        const t = this.tab(proj, tab);
         if ((await listWork(root)).some((w) => w.tab === tab && w.status === 'doing')) return;
         const line = asked.split('\n').find((l) => l.trim())?.replace(/\s+/g, ' ').trim() ?? '';
         const made = await addWork(root, { title: line.length > 90 ? `${line.slice(0, 89)}…` : line, body: asked, plan: t.plan, note: `Made from what was asked in the tab “${t.title}”.` });
@@ -1626,6 +1668,7 @@ export class Manager {
       }
     })();
     this.itemizing.set(k, doing);
+    return doing;
   }
 
   /** The first item to do that a filter lets through, leaving some out. */
@@ -1809,19 +1852,20 @@ export class Manager {
    * for a while since the last record. `telling`: asked in the middle of a turn, which is answered
    * yes only once in a while.
    */
-  private async owed(proj: string, tab: string, telling = false): Promise<{ item: WorkItem; minutes: number; starting: boolean } | undefined> {
+  private async owed(proj: string, tab: string, telling = false): Promise<{ item: WorkItem; minutes: number; starting: boolean; now?: boolean } | undefined> {
     const k = key(proj, tab);
     const watch = this.watches.get(k);
     const now = Date.now();
     // Asked after every tool call: nothing is read while it cannot be due, nor again right after a no.
-    if (!watch || (telling && (watch.worked() < START_AFTER || now < (this.owedNot.get(k) ?? 0)))) return undefined;
+    const wanted = telling && this.askNow.has(k);
+    if (!watch || (telling && !wanted && (watch.worked() < START_AFTER || now < (this.owedNot.get(k) ?? 0)))) return undefined;
     const no = () => {
       if (telling) this.owedNot.set(k, now + 10_000);
       return undefined;
     };
     const root = this.project(proj).root;
     const settings = await readSettings(root);
-    if (!settings.report) return no();
+    if (!settings.report && !wanted) return no();
     const after = settings.reportAfter * 60_000;
     // The one being done, before one that waits to be looked at.
     const mine = (await listWork(root)).filter((w) => w.tab === tab && (w.status === 'doing' || w.status === 'review'));
@@ -1835,6 +1879,11 @@ export class Manager {
     }
     const steps = item.progress?.steps ?? [];
     const starting = !steps.length && !item.progress?.standing;
+    if (wanted) {
+      this.askNow.delete(k);
+      watch.tell(0, now);
+      return { item, minutes: Math.round(watch.worked() / 60_000), starting: false, now: true };
+    }
     if (telling) {
       if (!(starting ? watch.tell(Math.min(START_AFTER, after), now, after) : watch.tell(after, now))) return no();
     } else if (watch.recordedNow || !(starting || steps.some((s) => !s.done) || watch.worked() >= after)) return undefined;
@@ -1846,7 +1895,7 @@ export class Manager {
   private async owedNow(proj: string, tab: string, when: 'during' | 'end'): Promise<string | undefined> {
     if (when === 'during') {
       const due = await this.owed(proj, tab, true);
-      return due ? (due.starting ? startAsk(due.item) : tellAsk(due.item, due.minutes)) : undefined;
+      return due ? (due.starting ? startAsk(due.item) : tellAsk(due.item, due.minutes, due.now)) : undefined;
     }
     if (!this.watches.get(key(proj, tab))?.changing) return undefined;
     const due = await this.owed(proj, tab);
@@ -1903,6 +1952,7 @@ export class Manager {
     } catch {
       this.asides.delete(k); // the project or the tab is gone
     }
+    this.askNow.delete(k);
     await this.runTurnEnded(proj, tab).catch(() => undefined);
     this.drain(proj, tab);
   }
@@ -2381,6 +2431,7 @@ export class Manager {
 
   /** Puts what the user said in the conversation. */
   private said(proj: string, tab: string, text: string, images: ImageData[]): void {
+    this.watchOf(key(proj, tab)).ask(text);
     // What the user last asked for here, should it turn out to be work nobody put in the queue.
     if (text.trim() && !text.startsWith('/') && !text.startsWith('(From lightshell') && !/^Please (work on item|carry on with the plan)/.test(text)) this.lastAsked.set(key(proj, tab), text);
     const e = this.addEvent(proj, tab, {
@@ -2605,6 +2656,8 @@ export class Manager {
         if (body.k === 'tool') {
           const wrote = this.watchOf(k).tool(body.name, body.input);
           if (wrote) this.wroteFirst(proj, tab, wrote);
+          // Long at something without changing a file (looking for a bug, say) is work too: it gets its item.
+          else if (this.watches.get(k)?.view()?.tools === LONG_TURN_CALLS) void this.itemFromAsked(proj, tab);
           this.activityTick(proj);
           if (tools.has(body.id)) return; // already created from its approval request
           const e = this.addEvent(proj, tab, body);
@@ -2614,6 +2667,8 @@ export class Manager {
         if (body.k === 'text' && !body.parent) {
           this.live.delete(k);
           this.lastSaid.set(k, body.text);
+          this.watchOf(k).say(body.text);
+          this.activityTick(proj);
         }
         const e = this.addEvent(proj, tab, body);
         if (e && body.k === 'result') {

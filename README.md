@@ -523,8 +523,19 @@ plans it belongs to, for you and for the agents. It has three views: **Now**,
   in a strip at its top: the plan, the item, the bar and the current step.
 - **Seen, not only said.** Every agent reports its tool calls to lightshell,
   so an item being worked on also shows what its session is seen doing in the
-  turn: how many calls, which files it changed, what failed, what it is at now.
+  turn: what it was asked, what it last said in the conversation, its last few
+  calls, how many there were, which files it changed and what failed.
   This costs nothing and needs nothing from the agent.
+- **Moving or stuck?** A card of work under way answers what "how are you
+  doing?" asks. Its steps are the parts and milestones of the work, with the
+  one it is on marked; a problem line says what is holding it up, what was
+  tried and what is tried next. Beside what the agent wrote, lightshell shows
+  what it measured itself: how long the work has been on the same step, how
+  long a problem has been open, a command run again and again in the turn
+  (and how often it failed), and how long no file has changed. *Ask how it
+  is going* has a working Claude record all of that now, at its next step,
+  without stopping. A long turn that changes no file (a hunt for a bug)
+  gets its item after a dozen tool calls.
 - **Asked when it says nothing.** An agent is asked to record where its item
   stands at three moments: when it begins (half a minute into the work, with
   nothing recorded yet), when a turn that changed things ends with steps still

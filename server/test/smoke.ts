@@ -1747,6 +1747,7 @@ async function main(): Promise<void> {
     over = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === tab && m.event.k === 'result');
     c.send({ type: 'claudeSend', proj, tab, text: 'just talk some more' });
     await over;
+    check('an agent that is not working cannot be asked how it is going', !(await work({ q: 'ask', tab })).ok);
     check('a message that changes nothing makes no item', (await work({ q: 'list' })).items?.length === wanted.items?.length);
     if (fresh) await work({ q: 'remove', item: fresh.id });
     const gone = await work({ q: 'remove', item: 2 });
