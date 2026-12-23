@@ -22,9 +22,10 @@
 // The queue is the project's, not a branch's: it is always read from the project's own folder,
 // also for work that goes on in a worktree.
 
+import { readFileSync } from 'node:fs';
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { WorkItem, WorkPlan, WorkProgress, WorkSettings, WorkStatus } from './protocol.js';
+import type { WorkFilter, WorkItem, WorkPriority, WorkPlan, WorkProgress, WorkSettings, WorkStatus } from './protocol.js';
 
 export const WORK_DIR = join('.lightshell', 'work');
 export const PLAN_DIR = join('.lightshell', 'plans');
@@ -35,7 +36,7 @@ const BODY_CHARS = 100_000;
 const LOG_HEADING = '## Log';
 const PROGRESS_HEADING = '## Progress';
 /** The heading's lines lightshell reads; any other line is carried along untouched. */
-const KNOWN = new Set(['title', 'status', 'tags', 'created', 'updated', 'rank', 'issue', 'plan', 'tab', 'branch', 'base', 'mirrored']);
+const KNOWN = new Set(['title', 'status', 'tags', 'created', 'updated', 'rank', 'priority', 'issue', 'plan', 'tab', 'branch', 'base', 'mirrored']);
 
 /** An item as it is in its file, with the heading lines that are not lightshell's. */
 interface Stored extends WorkItem {
@@ -48,6 +49,7 @@ export interface WorkPatch {
   tags?: string[];
   status?: WorkStatus;
   rank?: number;
+  priority?: WorkPriority;
   issue?: number | null;
   plan?: string | null;
   tab?: string | null;
@@ -65,16 +67,44 @@ export interface WorkPatch {
 export interface WorkApi {
   list(): Promise<WorkItem[]>;
   plans(): Promise<WorkPlan[]>;
-  add(item: { title: string; body?: string; tags?: string[]; plan?: string }): Promise<WorkItem>;
+  add(item: { title: string; body?: string; tags?: string[]; plan?: string; priority?: string }): Promise<WorkItem>;
+  /** Writes a plan down: a new one, or with `name` another text, title or status for one that is there. */
+  plan?(from: { name?: string; title?: string; body?: string; status?: string }): Promise<WorkPlan>;
+  /** A plan the user approved in the conversation: it is kept as a plan of the project. Answers what the agent is to do about it. */
+  planned?(text: string): Promise<string | undefined>;
+  /** The project has no queue and no plans yet. */
+  empty?: boolean;
+  /** What to do with something broken that is not the item. */
+  found?: 'queue' | 'fix';
+  /** Makes an item this session's to work on, the one named or the next to do; answers what it needs to know to start. Undefined for a session with no tab. */
+  take?(item?: number): Promise<string>;
   /** Adds a line to an item's log. */
   note(id: number, text: string): Promise<WorkItem>;
   /** Says where the work on an item stands: its steps, and what stands in the way. */
   progress(id: number, progress: WorkProgress): Promise<WorkItem>;
   /** What a session needs to know to carry on with a plan or an item, as text. */
   brief(what: { plan?: string; item?: number }): Promise<string>;
+  /**
+   * For an agent that can be told something in the middle of a turn ('during', asked after each
+   * tool call, so it answers at once) and held at the end of one ('end'): what it is to do then
+   * (record where its item stands), or undefined when it owes nothing.
+   */
+  owed?(when: 'during' | 'end'): Promise<string | undefined>;
 }
 
 const oneLine = (s: unknown): string => String(s ?? '').replace(/\s+/g, ' ').trim();
+
+/** A priority as it is kept: nothing for the ordinary. */
+export function cleanPriority(p: unknown): WorkPriority | undefined {
+  const s = String(p ?? '').trim().toLowerCase();
+  return s === 'high' || s === 'low' ? s : undefined;
+}
+const weight = (w: { priority?: WorkPriority }): number => (w.priority === 'high' ? 0 : w.priority === 'low' ? 2 : 1);
+
+/** Whether an item is one of those a filter means. */
+export function matches(w: WorkItem, f: WorkFilter | undefined): boolean {
+  return (!f?.tag || w.tags.includes(f.tag.toLowerCase())) && (!f?.plan || w.plan === f.plan) && (!f?.priority || (w.priority ?? 'normal') === f.priority);
+}
 
 export function cleanTags(tags: unknown): string[] {
   const list = Array.isArray(tags) ? tags : String(tags ?? '').split(',');
@@ -155,6 +185,7 @@ export function parseWork(text: string, id: number, file: string, modified: numb
     created: time(head.get('created')),
     updated: time(head.get('updated') ?? head.get('created')),
     rank: head.get('rank') && Number.isFinite(rank) ? rank : id,
+    priority: cleanPriority(head.get('priority')),
     issue: Number.isInteger(issue) && issue > 0 ? issue : undefined,
     plan: head.get('plan') || undefined,
     tab: head.get('tab') || undefined,
@@ -207,6 +238,7 @@ export function formatWork(w: Stored): string {
     ['created', new Date(w.created).toISOString()],
     ['updated', new Date(w.updated).toISOString()],
     ['rank', w.rank === w.id ? undefined : w.rank],
+    ['priority', w.priority],
     ['issue', w.issue],
     ['plan', w.plan],
     ['tab', w.tab],
@@ -269,14 +301,14 @@ const plain = ({ extra: _extra, ...item }: Stored): WorkItem => item;
 export async function listWork(root: string): Promise<WorkItem[]> {
   const items = (await Promise.all((await names(root)).map((n) => read(root, n)))).filter((x): x is Stored => !!x);
   // A number used twice (two branches each added one) shows both; the file name tells them apart.
-  return items.sort((a, b) => a.rank - b.rank || a.id - b.id || a.file.localeCompare(b.file)).map(plain);
+  return items.sort((a, b) => weight(a) - weight(b) || a.rank - b.rank || a.id - b.id || a.file.localeCompare(b.file)).map(plain);
 }
 
 export async function getWork(root: string, id: number): Promise<WorkItem> {
   return plain((await find(root, id)).item);
 }
 
-export function addWork(root: string, from: { title: string; body?: string; tags?: unknown; issue?: number; plan?: string; note?: string; status?: WorkStatus }): Promise<WorkItem> {
+export function addWork(root: string, from: { title: string; body?: string; tags?: unknown; issue?: number; plan?: string; note?: string; status?: WorkStatus; priority?: unknown }): Promise<WorkItem> {
   return inTurn(root, async () => {
     const title = oneLine(from.title).slice(0, TITLE_CHARS);
     if (!title) throw new Error('An item needs a title.');
@@ -292,6 +324,7 @@ export function addWork(root: string, from: { title: string; body?: string; tags
       created: now,
       updated: now,
       rank: id,
+      priority: cleanPriority(from.priority),
       issue: Number.isInteger(from.issue) && from.issue! > 0 ? from.issue : undefined,
       plan: oneLine(from.plan) || undefined,
       file: join(WORK_DIR, fileName(id, title)).replace(/\\/g, '/'),
@@ -317,6 +350,7 @@ export function updateWork(root: string, id: number, patch: WorkPatch): Promise<
       item.status = patch.status;
     }
     if (patch.rank !== undefined && Number.isFinite(Number(patch.rank))) item.rank = Number(patch.rank);
+    if (patch.priority !== undefined) item.priority = cleanPriority(patch.priority);
     if (patch.issue !== undefined) item.issue = patch.issue && Number.isInteger(patch.issue) && patch.issue > 0 ? patch.issue : undefined;
     if (patch.progress !== undefined) item.progress = patch.progress ? cleanProgress(patch.progress) : undefined;
     for (const k of ['plan', 'tab', 'branch', 'base', 'mirrored'] as const) {
@@ -491,17 +525,35 @@ export function removePlan(root: string, id: string): Promise<void> {
 
 // ---------- Settings ----------
 
+/** Minutes of work after which an agent is asked where its item stands, unless the project says otherwise. */
+export const REPORT_AFTER = 5;
+
 /** What the project has set for its work: kept in the project too, so everyone who works on it has the same. */
 export async function readSettings(root: string): Promise<WorkSettings> {
   try {
-    const raw = JSON.parse(await readFile(join(root, SETTINGS_FILE), 'utf8')) as { test?: unknown; github?: { mirror?: unknown } };
-    return { test: typeof raw.test === 'string' && raw.test.trim() ? raw.test.trim().slice(0, 500) : undefined, mirror: raw.github?.mirror === true };
+    const raw = JSON.parse(await readFile(join(root, SETTINGS_FILE), 'utf8')) as { test?: unknown; report?: unknown; reportAfter?: unknown; found?: unknown; github?: { mirror?: unknown } };
+    return { found: raw.found === 'fix' ? 'fix' : 'queue', test: typeof raw.test === 'string' && raw.test.trim() ? raw.test.trim().slice(0, 500) : undefined, mirror: raw.github?.mirror === true, report: raw.report !== false, reportAfter: typeof raw.reportAfter === 'number' && raw.reportAfter >= 0 ? Math.min(raw.reportAfter, 600) : REPORT_AFTER };
   } catch {
-    return { mirror: false };
+    return { mirror: false, report: true, reportAfter: REPORT_AFTER, found: 'queue' };
   }
 }
 
-export function writeSettings(root: string, patch: { test?: string | null; mirror?: boolean }): Promise<WorkSettings> {
+/** The same setting read at once, for a session that is being started. */
+export function foundPolicy(root: string): 'queue' | 'fix' {
+  try {
+    return (JSON.parse(readFileSync(join(root, SETTINGS_FILE), 'utf8')) as { found?: unknown }).found === 'fix' ? 'fix' : 'queue';
+  } catch {
+    return 'queue';
+  }
+}
+
+/** What an agent is told to do with something broken that is not its item. */
+export const foundWords = (found: 'queue' | 'fix'): string =>
+  found === 'fix'
+    ? 'When you come across something broken that is not what you were asked to do (a test that fails for a reason other than your change, a bug you notice): fix it right away when the fix is small and safe, but as work of its own that the user can see: first add it to the work queue as a new item (tag it "bug") and take that item, so it shows as being done; fix it and record its progress with every step done; then go back to what you were at. When it is large, risky, or a decision that is the user\'s, only add the item (with high priority when it stands in the way), do not take it, and carry on. A failure your own change caused is part of your work: fix it.'
+    : 'When you come across something broken that is not what you were asked to do (a test that fails for a reason other than your change, a bug you notice): do not fix it now. Add it to the work queue as a new item saying what fails and how to see it (tag it "bug", with high priority when it stands in the way), mention it in your answer, and carry on. A failure your own change caused is part of your work: fix it.';
+
+export function writeSettings(root: string, patch: { test?: string | null; mirror?: boolean; report?: boolean; reportAfter?: number; found?: 'queue' | 'fix' }): Promise<WorkSettings> {
   return inTurn(root, async () => {
     const file = join(root, SETTINGS_FILE);
     let raw: Record<string, unknown> = {};
@@ -514,6 +566,18 @@ export function writeSettings(root: string, patch: { test?: string | null; mirro
     if (patch.test !== undefined) {
       if (patch.test?.trim()) raw.test = patch.test.trim().slice(0, 500);
       else delete raw.test;
+    }
+    if (patch.found !== undefined) {
+      if (patch.found === 'fix') raw.found = 'fix';
+      else delete raw.found;
+    }
+    if (patch.report !== undefined) {
+      if (patch.report) delete raw.report;
+      else raw.report = false;
+    }
+    if (patch.reportAfter !== undefined && Number.isFinite(patch.reportAfter) && patch.reportAfter >= 0) {
+      if (patch.reportAfter === REPORT_AFTER) delete raw.reportAfter;
+      else raw.reportAfter = Math.min(patch.reportAfter, 600);
     }
     if (patch.mirror !== undefined) raw.github = { ...((raw.github as object) ?? {}), mirror: patch.mirror };
     await mkdir(join(root, '.lightshell'), { recursive: true });
@@ -536,16 +600,17 @@ function itemBrief(w: WorkItem, full: boolean): string[] {
 }
 
 /** How an agent is asked to keep the lasting record, in the same words for every agent. */
-export const KEEPING = (file: string): string =>
+export const KEEPING = (file: string, found: 'queue' | 'fix' = 'queue'): string =>
   [
     `Keep the record of this work up to date as you go, so that it can be carried on in a new session that remembers nothing of this one. It is the file ${file} in the project's main folder: under "## Progress", a task list of the steps ("- [x] done", "- [ ] still to do") and a line "- Problem: ..." for anything unexpected that stands in the way.`,
-    'Write the steps before you start, and update them when a step is finished or a problem turns up. If you have tools for the work queue, use its progress tool for this instead of editing the file.',
-    'Keep to what the item asks. When you come across other work that needs doing, do not do it now: add it to the work queue as a new item.',
+    'Write the steps once you know them. After that, update the record only when something that matters changes (a problem turns up or is solved, the steps themselves change, a large part is finished) and before you end a long stretch of work: not after every small step. If you have tools for the work queue, use its progress tool for this instead of editing the file.',
+    `Keep to what the item asks. When you come across other work that needs doing, do not do it now: add it to the work queue as a new item. ${foundWords(found)} Leave the plan and the other items as they are unless you are asked to plan.`,
   ].join('\n');
 
 /** What a session needs to carry on with a plan, or with one item: the lasting record, written out. */
 export async function workBrief(root: string, what: { plan?: string; item?: number }): Promise<string> {
   const items = await listWork(root);
+  const { found } = await readSettings(root);
   if (what.item !== undefined) {
     const w = items.find((x) => x.id === what.item);
     if (!w) throw new Error(`There is no item ${what.item} in the work queue.`);
@@ -558,7 +623,7 @@ export async function workBrief(root: string, what: { plan?: string; item?: numb
       ...(w.log.length ? ['What happened so far:', ...w.log.slice(-8).map((l) => `- ${l}`), ''] : []),
       ...(w.issue ? [`It is for GitHub issue #${w.issue}.`] : []),
       ...(plan ? [`It belongs to the plan "${plan.title}" (${plan.file}); read that first.`] : []),
-      KEEPING(w.file),
+      KEEPING(w.file, found),
     ].join('\n');
   }
   const plan = (await listPlans(root)).find((p) => p.id === what.plan);
@@ -575,6 +640,6 @@ export async function workBrief(root: string, what: { plan?: string; item?: numb
     ...(of('review').length ? ['', 'Waiting to be looked at by the user (do not redo these):', ...of('review').flatMap((w) => itemBrief(w, false))] : []),
     ...(of('todo').length ? ['', 'Still to do, in this order:', ...of('todo').flatMap((w, i) => itemBrief(w, i === 0 && !of('doing').length))] : []),
     '',
-    next ? `Carry on with item ${next.id}. ${KEEPING(next.file)}` : 'Every item of the plan is done or waiting to be looked at. Say what you think the plan still needs, and add it to the work queue as items of this plan.',
+    next ? `Carry on with item ${next.id}. ${KEEPING(next.file, found)}` : 'Every item of the plan is done or waiting to be looked at. Say what you think the plan still needs, and add it to the work queue as items of this plan.',
   ].join('\n');
 }

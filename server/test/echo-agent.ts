@@ -28,7 +28,15 @@ class EchoSession implements AgentSession {
   send(text: string): void {
     this.busy = true;
     const began = Date.now();
-    const reply = `${this.opts.resume ? 'again' : 'echo'} (${this.opts.mode}): ${text}`;
+    // Asked where the work stands (see server/src/workwatch.ts), it answers in the lines asked for.
+    const reply = text.startsWith('PROGRESS REPORT')
+      ? 'STANDING: Echo wrote what it was told to.\nDONE: Write the file\nTODO: Have it looked at\nPROBLEM: Nothing reads the file yet'
+      : // Sent an item while working through the queue, it says how that went, as asked.
+        text.includes('working through the queue unattended')
+        ? /stuck/.test(text.split('\n')[0])
+          ? 'ITEM BLOCKED: echo is stuck'
+          : 'Did it.\nITEM DONE'
+        : `${this.opts.resume ? 'again' : 'echo'} (${this.opts.mode}): ${text}`;
     this.cb.delta(reply.slice(0, 4));
     // "slow …" leaves time to be interrupted.
     this.timer = setTimeout(() => this.work(text, reply, began), text.startsWith('slow') ? 60_000 : 300);

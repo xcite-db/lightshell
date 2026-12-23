@@ -703,6 +703,34 @@ export interface WorkEvidence {
  * One thing to do in a project. Each is a file in the project's folder, .lightshell/work/N-words.md,
  * which people and agents can read and edit as text and keep in git; this is that file, read.
  */
+export type WorkPriority = 'high' | 'normal' | 'low';
+
+/** Which items of the queue are meant: every one that is to do, or only those with this tag, plan or priority. */
+export interface WorkFilter {
+  tag?: string;
+  plan?: string;
+  priority?: WorkPriority;
+}
+
+/** The queue being worked through by an agent tab, one item after the other, without anyone sending them. */
+export interface WorkRun {
+  tab: string;
+  filter: WorkFilter;
+  /** The agent is told to commit each item's work when it is finished. */
+  commit: boolean;
+  /** The item it is at, and those it went through. */
+  item?: number;
+  done: number[];
+  /** `paused`: it waits for the user, `why` says for what. `ended`: over, kept to say how it went. */
+  state: 'going' | 'paused' | 'ended';
+  why?: string;
+  /** It ends when the item under way is over. */
+  last?: boolean;
+  started: number;
+  /** How many items that match are still to do. Not kept: counted when asked. */
+  left?: number;
+}
+
 export interface WorkItem {
   id: number;
   title: string;
@@ -715,8 +743,10 @@ export interface WorkItem {
   log: string[];
   created: number;
   updated: number;
-  /** Its place in the queue: lower comes first. */
+  /** Its place in the queue: lower comes first, among items of the same priority. */
   rank: number;
+  /** How pressing it is; left out for the ordinary. Items of a higher priority come first in the queue. */
+  priority?: WorkPriority;
   /** The GitHub issue it is for. */
   issue?: number;
   /** A planning document it belongs to, as a path in the project. */
@@ -733,6 +763,27 @@ export interface WorkItem {
   /** What was last sent to GitHub for it, for the mirror to tell which side changed. */
   mirrored?: string;
   evidence?: WorkEvidence;
+  /** What the agent it was given to is seen doing, while its session is open. */
+  activity?: WorkActivity;
+}
+
+/** What an agent is seen doing in a turn, from the tool calls it reports. Not kept: it is of the running server. */
+export interface WorkActivity {
+  /** When the turn's first call was made, and its last. */
+  since: number;
+  at: number;
+  /** How many calls so far. */
+  tools: number;
+  /** The last call, in a few words. */
+  last?: string;
+  /** The files it changed. */
+  files: string[];
+  /** Calls that failed. */
+  failed: number;
+  /** The turn is over: this is what it came to. */
+  over?: boolean;
+  /** It is being asked where the work stands. */
+  reporting?: boolean;
 }
 
 /**
@@ -773,6 +824,40 @@ export interface WorkSettings {
   test?: string;
   /** Items and plans are kept as GitHub issues too. */
   mirror: boolean;
+  /** An agent that has worked on its item for a while without recording where it stands is asked. */
+  report: boolean;
+  /** How long that while is, in minutes of work. */
+  reportAfter: number;
+  /**
+   * What an agent does with something broken it comes across that is not its item (a test that
+   * fails for another reason, a bug it notices): `queue` adds it to the queue and carries on,
+   * `fix` fixes it right away when that is small and adds it otherwise.
+   */
+  found: 'queue' | 'fix';
+}
+
+/** A document of the project that holds tasks or calls itself a plan. */
+export interface WorkScanDoc {
+  file: string;
+  title: string;
+  /** Its tasks that are not ticked, and those that are. */
+  open: number;
+  done: number;
+  /** Open tasks that are not in the queue yet. */
+  fresh: number;
+  /** The plan it was brought in as, if it was. */
+  plan?: string;
+  /** The first few open tasks. */
+  some: string[];
+}
+
+/** What a look through the project found that could be in the queue. */
+export interface WorkScan {
+  docs: WorkScanDoc[];
+  /** The files with most TODO and FIXME comments, how many there are in all, and in how many files. */
+  todoFiles: { file: string; count: number }[];
+  todoTotal: number;
+  todoIn: number;
 }
 
 /** The tests of one checkout: whether they run now, and how the last run went. */
@@ -799,9 +884,9 @@ export interface WorkTest {
 
 export type WorkAsk =
   | { q: 'list' }
-  | { q: 'add'; title: string; body?: string; tags?: string[]; issue?: number; plan?: string }
+  | { q: 'add'; title: string; body?: string; tags?: string[]; issue?: number; plan?: string; priority?: WorkPriority }
   /** `null` takes a value away. `note` adds a line to the item's log. */
-  | { q: 'update'; item: number; title?: string; body?: string; tags?: string[]; status?: WorkStatus; rank?: number; issue?: number | null; plan?: string | null; progress?: WorkProgress | null; note?: string }
+  | { q: 'update'; item: number; title?: string; body?: string; tags?: string[]; status?: WorkStatus; rank?: number; priority?: WorkPriority; issue?: number | null; plan?: string | null; progress?: WorkProgress | null; note?: string }
   | { q: 'planAdd'; title: string; body?: string }
   | { q: 'planUpdate'; plan: string; title?: string; body?: string; status?: WorkPlan['status'] }
   /** Its items stay, belonging to no plan. */
@@ -810,14 +895,26 @@ export type WorkAsk =
   | { q: 'attach'; tab: string; plan: string | null }
   /** What a new session is told to carry on with a plan or an item; answered in `text`. */
   | { q: 'brief'; plan?: string; item?: number }
-  | { q: 'settings'; test?: string | null; mirror?: boolean }
+  | { q: 'settings'; test?: string | null; mirror?: boolean; report?: boolean; reportAfter?: number; found?: 'queue' | 'fix' }
   /** Runs the project's tests: in the checkout of a tab, or in the project's folder. */
   | { q: 'test'; tab?: string }
   | { q: 'testStop'; tab?: string }
   /** Brings the GitHub issues and the queue in line now; `text` says what was done. */
   | { q: 'mirror' }
+  /** Looks through the project for what could be in the queue; writes nothing. */
+  | { q: 'scan' }
+  /** Brings one document the scan found in, as a plan with its open tasks as items. */
+  | { q: 'scanTake'; file: string }
+  /** The request to an agent for the part of the scan that takes reading and judgement. */
+  | { q: 'scanBrief' }
   /** Gives the item to an agent tab: it is being done from now on, on the branch that tab's checkout is on. */
   | { q: 'give'; item: number; tab: string }
+  /** Gives an item to an agent tab and sends it there: the one named, or the next to do that the filter lets through. */
+  | { q: 'send'; tab: string; item?: number; filter?: WorkFilter }
+  /** Has an agent tab work through the items the filter lets through, one after the other, until none is left or it needs the user. */
+  | { q: 'run'; tab: string; filter?: WorkFilter; commit?: boolean }
+  /** `go` carries a paused run on with the next item, `last` ends it after the item under way, `end` ends it now (the agent is not stopped). */
+  | { q: 'runSet'; how: 'go' | 'last' | 'end' }
   | { q: 'remove'; item: number };
 
 export type ClientMsg =
@@ -1019,6 +1116,11 @@ export type ServerMsg =
       mirror?: { at: number; error?: string };
       text?: string;
       folder?: string;
+      /** The queue being worked through by an agent, or how that last went. */
+      run?: WorkRun;
+      /** What each agent tab of the project is seen doing in its turn, or was in its last, by tab; also of tabs with no item. */
+      seen?: Record<string, WorkActivity>;
+      scan?: WorkScan;
     }
   /** The project's work queue changed: an item was added, changed or removed, here or in its files. */
   | { type: 'workChanged'; proj: string }

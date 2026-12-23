@@ -167,6 +167,8 @@ export class ClaudeSession implements AgentSession {
   /** Commands that only make sense in Claude Code's own terminal. */
   private terminalOnly = new Set<string>();
   private askedCommands = false;
+  /** The plan last put to the user for approval. */
+  private proposed = '';
   private tasks = new Map<string, ClaudeTask>();
   /** Subagents the user paused. */
   private paused = new Set<string>();
@@ -183,7 +185,7 @@ export class ClaudeSession implements AgentSession {
     mode: ClaudeMode,
     private cb: AgentCallbacks,
     /** Extra tools for this session, and the names among them that need no approval. */
-    extra: { mcpServers?: Record<string, McpServerConfig>; allow?: Set<string>; model?: string; env?: Record<string, string> } = {},
+    extra: { mcpServers?: Record<string, McpServerConfig>; allow?: Set<string>; model?: string; env?: Record<string, string>; owed?: (when: 'during' | 'end') => Promise<string | undefined>; planned?: (plan: string) => Promise<string | undefined> } = {},
   ) {
     this.q = query({
       prompt: this.inbox,
@@ -202,9 +204,43 @@ export class ClaudeSession implements AgentSession {
         mcpServers: extra.mcpServers,
         hooks: {
           PreToolUse: [{ timeout: PAUSE_LIMIT_SECONDS, hooks: [(input, _id, opts) => this.gate(input.agent_id, opts.signal).then(() => ({}))] }],
+          // Long at an item of the queue with nothing recorded of it: told once in a while to record where it stands,
+          PostToolUse: [
+            {
+              timeout: 10,
+              hooks: [
+                async (input) => {
+                  if (input.hook_event_name !== 'PostToolUse' || input.agent_id) return {};
+                  // A plan the user approved is kept with the project's plans, and the agent told so.
+                  // (The hook is not given the plan; it is what the approval was asked for.)
+                  const plan = input.tool_name === 'ExitPlanMode' ? this.proposed : '';
+                  if (plan) this.proposed = '';
+                  const kept = plan.trim() ? await extra.planned?.(plan).catch(() => undefined) : undefined;
+                  if (kept) return { hookSpecificOutput: { hookEventName: 'PostToolUse' as const, additionalContext: kept } };
+                  if (!extra.owed) return {};
+                  const note = await extra.owed('during').catch(() => undefined);
+                  return note ? { hookSpecificOutput: { hookEventName: 'PostToolUse' as const, additionalContext: note } } : {};
+                },
+              ],
+            },
+          ],
+          // and held once at the end of the turn, should that still be owed.
+          Stop: [
+            {
+              timeout: 20,
+              hooks: [
+                async (input) => {
+                  if (input.hook_event_name !== 'Stop' || input.stop_hook_active || !extra.owed) return {};
+                  const reason = await extra.owed('end').catch(() => undefined);
+                  return reason ? { decision: 'block' as const, reason } : {};
+                },
+              ],
+            },
+          ],
         },
         canUseTool: (tool, input, opts) =>
           new Promise<PermissionResult>((resolve) => {
+            if (tool === 'ExitPlanMode' && typeof input.plan === 'string') this.proposed = input.plan;
             if (extra.allow?.has(tool)) return resolve({ behavior: 'allow' });
             const id = opts.toolUseID;
             this.pending.set(id, { tool, input, resolve, suggestions: opts.suggestions });
@@ -761,6 +797,7 @@ export const claudeAgent: AgentKind = {
   about: 'Ask Claude to work on the project',
   images: true,
   steers: true,
+  reports: true,
   models: true,
   commands: true,
   modes: [
@@ -775,6 +812,8 @@ export const claudeAgent: AgentKind = {
       allow: new Set([...BROWSER_READ_ONLY, ...WORK_READ_ONLY, ...WORK_RECORD]),
       model: opts.model,
       env: opts.env,
+      owed: opts.work?.owed,
+      planned: opts.work?.planned,
     }),
   async ask({ cwd, system, prompt, signal }) {
     const once = async (model: string | undefined) => {

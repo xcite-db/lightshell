@@ -20,7 +20,9 @@ import type {
   CommandRec,
   GhAsk,
   WorkAsk,
+  WorkFilter,
   WorkItem,
+  WorkRun,
   WorkPlan,
   WorkTest,
   GitAsk,
@@ -74,9 +76,12 @@ import {
   repairWorktrees,
   type GitResult,
 } from './git.js';
-import { addPlan, addWork, listPlans, listWork, PLAN_DIR, readSettings, removePlan, removeWork, updatePlan, updateWork, WORK_DIR, workBrief, writeSettings, type WorkApi, type WorkPatch } from './work.js';
+import { addPlan, addWork, listPlans, listWork, PLAN_DIR, readSettings, foundPolicy, matches, removePlan, removeWork, updatePlan, updateWork, WORK_DIR, workBrief, writeSettings, type WorkApi, type WorkPatch } from './work.js';
 import { mirrorWork } from './mirror.js';
 import { guessTest, TestRuns } from './worktest.js';
+import { scanBrief, scanWork, takeDoc } from './workscan.js';
+import { plannedWords } from './worktools.js';
+import { holdAsk, parseReport, progressSum, reportAsk, runNote, START_AFTER, startAsk, tellAsk, TurnWatch } from './workwatch.js';
 import {
   ghAccount,
   ghClone,
@@ -1311,7 +1316,8 @@ export class Manager {
     this.mirrorSoon(proj);
   }
 
-  private mirrorSoon(proj: string, delay = 4000): void {
+  // Not at once: where an item stands may be written several times in a minute, and each telling is calls to GitHub.
+  private mirrorSoon(proj: string, delay = 60_000): void {
     if (this.stopping || this.mirrorTimers.has(proj)) return;
     this.mirrorTimers.set(
       proj,
@@ -1407,41 +1413,65 @@ export class Manager {
           // Someone is looking: what was closed on GitHub meanwhile should show before long.
           if (settings.mirror && Date.now() - (state?.at ?? 0) > 3 * 60_000) this.mirrorSoon(proj, 0);
           return answer({
-            items: await Promise.all((await listWork(root)).map((w) => this.withEvidence(proj, root, w))),
+            items: (await Promise.all((await listWork(root)).map((w) => this.withEvidence(proj, root, w)))).map((w) => {
+              const k = w.tab && w.status !== 'done' ? key(proj, w.tab) : '';
+              const seen = k ? this.watches.get(k)?.view() : undefined;
+              return this.asides.has(k) ? { ...w, activity: { since: Date.now(), at: Date.now(), tools: 0, files: [], failed: 0, ...seen, reporting: true } } : seen ? { ...w, activity: seen } : w;
+            }),
             plans: await listPlans(root),
             settings,
             testGuess: guess,
             tests: await this.testStates(proj, root, settings.test ?? guess),
             mirror: settings.mirror ? state : undefined,
             folder: join(root, '.lightshell'),
+            run: await this.runView(proj, root),
+            seen: Object.fromEntries(
+              this.store
+                .listTabs(proj)
+                .filter((t) => t.type === 'claude')
+                .flatMap((t) => {
+                  const seen = this.watches.get(key(proj, t.id))?.view();
+                  return seen ? [[t.id, seen] as const] : [];
+                }),
+            ),
           });
         }
         case 'add':
-          return await changed(await addWork(root, { title: String(ask.title ?? ''), body: ask.body, tags: ask.tags, issue: ask.issue, plan: ask.plan }));
+          return await changed(await addWork(root, { title: String(ask.title ?? ''), body: ask.body, tags: ask.tags, issue: ask.issue, plan: ask.plan, priority: ask.priority }));
         case 'update': {
           const n = Number(ask.item);
-          const patch: WorkPatch = { title: ask.title, body: ask.body, tags: ask.tags, status: ask.status, rank: ask.rank, issue: ask.issue, plan: ask.plan, progress: ask.progress, note: ask.note };
+          const patch: WorkPatch = { title: ask.title, body: ask.body, tags: ask.tags, status: ask.status, rank: ask.rank, priority: ask.priority, issue: ask.issue, plan: ask.plan, progress: ask.progress, note: ask.note };
           // Back in the queue: whoever had it has it no longer.
           if (ask.status === 'todo') Object.assign(patch, { tab: null, branch: null, base: null });
           return await changed(await updateWork(root, n, patch));
         }
-        case 'give': {
+        case 'give':
+          return await changed(await this.giveItem(proj, Number(ask.item), String(ask.tab)));
+        case 'send':
+          return await changed(await this.sendItem(proj, String(ask.tab), ask.item === undefined ? undefined : Number(ask.item), ask.filter));
+        case 'run': {
           const t = this.tab(proj, String(ask.tab));
-          const kind = this.kindOf(t);
-          const head = await gitHead(t.tree ?? t.cwd);
-          const item = await updateWork(root, Number(ask.item), {
-            status: 'doing',
-            tab: t.id,
-            branch: head?.branch || null,
-            base: head?.branch ? head.sha : null,
-            note: `Given to ${kind.name} in the tab “${t.title}”${head?.branch ? `, on the branch ${head.branch}` : ''}.`,
-          });
-          // The session is on the item's plan from now on.
-          if ((item.plan ?? undefined) !== t.plan) {
-            await this.saveTab({ ...t, plan: item.plan });
-            this.announce();
+          if (t.type !== 'claude') throw new Error('Not an agent tab.');
+          const had = this.runOf(proj);
+          if (had && had.state !== 'ended') throw new Error('The queue is already being worked through. End that first.');
+          const f = ask.filter ?? {};
+          await this.runSave(proj, { tab: t.id, filter: { tag: f.tag || undefined, plan: f.plan || undefined, priority: f.priority || undefined }, commit: !!ask.commit, done: [], state: 'going', started: Date.now() });
+          await this.runNext(proj);
+          this.workChanged(proj);
+          return answer({ run: this.runOf(proj) });
+        }
+        case 'runSet': {
+          const run = this.runOf(proj);
+          if (!run) throw new Error('The queue is not being worked through.');
+          if (ask.how === 'end') await this.runSave(proj, run.state === 'ended' ? undefined : { ...run, state: 'ended', why: 'Ended by hand.' });
+          else if (ask.how === 'last') await this.runSave(proj, { ...run, last: !run.last });
+          else if (run.state === 'paused') {
+            // What it stopped at was looked at by the user: the next one is sent.
+            await this.runSave(proj, { ...run, state: 'going', why: undefined, last: false, item: undefined, done: run.item === undefined ? run.done : [...run.done, run.item] });
+            await this.runNext(proj);
           }
-          return await changed(item);
+          this.workChanged(proj);
+          return answer({ run: this.runOf(proj) });
         }
         case 'remove':
           await removeWork(root, Number(ask.item));
@@ -1466,13 +1496,14 @@ export class Manager {
           const name = ask.plan ? String(ask.plan) : undefined;
           if (name && !(await listPlans(root)).some((p) => p.id === name)) throw new Error(`There is no plan called ${name}.`);
           await this.saveTab({ ...t, plan: name });
+          this.freshen(proj, t.id);
           this.announce();
           return answer({});
         }
         case 'brief':
           return answer({ text: await workBrief(root, { plan: ask.plan === undefined ? undefined : String(ask.plan), item: ask.item === undefined ? undefined : Number(ask.item) }) });
         case 'settings': {
-          const settings = await writeSettings(root, { test: ask.test, mirror: ask.mirror === undefined ? undefined : !!ask.mirror });
+          const settings = await writeSettings(root, { test: ask.test, mirror: ask.mirror === undefined ? undefined : !!ask.mirror, report: ask.report === undefined ? undefined : !!ask.report, reportAfter: ask.reportAfter === undefined ? undefined : Number(ask.reportAfter), found: ask.found === 'fix' || ask.found === 'queue' ? ask.found : undefined });
           this.broadcast({ type: 'workChanged', proj });
           if (ask.mirror) this.mirrorSoon(proj, 0);
           return answer({ settings });
@@ -1489,6 +1520,15 @@ export class Manager {
         case 'testStop':
           this.tests.stop(this.testDir(proj, ask.tab));
           return answer({});
+        case 'scan':
+          return answer({ scan: await scanWork(root) });
+        case 'scanTake': {
+          const took = await takeDoc(root, String(ask.file));
+          this.workChanged(proj);
+          return answer({ text: took.text, plan: (await listPlans(root)).find((p) => p.id === took.plan) });
+        }
+        case 'scanBrief':
+          return answer({ text: await scanBrief(root) });
         case 'mirror':
           return answer({ text: await this.mirrorNow(proj, true) });
         default:
@@ -1526,10 +1566,313 @@ export class Manager {
     }
   }
 
-  /** The queue as an agent working in the project gets it; undefined while the project has none. */
-  private workFor(proj: string): WorkApi | undefined {
+  // ---------- Giving items to agents, and working through the queue ----------
+
+  /** The item is an agent tab's from now on: being done, on the branch that tab's checkout is on. */
+  private async giveItem(proj: string, id: number, tab: string): Promise<WorkItem> {
     const root = this.project(proj).root;
-    if (!existsSync(join(root, WORK_DIR)) && !existsSync(join(root, PLAN_DIR))) return undefined;
+    const t = this.tab(proj, tab);
+    if (t.type !== 'claude') throw new Error('Not an agent tab.');
+    const kind = this.kindOf(t);
+    const head = await gitHead(t.tree ?? t.cwd);
+    const item = await updateWork(root, id, {
+      status: 'doing',
+      tab: t.id,
+      branch: head?.branch || null,
+      base: head?.branch ? head.sha : null,
+      note: `Given to ${kind.name} in the tab “${t.title}”${head?.branch ? `, on the branch ${head.branch}` : ''}.`,
+    });
+    this.freshen(proj, t.id);
+    // The session is on the item's plan from now on.
+    if ((item.plan ?? undefined) !== t.plan) {
+      await this.saveTab({ ...t, plan: item.plan });
+      this.announce();
+    }
+    return item;
+  }
+
+  /** The first item to do that a filter lets through, leaving some out. */
+  private async nextItem(root: string, filter: WorkFilter | undefined, not: number[] = []): Promise<WorkItem | undefined> {
+    return (await listWork(root)).find((w) => w.status === 'todo' && matches(w, filter) && !not.includes(w.id));
+  }
+
+  /** Gives an item to an agent tab and sends it what it needs to start: the one named, or the next to do. */
+  private async sendItem(proj: string, tab: string, id: number | undefined, filter: WorkFilter | undefined, more = ''): Promise<WorkItem> {
+    const root = this.project(proj).root;
+    const want = id === undefined ? await this.nextItem(root, filter) : (await listWork(root)).find((w) => w.id === id);
+    if (!want) throw new Error(id === undefined ? 'Nothing that is to do matches.' : `There is no item ${id} in the work queue.`);
+    if (want.status === 'done') throw new Error(`Item ${want.id} is done.`);
+    const text = await workBrief(root, { item: want.id });
+    const item = await this.giveItem(proj, want.id, tab);
+    await this.claudeSend(proj, tab, more ? `${text}\n\n${more}` : text);
+    return item;
+  }
+
+  /** The agent tab works on this plan from now on. */
+  private async onPlan(proj: string, tab: string, plan: string): Promise<void> {
+    const t = this.tab(proj, tab);
+    if (t.plan === plan) return;
+    await this.saveTab({ ...t, plan });
+    this.announce();
+  }
+
+  /**
+   * The user approved a plan an agent proposed in its tab: it is kept as a plan of the project, over
+   * the one the tab is on when it has one, and the agent is told to put its steps in the queue.
+   */
+  private async planApproved(proj: string, tab: string, text: string): Promise<string | undefined> {
+    const root = this.project(proj).root;
+    const t = this.tab(proj, tab);
+    const lines = text.trim().split('\n');
+    // A plan that opens with its own name is called that; one that opens with "Context" is called after its tab until the agent names it.
+    const head = /^#\s+(.+)/.exec(lines[0] ?? '');
+    const named = (head?.[1] ?? '').replace(/^(implementation\s+)?plan\s*[:—-]\s*/i, '').replace(/[*_`]/g, '').trim();
+    const title = named && !/^(context|plan|overview|summary|goal|background)$/i.test(named) ? named : t.title;
+    const body = (head ? lines.slice(1) : lines).join('\n').trim();
+    const had = t.plan ? (await listPlans(root)).find((p) => p.id === t.plan && p.status !== 'done') : undefined;
+    const plan = had ? await updatePlan(root, had.id, { body }) : await addPlan(root, { title, body });
+    await this.onPlan(proj, tab, plan.id);
+    this.workChanged(proj);
+    return plannedWords(plan, !had);
+  }
+
+  private runs = new Map<string, WorkRun>();
+  /** The last thing each agent tab said in the conversation. */
+  private lastSaid = new Map<string, string>();
+
+  private runOf(proj: string): WorkRun | undefined {
+    if (!this.runs.has(proj)) {
+      const kept = this.store.getMeta<WorkRun | null>(`run ${proj}`);
+      if (kept) this.runs.set(proj, kept);
+    }
+    return this.runs.get(proj);
+  }
+
+  private async runSave(proj: string, run: WorkRun | undefined): Promise<void> {
+    if (run) this.runs.set(proj, run);
+    else this.runs.delete(proj);
+    await this.store.putMeta(`run ${proj}`, run ?? null);
+  }
+
+  private async runView(proj: string, root: string): Promise<WorkRun | undefined> {
+    const run = this.runOf(proj);
+    if (!run) return undefined;
+    const left = (await listWork(root)).filter((w) => w.status === 'todo' && matches(w, run.filter) && !run.done.includes(w.id)).length;
+    return { ...run, left };
+  }
+
+  /** Sends the run's agent the next item, or ends the run when none is left. */
+  private async runNext(proj: string): Promise<void> {
+    const run = this.runOf(proj);
+    if (!run || run.state !== 'going') return;
+    const stop = (state: 'paused' | 'ended', why: string) => this.runSave(proj, { ...run, state, why, item: state === 'ended' ? undefined : run.item });
+    try {
+      const root = this.project(proj).root;
+      if (run.last) return await stop('ended', 'Ended after the item it was at, as asked.');
+      if (!this.store.getTab(proj, run.tab)) return await stop('ended', 'Its session was closed.');
+      const next = await this.nextItem(root, run.filter, run.done);
+      if (!next) return await stop('ended', run.done.length ? 'Nothing more to do: every item was gone through.' : 'Nothing that is to do matches.');
+      await this.runSave(proj, { ...run, item: next.id });
+      await this.sendItem(proj, run.tab, next.id, undefined, runNote(next.id, run.commit));
+    } catch (err) {
+      await stop('paused', `The next item could not be sent: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /** A turn ended in the tab a run goes in: on to the next item when this one is said to be finished, else it waits for the user. */
+  private async runTurnEnded(proj: string, tab: string): Promise<void> {
+    const run = this.runOf(proj);
+    if (!run || run.tab !== tab || run.state === 'ended') return;
+    const k = key(proj, tab);
+    const waiting = !!this.queue.get(k)?.length;
+    if (run.item === undefined) {
+      // The item was over before; something the user sent meanwhile has been answered now.
+      if (run.state === 'going' && !waiting) {
+        await this.runNext(proj);
+        this.workChanged(proj);
+      }
+      return;
+    }
+    const root = this.project(proj).root;
+    const said = this.lastSaid.get(k) ?? '';
+    const blocked = /^\W*ITEM BLOCKED\b\W*(.*)$/im.exec(said);
+    const done = !blocked && this.turnOk.get(k) !== false && /^\W*ITEM DONE\b/im.test(said);
+    if (done) {
+      const item = (await listWork(root)).find((w) => w.id === run.item);
+      // Finished with nothing left in the checkout to show for it: still the user's to look at.
+      if (item?.status === 'doing') await updateWork(root, item.id, { status: 'review', note: 'Said to be finished by the agent that worked through the queue.' });
+      await this.runSave(proj, { ...run, state: 'going', why: undefined, item: undefined, done: [...run.done, run.item] });
+      if (!waiting) await this.runNext(proj);
+    } else {
+      const why = this.turnOk.get(k) === false ? 'The turn was stopped or failed.' : blocked ? `The agent could not finish the item: ${blocked[1].replace(/[*`_]+$/, '').trim() || 'it did not say why'}` : 'The turn ended without the agent saying the item is finished; it may be asking you something.';
+      if (run.state === 'going' && blocked) await updateWork(root, run.item, { note: why }).catch(() => undefined);
+      await this.runSave(proj, { ...run, state: 'paused', why });
+    }
+    this.workChanged(proj);
+  }
+
+  // ---------- What a session is seen doing, and the report it owes ----------
+
+  private watches = new Map<string, TurnWatch>();
+  /** Sessions started while the project had no queue, and so without the tools and the asking that go with one. */
+  private bare = new Set<string>();
+
+  /** A session that began before the project had a queue is let go while it is idle; its next message carries it on with what it lacked. */
+  private freshen(proj: string, tab: string): void {
+    const k = key(proj, tab);
+    const a = this.agents.get(k);
+    if (!this.bare.has(k) || !a?.alive || a.busy || this.queue.get(k)?.length) return;
+    a.close();
+  }
+  /** Tabs whose agent is answering a request for a report: what it says is kept out of the conversation. */
+  private asides = new Map<string, { item: number; text: string }>();
+  /** How each tab's last turn ended. */
+  private turnOk = new Map<string, boolean>();
+  /** What each item's progress came to when its tab's last turn was over. */
+  private progressSeen = new Map<string, string>();
+  private activityTold = new Map<string, number>();
+
+  private watchOf(k: string): TurnWatch {
+    let w = this.watches.get(k);
+    if (!w) this.watches.set(k, (w = new TurnWatch()));
+    return w;
+  }
+
+  /** The Work tabs hear that an agent is at something, but not of every single call: at once, then every few seconds, the last call included. */
+  private activityTick(proj: string): void {
+    const wait = 5000 - (Date.now() - (this.activityTold.get(proj) ?? 0));
+    if (wait > 0) {
+      if (!this.activityLater.has(proj)) {
+        const t = setTimeout(() => {
+          this.activityLater.delete(proj);
+          this.activityTick(proj);
+        }, wait);
+        t.unref();
+        this.activityLater.set(proj, t);
+      }
+      return;
+    }
+    this.activityTold.set(proj, Date.now());
+    this.broadcast({ type: 'workChanged', proj });
+  }
+  private activityLater = new Map<string, NodeJS.Timeout>();
+
+  /** Something an agent reported while it answers a request for a report. True: it is not for the conversation. */
+  private asideEvent(k: string, body: ClaudeEventBody): boolean {
+    const a = this.asides.get(k);
+    if (!a) return false;
+    if (body.k === 'tool') return false;
+    if (body.k === 'text' && !body.parent) a.text += `${body.text}\n`;
+    return true;
+  }
+
+  /**
+   * The item of a tab whose agent owes a word on where it stands: it began on the item and nothing
+   * is recorded yet, its turn ends with steps open and nothing recorded meanwhile, or it has worked
+   * for a while since the last record. `telling`: asked in the middle of a turn, which is answered
+   * yes only once in a while.
+   */
+  private async owed(proj: string, tab: string, telling = false): Promise<{ item: WorkItem; minutes: number; starting: boolean } | undefined> {
+    const k = key(proj, tab);
+    const watch = this.watches.get(k);
+    const now = Date.now();
+    // Asked after every tool call: nothing is read while it cannot be due, nor again right after a no.
+    if (!watch || (telling && (watch.worked() < START_AFTER || now < (this.owedNot.get(k) ?? 0)))) return undefined;
+    const no = () => {
+      if (telling) this.owedNot.set(k, now + 10_000);
+      return undefined;
+    };
+    const root = this.project(proj).root;
+    const settings = await readSettings(root);
+    if (!settings.report) return no();
+    const after = settings.reportAfter * 60_000;
+    const item = (await listWork(root)).find((w) => w.tab === tab && (w.status === 'doing' || w.status === 'review'));
+    if (!item) return no();
+    // Written in the file by the agent itself meanwhile.
+    if (item.progress && this.progressSeen.has(`${proj}#${item.id}`) && progressSum(item.progress) !== this.progressSeen.get(`${proj}#${item.id}`)) {
+      this.progressSeen.set(`${proj}#${item.id}`, progressSum(item.progress));
+      watch.recorded();
+      return no();
+    }
+    const steps = item.progress?.steps ?? [];
+    const starting = !steps.length && !item.progress?.standing;
+    if (telling) {
+      if (!(starting ? watch.tell(Math.min(START_AFTER, after), now, after) : watch.tell(after, now))) return no();
+    } else if (watch.recordedNow || !(starting || steps.some((s) => !s.done) || watch.worked() >= after)) return undefined;
+    return { item, minutes: Math.round(watch.worked() / 60_000), starting };
+  }
+  private owedNot = new Map<string, number>();
+
+  /** For an agent that can be told in the middle of a turn and held at the end of one: what it is to do, if anything. */
+  private async owedNow(proj: string, tab: string, when: 'during' | 'end'): Promise<string | undefined> {
+    if (when === 'during') {
+      const due = await this.owed(proj, tab, true);
+      return due ? (due.starting ? startAsk(due.item) : tellAsk(due.item, due.minutes)) : undefined;
+    }
+    if (!this.watches.get(key(proj, tab))?.changing) return undefined;
+    const due = await this.owed(proj, tab);
+    return due ? holdAsk(due.item) : undefined;
+  }
+
+  /**
+   * An agent's turn is over. One that changed things and said nothing of where its item stands is
+   * asked, outside the conversation; the answer is written to the item.
+   */
+  private async afterTurn(proj: string, tab: string): Promise<void> {
+    const k = key(proj, tab);
+    try {
+      const root = this.project(proj).root;
+      const aside = this.asides.get(k);
+      if (aside) {
+        this.asides.delete(k);
+        this.watches.get(k)?.end();
+        const progress = parseReport(aside.text);
+        if (progress) {
+          await updateWork(root, aside.item, { progress });
+          this.watches.get(k)?.recorded();
+        }
+        else await updateWork(root, aside.item, { note: 'Asked where the work stands, the agent gave no answer that could be recorded.' });
+        this.workChanged(proj);
+      } else {
+        const changing = this.watches.get(k)?.changing ?? 0;
+        const t = this.tabCache.get(k) ?? this.tab(proj, tab);
+        const kind = this.kindOf(t);
+        const a = this.agents.get(k);
+        if (changing && this.turnOk.get(k) && !kind.reports && !this.held && !this.stopping && a?.alive && !a.busy && !this.queue.get(k)?.length) {
+          const first = (await this.owed(proj, tab))?.item;
+          // Nothing started meanwhile.
+          if (first && a.alive && !a.busy && !this.queue.get(k)?.length && !this.asides.has(k)) {
+            this.watches.get(k)?.end();
+            this.asides.set(k, { item: first.id, text: '' });
+            this.agentUsed.set(k, Date.now());
+            a.send(reportAsk(first), []);
+            this.mark(k, true);
+            this.announce();
+            return;
+          }
+        }
+        this.watches.get(k)?.end();
+        this.broadcast({ type: 'workChanged', proj });
+      }
+      for (const w of await listWork(root)) {
+        if (w.tab !== tab) continue;
+        const sum = progressSum(w.progress);
+        const had = this.progressSeen.get(`${proj}#${w.id}`);
+        if (had !== undefined && had !== sum) this.watches.get(k)?.recorded();
+        this.progressSeen.set(`${proj}#${w.id}`, sum);
+      }
+    } catch {
+      this.asides.delete(k); // the project or the tab is gone
+    }
+    await this.runTurnEnded(proj, tab).catch(() => undefined);
+    this.drain(proj, tab);
+  }
+
+  /** The queue as an agent working in the project gets it. */
+  private workFor(proj: string, tab?: string): WorkApi | undefined {
+    const root = this.project(proj).root;
+    // A project with no queue yet gets the tools too: the first plan or item written in a session starts one.
+    const empty = !existsSync(join(root, WORK_DIR)) && !existsSync(join(root, PLAN_DIR));
     const told = <T>(x: T): T => {
       this.workChanged(proj);
       return x;
@@ -1537,10 +1880,49 @@ export class Manager {
     return {
       list: () => listWork(root),
       plans: () => listPlans(root),
-      add: (item) => addWork(root, { ...item, note: 'Added by an agent.' }).then(told),
+      add: async (item) => {
+        // Said with the item: who found it, and while at what.
+        const t = tab ? this.store.getTab(proj, tab) : undefined;
+        const at = tab ? (await listWork(root)).find((w) => w.tab === tab && w.status === 'doing') : undefined;
+        return told(await addWork(root, { ...item, plan: item.plan ?? undefined, note: `Added by ${t ? `${this.kindOf(t).name} in the tab “${t.title}”` : 'an agent'}${at ? ` while at item ${at.id}` : ''}.` }));
+      },
       note: (n, text) => updateWork(root, n, { note: text }).then(told),
-      progress: (n, progress) => updateWork(root, n, { progress }).then(told),
+      progress: async (n, progress) => {
+        // Recording how an item goes is working on it: an item nobody has becomes this session's, so the Work tab shows it as being done.
+        if (tab) {
+          const had = (await listWork(root)).find((w) => w.id === n);
+          if (had && had.status !== 'done' && had.tab !== tab && (had.status === 'todo' || !had.tab || !this.store.getTab(proj, had.tab))) await this.giveItem(proj, n, tab);
+        }
+        return updateWork(root, n, { progress }).then((w) => {
+          if (tab) {
+            this.watches.get(key(proj, tab))?.recorded();
+            this.progressSeen.set(`${proj}#${n}`, progressSum(w.progress));
+          }
+          return told(w);
+        });
+      },
       brief: (what) => workBrief(root, what),
+      ...(tab
+        ? {
+            take: async (n?: number) => {
+              const want = n === undefined ? await this.nextItem(root, undefined) : (await listWork(root)).find((w) => w.id === n);
+              if (!want) throw new Error(n === undefined ? 'Nothing in the queue is to do.' : `There is no item ${n} in the work queue.`);
+              if (want.status === 'done') throw new Error(`Item ${want.id} is done.`);
+              const text = await workBrief(root, { item: want.id });
+              told(await this.giveItem(proj, want.id, tab));
+              return text;
+            },
+          }
+        : {}),
+      ...(tab ? { owed: (when: 'during' | 'end') => this.owedNow(proj, tab, when), planned: (text: string) => this.planApproved(proj, tab, text) } : {}),
+      found: foundPolicy(root),
+      empty,
+      plan: async (from) => {
+        const status = from.status === 'active' || from.status === 'paused' || from.status === 'done' ? from.status : undefined;
+        const p = from.name ? await updatePlan(root, from.name, { title: from.title, body: from.body, status }) : await addPlan(root, { title: String(from.title ?? ''), body: from.body });
+        if (tab) await this.onPlan(proj, tab, p.id);
+        return told(p);
+      },
     };
   }
 
@@ -1968,6 +2350,8 @@ export class Manager {
    * that cannot take one leaves it and those after it to wait for the turn to end.
    */
   private hand(proj: string, tab: string, a: AgentSession): void {
+    // What it is asked meanwhile is not the user's: their message waits for that to end.
+    if (this.asides.has(key(proj, tab))) return;
     for (const m of this.queue.get(key(proj, tab)) ?? []) {
       if (m.handed) continue;
       if (m.wait || !a.busy || !a.steer?.(m.id, m.text, m.images)) return;
@@ -2163,27 +2547,41 @@ export class Manager {
 
     const cwd = existsSync(t.cwd) && statSync(t.cwd).isDirectory() ? t.cwd : homedir();
     const mode = kind.modes?.some((m) => m.id === t.mode) ? t.mode! : (kind.modes?.[0]?.id ?? '');
-    const created: AgentSession = kind.start({ cwd, resume: t.sessionId, mode, model: t.wantModel, env: this.displays.get(proj)?.state.env, browser: () => this.browserFor(proj), work: this.workFor(proj) }, {
+    const queue = this.workFor(proj, tab);
+    if (queue) this.bare.delete(k);
+    else this.bare.add(k);
+    const created: AgentSession = kind.start({ cwd, resume: t.sessionId, mode, model: t.wantModel, env: this.displays.get(proj)?.state.env, browser: () => this.browserFor(proj), work: queue }, {
       event: (body) => {
         this.agentUsed.set(k, Date.now());
+        if (this.asideEvent(k, body)) return;
         if (body.k === 'tool') {
+          this.watchOf(k).tool(body.name, body.input);
+          this.activityTick(proj);
           if (tools.has(body.id)) return; // already created from its approval request
           const e = this.addEvent(proj, tab, body);
           if (e) tools.set(body.id, e);
           return;
         }
-        if (body.k === 'text' && !body.parent) this.live.delete(k);
+        if (body.k === 'text' && !body.parent) {
+          this.live.delete(k);
+          this.lastSaid.set(k, body.text);
+        }
         const e = this.addEvent(proj, tab, body);
         if (e && body.k === 'result') {
           this.noteTurnChanges(proj, tab, e);
+          this.turnOk.set(k, body.ok);
           void this.workTurnEnded(proj, tab, body.ok);
         }
       },
       delta: (text) => {
+        if (this.asides.has(k)) return;
         this.live.set(k, (this.live.get(k) ?? '') + text);
         this.broadcast({ type: 'claudeDelta', proj, tab, text });
       },
-      toolResult: (id, result, isError) => patchTool(id, { result, isError: isError || undefined }),
+      toolResult: (id, result, isError) => {
+        if (isError) this.watches.get(k)?.failed();
+        patchTool(id, { result, isError: isError || undefined });
+      },
       permission: (ask) => {
         if (!tools.has(ask.id)) {
           const e = this.addEvent(proj, tab, { k: 'tool', id: ask.id, name: ask.tool, input: ask.input });
@@ -2215,7 +2613,7 @@ export class Manager {
         this.live.delete(k);
         this.mark(k, false);
         this.announce();
-        this.drain(proj, tab);
+        void this.afterTurn(proj, tab);
         this.heldCheck();
       },
       woke: () => {
@@ -2258,6 +2656,7 @@ export class Manager {
           if (this.tools.get(k) === tools) this.tools.delete(k);
         }
         this.live.delete(k);
+        this.asides.delete(k);
         this.mark(k, false);
         setTimeout(() => this.heldCheck(), 0);
         // What it was handed and never read goes to the next session.

@@ -142,6 +142,8 @@ export interface AgentKind {
   images?: boolean;
   /** Its sessions read a message sent during a turn at their next step (`steer`). */
   steers?: boolean;
+  /** Its sessions ask `work.owed` before a turn ends and have the agent do what it says, so lightshell need not ask afterwards. */
+  reports?: boolean;
   /** Its sessions report models to pick from (the `models` callback), and slash commands (`commands`). */
   models?: boolean;
   commands?: boolean;

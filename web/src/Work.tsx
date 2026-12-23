@@ -12,7 +12,7 @@
 // started on a plan or an item at any time and is told where things stand from the files.
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import type { ProjectView, TabType, WorkItem, WorkPlan, WorkProgress, WorkStatus, WorkTest } from '../../server/src/protocol.ts';
+import type { ProjectView, TabType, WorkScan, WorkActivity, WorkFilter, WorkItem, WorkPriority, WorkPlan, WorkProgress, WorkStatus, WorkTest } from '../../server/src/protocol.ts';
 import { ago } from './Changes.tsx';
 import { Markdown } from './markdown.tsx';
 import { Splitter, useStoredWidth } from './Splitter.tsx';
@@ -44,16 +44,29 @@ function workBranch(w: WorkItem): string {
 }
 
 /** A title typed with #tags in it, taken apart: "Fix login #auth #ui". */
-function typed(text: string): { title: string; tags: string[] } {
+function typed(text: string): { title: string; tags: string[]; priority?: WorkPriority } {
   const tags: string[] = [];
+  let priority: WorkPriority | undefined;
   const title = text
+    .replace(/(^|\s)!(high|low)\b/gi, (_m, sp: string, p: string) => {
+      priority = p.toLowerCase() as WorkPriority;
+      return sp;
+    })
     .replace(/(^|\s)#([\w-]+)/g, (_m, sp: string, tag: string) => {
       tags.push(tag.toLowerCase());
       return sp;
     })
     .replace(/\s+/g, ' ')
     .trim();
-  return { title, tags };
+  return { title, tags, priority };
+}
+
+/** Whether an item is one of those a filter means; as the server reads it. */
+const fits = (w: WorkItem, f: WorkFilter): boolean => (!f.tag || w.tags.includes(f.tag)) && (!f.plan || w.plan === f.plan) && (!f.priority || (w.priority ?? 'normal') === f.priority);
+
+function Priority({ w }: { w: WorkItem }) {
+  if (!w.priority || w.priority === 'normal') return null;
+  return <span className={`badge work-prio-${w.priority}`}>{w.priority === 'high' ? '↑ high' : '↓ low'}</span>;
 }
 
 /** What git shows of the work, in a few words; and whether that disagrees with the status. */
@@ -116,6 +129,32 @@ function Progress({ p, full }: { p: WorkProgress | undefined; full?: boolean }) 
   );
 }
 
+/** What the agent is seen doing, whatever it says: its tool calls of the turn, summed up. */
+function Seen({ a, brief, going }: { a: WorkActivity | undefined; brief?: boolean; going?: boolean }) {
+  // A turn has begun and made no call yet: what is known is of the turn before it.
+  if (going && (!a || a.over) && !a?.reporting) return <div className="work-seen muted">This turn: just started, no tool call yet.</div>;
+  if (!a) return null;
+  if (a.reporting && !a.tools) return <div className="work-seen">Being asked where the work stands…</div>;
+  const parts = [
+    `${a.tools} tool call${a.tools === 1 ? '' : 's'}`,
+    a.files.length ? `${a.files.length} file${a.files.length === 1 ? '' : 's'} changed` : '',
+    a.failed ? `${a.failed} failed` : '',
+    a.over ? `ended ${ago(a.at)}` : `going since ${ago(a.since).replace(' ago', '')}`,
+  ].filter(Boolean);
+  return (
+    <div className="work-seen" title={a.files.length ? `Changed:\n${a.files.join('\n')}` : undefined}>
+      <span className="muted">{a.reporting ? 'Being asked where the work stands · ' : a.over ? 'Last turn: ' : 'This turn: '}</span>
+      {parts.join(' · ')}
+      {!brief && a.last && (
+        <>
+          <span className="muted"> · {a.over ? 'last' : 'now'}: </span>
+          <code>{a.last}</code>
+        </>
+      )}
+    </div>
+  );
+}
+
 /** How the tests of one checkout stand, in a few words. */
 function testWords(t: WorkTest): { text: string; kind: 'ok' | 'bad' | 'none' | 'going' } {
   if (t.running) return { text: `running, started ${ago(t.running)}`, kind: 'going' };
@@ -168,6 +207,9 @@ export function WorkPane({ proj, tab, tabs, onNewTab }: { proj: string; tab: Tab
     return g === 'tag' || g === 'plan' ? g : 'status';
   });
   const [tag, setTag] = useState('');
+  const [prio, setPrio] = useState<WorkPriority | ''>('');
+  /** A group of the list the sending is narrowed to, on top of what is shown. */
+  const [scope, setScope] = useState<WorkFilter>({});
   const [showDone, setShowDone] = useState(false);
   const [adding, setAdding] = useState('');
 
@@ -190,9 +232,9 @@ export function WorkPane({ proj, tab, tabs, onNewTab }: { proj: string; tab: Tab
   const plan = planOf(shown.plan ?? undefined);
 
   const add = async () => {
-    const { title, tags: its } = typed(adding);
+    const { title, tags: its, priority } = typed(adding);
     if (!title) return;
-    const r = await act('add', { q: 'add', title, tags: its.length ? its : tag ? [tag] : undefined });
+    const r = await act('add', { q: 'add', title, tags: its.length ? its : tag ? [tag] : undefined, priority: priority ?? (prio || undefined) });
     if (!r.ok || !r.item) return;
     setAdding('');
     set({ item: r.item.id });
@@ -200,7 +242,7 @@ export function WorkPane({ proj, tab, tabs, onNewTab }: { proj: string; tab: Tab
 
   /** Moves an item one place within its status, by trading places in the queue with its neighbour. */
   const move = async (w: WorkItem, by: -1 | 1) => {
-    const same = all.filter((x) => x.status === w.status);
+    const same = all.filter((x) => x.status === w.status && (x.priority ?? 'normal') === (w.priority ?? 'normal'));
     const other = same[same.findIndex((x) => x.id === w.id) + by];
     if (!other) return;
     // Two with the same place (files written by hand) are told apart first.
@@ -237,19 +279,27 @@ export function WorkPane({ proj, tab, tabs, onNewTab }: { proj: string; tab: Tab
           )}
         </div>
         {trouble}
-        {!data ? <div className="hint">Reading the work…</div> : <Now proj={proj} data={data} tabs={tabs} busy={busy} act={act} open={open} />}
+        {data?.run && (
+          <div className="work-now-run">
+            <RunStrip data={data} tabs={tabs} busy={busy} act={act} open={open} />
+          </div>
+        )}
+        {!data ? <div className="hint">Reading the work…</div> : <Now proj={proj} data={data} tab={tab} tabs={tabs} busy={busy} act={act} open={open} onNewTab={onNewTab} />}
       </div>
     );
   }
 
-  const shownItems = all.filter((w) => (!tag || w.tags.includes(tag)) && (showDone || w.status !== 'done'));
-  const groups: { name: string; hint?: string; items: WorkItem[] }[] = (
+  const shownItems = all.filter((w) => fits(w, { tag: tag || undefined, priority: prio || undefined }) && (showDone || w.status !== 'done'));
+  const groups: { name: string; hint?: string; items: WorkItem[]; only?: WorkFilter }[] = (
     group === 'status'
       ? STATUSES.map((s) => ({ name: s.label, hint: s.hint, items: shownItems.filter((w) => w.status === s.id) }))
       : group === 'tag'
-        ? [...tags.filter((t) => !tag || t === tag).map((t) => ({ name: `#${t}`, items: shownItems.filter((w) => w.tags.includes(t)) })), { name: 'No tag', items: shownItems.filter((w) => !w.tags.length) }]
-        : [...plans.map((p) => ({ name: p.title, items: shownItems.filter((w) => w.plan === p.id) })), { name: 'No plan', items: shownItems.filter((w) => !planOf(w.plan)) }]
+        ? [...tags.filter((t) => !tag || t === tag).map((t) => ({ name: `#${t}`, items: shownItems.filter((w) => w.tags.includes(t)), only: { tag: t } })), { name: 'No tag', items: shownItems.filter((w) => !w.tags.length) }]
+        : [...plans.map((p) => ({ name: p.title, items: shownItems.filter((w) => w.plan === p.id), only: { plan: p.id } })), { name: 'No plan', items: shownItems.filter((w) => !planOf(w.plan)) }]
   ).filter((g) => g.items.length);
+  // What Send next and Run all mean: what the list is narrowed to, and the group picked in it.
+  const filter: WorkFilter = { tag: scope.tag ?? (tag || undefined), plan: scope.plan, priority: prio || undefined };
+  const hasPrio = all.some((w) => w.priority && w.status !== 'done');
   const done = all.filter((w) => w.status === 'done').length;
 
   const row = (w: WorkItem, where: string) => {
@@ -262,6 +312,8 @@ export function WorkPane({ proj, tab, tabs, onNewTab }: { proj: string; tab: Tab
             <span className="muted">{w.id}</span> {w.title}
           </span>
           <span className="issue-sub">
+            {w.status === 'doing' && tabs.find((t) => t.id === w.tab)?.busy && <span className="spinner" title="An agent is working on it now" />}
+            <Priority w={w} />
             {group !== 'status' && <span className={`badge work-${w.status}`}>{statusLabel(w.status)}</span>}
             {group !== 'tag' &&
               w.tags.map((t) => (
@@ -318,8 +370,14 @@ export function WorkPane({ proj, tab, tabs, onNewTab }: { proj: string; tab: Tab
                   <input type="checkbox" checked={showDone} onChange={(e) => setShowDone(e.target.checked)} /> Done{done ? ` (${done})` : ''}
                 </label>
               </div>
-              {tags.length > 0 && (
-                <div className="work-tags" role="group" aria-label="Show only one tag">
+              {(tags.length > 0 || hasPrio) && (
+                <div className="work-tags" role="group" aria-label="Show only one tag or priority">
+                  {hasPrio &&
+                    (['high', 'low'] as const).map((p) => (
+                      <button key={p} className={`work-tag work-prio-${p}`} aria-pressed={prio === p} title={`Only items of ${p} priority`} onClick={() => setPrio(prio === p ? '' : p)}>
+                        {p === 'high' ? '↑ high' : '↓ low'}
+                      </button>
+                    ))}
                   {tags.map((t) => (
                     <button key={t} className="work-tag" aria-pressed={tag === t} onClick={() => setTag(tag === t ? '' : t)}>
                       #{t}
@@ -327,13 +385,31 @@ export function WorkPane({ proj, tab, tabs, onNewTab }: { proj: string; tab: Tab
                   ))}
                 </div>
               )}
+              {data && all.length > 0 && (
+                <Runner
+                  tab={tab}
+                  tabs={tabs}
+                  data={data}
+                  filter={filter}
+                  words={[scope.plan ? planOf(scope.plan)?.title : '', filter.tag ? `#${filter.tag}` : '', filter.priority ? `${filter.priority} priority` : ''].filter(Boolean).join(', ')}
+                  clear={scope.tag || scope.plan ? () => setScope({}) : undefined}
+                  busy={busy}
+                  act={act}
+                  open={open}
+                  onNewTab={onNewTab}
+                />
+              )}
             </div>
             {trouble}
             {!data ? (
               !problem && <div className="hint">Reading the queue…</div>
             ) : !all.length ? (
               <div className="hint">
-                Nothing to do yet. Write the first item above.
+                Nothing to do yet. Write the first item above, or{' '}
+                <button className="link" onClick={() => set({ view: 'now' })}>
+                  fill the queue from what the project already holds
+                </button>
+                .
                 <br />
                 Each item is kept as a small text file in the project, in <code>.lightshell/work/</code>, which you can commit and which any agent can read.
               </div>
@@ -345,6 +421,16 @@ export function WorkPane({ proj, tab, tabs, onNewTab }: { proj: string; tab: Tab
                   <section key={g.name} aria-label={g.name}>
                     <h3 title={g.hint}>
                       {g.name} <span className="muted">{g.items.length}</span>
+                      {g.only && g.items.some((w) => w.status === 'todo') && (
+                        <button
+                          className="link work-only"
+                          aria-pressed={scope.tag === g.only.tag && scope.plan === g.only.plan}
+                          title="Send next and Run all then mean the items of this group only"
+                          onClick={() => setScope(scope.tag === g.only!.tag && scope.plan === g.only!.plan ? {} : g.only!)}
+                        >
+                          {scope.tag === g.only.tag && scope.plan === g.only.plan ? 'sending from here ×' : 'send from here'}
+                        </button>
+                      )}
                     </h3>
                     <ul className="pulls">{g.items.map((w) => row(w, g.name))}</ul>
                   </section>
@@ -439,13 +525,167 @@ function useAgent(): { pick: ReactNode; agent: string | undefined; name: string 
   return { pick, agent: chosen?.id, name: chosen?.name ?? 'an agent' };
 }
 
+/** Hands something to a session that is open already: it knows what it has been doing, so it is told nothing. */
+function OpenSession({ tabs, not, label, doing, hint, busy, onPick }: { tabs: TabView[]; not?: string; label: string; doing: string; hint?: string; busy: boolean; onPick: (tab: string) => void }) {
+  const open = tabs.filter((t) => t.type === 'claude' && t.id !== not);
+  const [picked, setPicked] = useState('');
+  if (!open.length) return null;
+  const tab = open.find((t) => t.id === picked) ?? open[0];
+  return (
+    <span className="where">
+      <span className="muted">{label}</span>
+      <select value={tab.id} onChange={(e) => setPicked(e.target.value)} aria-label="Which open session">
+        {open.map((t) => (
+          <option key={t.id} value={t.id}>
+            {hub.agentName(t)} · {t.title}
+          </option>
+        ))}
+      </select>
+      <button className="ghost bordered small" disabled={busy} title={hint ?? 'For work that session is already doing: it is not sent anything'} onClick={() => onPick(tab.id)}>
+        {doing}
+      </button>
+    </span>
+  );
+}
+
+/** The queue being worked through by an agent, or how that went: where it is, and the ways to hold or end it. */
+function RunStrip({ data, tabs, busy, act, open }: { data: WorkAnswer; tabs: TabView[]; busy: string | null; act: Act; open: (w: WorkWant) => void }) {
+  const run = data.run;
+  if (!run) return null;
+  const its = tabs.find((t) => t.id === run.tab);
+  const item = data.items?.find((w) => w.id === run.item);
+  const about = [run.filter.plan ? (data.plans?.find((p) => p.id === run.filter.plan)?.title ?? run.filter.plan) : '', run.filter.tag ? `#${run.filter.tag}` : '', run.filter.priority ? `${run.filter.priority} priority` : ''].filter(Boolean).join(', ');
+  const set = (how: 'go' | 'last' | 'end') => void act('runSet', { q: 'runSet', how });
+  return (
+    <div className={`work-run ${run.state}`} role="status">
+      <div className="row">
+        {run.state === 'going' && <span className="spinner" aria-hidden="true" />}
+        <b>{run.state === 'going' ? 'Working through the queue' : run.state === 'paused' ? 'The run through the queue waits for you' : 'The run through the queue is over'}</b>
+        {about && <span className="muted">only {about}</span>}
+        <span className="muted">
+          {run.done.length} gone through{run.state !== 'ended' ? ` · ${run.left ?? 0} more to do` : ''}
+        </span>
+        <span className="grow" />
+        {its && (
+          <button className="link" onClick={() => hub.showTab(its.id)} title="Show the session">
+            {hub.agentName(its)} · {its.title}
+          </button>
+        )}
+      </div>
+      {item && run.state !== 'ended' && (
+        <div>
+          <span className="muted">{run.state === 'going' ? 'Now: ' : 'Stopped at: '}</span>
+          <button className="link work-open" onClick={() => open({ item: item.id })}>
+            <span className="muted">{item.id}</span> {item.title}
+          </button>
+        </div>
+      )}
+      {run.why && <div className={run.state === 'paused' ? 'work-problem' : 'muted'}>{run.why}</div>}
+      <div className="row">
+        {run.state === 'paused' && (
+          <button className="primary small" disabled={!!busy} title="Leaves the item it stopped at as it is and sends the next one. Answering the agent in its tab instead carries the run on by itself once it says the item is finished." onClick={() => set('go')}>
+            Skip to the next item
+          </button>
+        )}
+        {run.state === 'going' && (
+          <label className="work-done">
+            <input type="checkbox" checked={!!run.last} disabled={!!busy} onChange={() => set('last')} /> End after this item
+          </label>
+        )}
+        <button className="ghost bordered small" disabled={!!busy} title={run.state === 'going' ? 'No more items are sent. The agent is not stopped: do that in its tab.' : undefined} onClick={() => set('end')}>
+          {run.state === 'ended' ? 'Dismiss' : 'End the run'}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** Sends work from the queue to an agent: the next item, or every one that matches, one after the other. */
+function Runner({ tab, tabs, data, filter, words, clear, busy, act, open, onNewTab }: { tab: TabView; tabs: TabView[]; data: WorkAnswer; filter: WorkFilter; words: string; clear?: () => void; busy: string | null; act: Act; open: (w: WorkWant) => void; onNewTab: OnNewTab }) {
+  const c = useConn();
+  const agents = (c.info?.agents ?? []).filter((a) => !a.unavailable);
+  const sessions = tabs.filter((t) => t.type === 'claude');
+  const [picked, setPicked] = useState('');
+  const [commit, setCommit] = useState(() => localStorage.getItem('lightshell.workCommit') === '1');
+  const choices = [...sessions.map((t) => ({ id: t.id, label: `${hub.agentName(t)} · ${t.title}${t.busy ? ' (busy)' : ''}` })), ...agents.map((a) => ({ id: `new:${a.id}`, label: `A new session of ${a.name}` }))];
+  const to = choices.find((x) => x.id === picked)?.id ?? choices[0]?.id ?? '';
+  const todo = (data.items ?? []).filter((w) => w.status === 'todo' && fits(w, filter));
+  const next = todo[0];
+  const running = !!data.run && data.run.state !== 'ended';
+  /** Does something with the tab picked, which is made first when a new session was asked for. */
+  const withTab = (go: (id: string) => void) => {
+    if (!to.startsWith('new:')) return go(to);
+    onNewTab('claude', tab.cwd, { agent: to.slice(4), title: 'Queue', then: (key) => go(key.slice(key.indexOf('#') + 1)) });
+  };
+  return (
+    <div className="work-runner">
+      {data.run && <RunStrip data={data} tabs={tabs} busy={busy} act={act} open={open} />}
+      <div className="row">
+        <span className="muted">Next{words ? ` of ${words}` : ''}:</span>
+        {next ? (
+          <button className="link work-open" onClick={() => open({ item: next.id })}>
+            <span className="muted">{next.id}</span> {next.title}
+          </button>
+        ) : (
+          <span className="muted">nothing is to do</span>
+        )}
+        {clear && (
+          <button className="link" onClick={clear} title="Send from the whole list again">
+            ×
+          </button>
+        )}
+      </div>
+      <div className="row">
+        <select value={to} onChange={(e) => setPicked(e.target.value)} aria-label="Which session the work is sent to">
+          {choices.map((x) => (
+            <option key={x.id} value={x.id}>
+              {x.label}
+            </option>
+          ))}
+        </select>
+        <button className="primary small" disabled={!!busy || !next || !to} title="Gives the next item to that session and sends it there now" onClick={() => withTab((id) => void act('send', { q: 'send', tab: id, filter }))}>
+          Send next
+        </button>
+        <button
+          className="ghost bordered small"
+          disabled={!!busy || !next || !to || running}
+          title={running ? 'The queue is already being worked through' : `That session is sent these ${todo.length} item${todo.length === 1 ? '' : 's'} one after the other, each when the one before is finished, and stops when it needs you. Its own permission mode applies.`}
+          onClick={() => withTab((id) => void act('run', { q: 'run', tab: id, filter, commit }))}
+        >
+          Run all {todo.length || ''}
+        </button>
+        <label className="work-done" title="When running all: the agent commits each item's work when it is finished (it does not push). Without this it leaves the changes for you to look at.">
+          <input
+            type="checkbox"
+            checked={commit}
+            onChange={(e) => {
+              setCommit(e.target.checked);
+              localStorage.setItem('lightshell.workCommit', e.target.checked ? '1' : '0');
+            }}
+          />{' '}
+          commit each
+        </label>
+      </div>
+    </div>
+  );
+}
+
 /** How things are going, without asking anyone: the work under way, what waits, what is next, the tests. */
-function Now({ proj, data, tabs, busy, act, open }: { proj: string; data: WorkAnswer; tabs: TabView[]; busy: string | null; act: Act; open: (w: WorkWant) => void }) {
+function Now({ proj, data, tab, tabs, busy, act, open, onNewTab }: { proj: string; data: WorkAnswer; tab: TabView; tabs: TabView[]; busy: string | null; act: Act; open: (w: WorkWant) => void; onNewTab: OnNewTab }) {
   const items = data.items ?? [];
   const plans = data.plans ?? [];
   const planOf = (id: string | undefined) => plans.find((p) => p.id === id);
-  const doing = items.filter((w) => w.status === 'doing');
+  const tabOf = (w: WorkItem) => tabs.find((t) => t.id === w.tab);
+  // What is being done is what an agent is at this moment, whatever the item's status says.
+  const live = (w: WorkItem) => w.status === 'doing' && !!tabOf(w)?.busy;
+  const doing = items.filter(live);
+  const stalled = items.filter((w) => w.status === 'doing' && !live(w));
   const review = items.filter((w) => w.status === 'review');
+  /** The item a session had last that waits to be looked at: what it is most likely back at, though nothing says so. */
+  const lastOf = (t: TabView) => review.filter((w) => w.tab === t.id).sort((a, b) => b.updated - a.updated)[0];
+  const found = items.filter((w) => w.status === 'todo' && /— Added by /.test(w.log[0] ?? '') && Date.now() - w.created < 24 * 3600_000);
+  const taken = new Set(doing.map((w) => w.tab));
+  const other = tabs.filter((t) => t.type === 'claude' && t.busy && !taken.has(t.id));
   const todo = items.filter((w) => w.status === 'todo');
   const active = plans.filter((p) => p.status === 'active');
   const loose = todo.filter((w) => !planOf(w.plan));
@@ -461,43 +701,99 @@ function Now({ proj, data, tabs, busy, act, open }: { proj: string; data: WorkAn
       </button>
     );
 
+  const empty = !items.length && !plans.length;
+  const scanBox = <Scan proj={proj} tab={tab} busy={busy} act={act} open={open} onNewTab={onNewTab} />;
+
   return (
     <div className="work-now-body">
-      {!items.length && !plans.length && (
-        <div className="hint">
-          Nothing here yet. Put what is to be done in the <b>Queue</b>, and the lines of work the project has in <b>Plans</b>.
-          <br />
-          This page then shows, at any moment, how the work under way is doing, what waits for you, and what comes next.
-        </div>
+      {empty && (
+        <section aria-label="Start the queue">
+          <h3>Start the queue</h3>
+          <div className="muted work-lead">
+            Nothing here yet. Write what is to be done in the <b>Queue</b> yourself, or start from what the project already holds:
+          </div>
+          {scanBox}
+        </section>
       )}
       <section aria-label="Being done">
         <h3>
-          Being done <span className="muted">{doing.length}</span>
+          Being done <span className="muted">{doing.length + other.length}</span>
         </h3>
-        {!doing.length && <div className="muted">Nothing is being worked on.</div>}
+        {!doing.length && !other.length && <div className="muted">No agent is working right now.</div>}
         {doing.map((w) => {
-          const its = tabs.find((t) => t.id === w.tab);
+          const its = tabOf(w)!;
           const ev = evidenceOf(w);
           return (
             <div key={w.file} className="work-card">
               <div className="row">
+                <span className="spinner" aria-hidden="true" />
                 {title(w)}
                 {planChip(w)}
                 <span className="grow" />
-                {its ? (
-                  <button className="link" onClick={() => hub.showTab(its.id)} title="Show the session">
-                    {hub.agentName(its)} · {its.busy ? 'working now' : 'idle'}
-                  </button>
-                ) : (
-                  <span className="muted">{w.tab ? 'its session is closed' : 'no session'}</span>
-                )}
+                <button className="link" onClick={() => hub.showTab(its.id)} title="Show the session">
+                  {hub.agentName(its)} · working now
+                </button>
               </div>
               <Progress p={w.progress} />
+              <Seen a={w.activity} going />
               <div className="muted work-foot">{[ev?.text, `changed ${ago(w.updated)}`, lastLine(w)].filter(Boolean).join(' · ')}</div>
             </div>
           );
         })}
+        {other.map((t) => (
+          <div key={t.id} className="work-card">
+            <div className="row">
+              <span className="spinner" aria-hidden="true" />
+              <button className="link work-open" onClick={() => hub.showTab(t.id)} title="Show the session">
+                {t.title}
+              </button>
+              {lastOf(t) ? (
+                <span className="muted">
+                  given no item now; it last had {title(lastOf(t)!)}
+                </span>
+              ) : (
+                <span className="muted">not on an item of the queue</span>
+              )}
+              <span className="grow" />
+              <button className="link" onClick={() => hub.showTab(t.id)} title="Show the session">
+                {hub.agentName(t)} · working now
+              </button>
+            </div>
+            <Seen a={data.seen?.[t.id]} going />
+          </div>
+        ))}
       </section>
+
+      {stalled.length > 0 && (
+        <section aria-label="Started, nobody on it now">
+          <h3 title="Marked as being done, but no agent is working on them at this moment">
+            Started, nobody on it now <span className="muted">{stalled.length}</span>
+          </h3>
+          {stalled.map((w) => {
+            const its = tabOf(w);
+            const ev = evidenceOf(w);
+            return (
+              <div key={w.file} className="work-card">
+                <div className="row">
+                  {title(w)}
+                  {planChip(w)}
+                  <span className="grow" />
+                  {its ? (
+                    <button className="link" onClick={() => hub.showTab(its.id)} title="Show the session">
+                      {hub.agentName(its)} · idle
+                    </button>
+                  ) : (
+                    <span className="muted">{w.tab ? 'its session is closed' : 'given to no session'}</span>
+                  )}
+                </div>
+                <Progress p={w.progress} />
+                <Seen a={w.activity} />
+                <div className="muted work-foot">{[ev?.text, `changed ${ago(w.updated)}`, lastLine(w)].filter(Boolean).join(' · ')}</div>
+              </div>
+            );
+          })}
+        </section>
+      )}
 
       <section aria-label="Waiting for you">
         <h3>
@@ -523,6 +819,24 @@ function Now({ proj, data, tabs, busy, act, open }: { proj: string; data: WorkAn
           );
         })}
       </section>
+
+      {found.length > 0 && (
+        <section aria-label="Found along the way">
+          <h3 title="Added to the queue by agents in the last day, and not started yet">
+            Found along the way <span className="muted">{found.length}</span>
+          </h3>
+          {found.map((w) => (
+            <div key={w.file} className="work-card">
+              <div className="row">
+                {title(w)}
+                <Priority w={w} />
+                {planChip(w)}
+              </div>
+              <div className="muted work-foot">{[w.log[0]?.replace(/^[\d-]+ [\d:]+ — /, ''), ago(w.created)].filter(Boolean).join(' · ')}</div>
+            </div>
+          ))}
+        </section>
+      )}
 
       <section aria-label="Next">
         <h3>Next</h3>
@@ -570,10 +884,134 @@ function Now({ proj, data, tabs, busy, act, open }: { proj: string; data: WorkAn
         <Tests proj={proj} data={data} busy={busy} act={act} />
       </section>
 
+      {!empty && (
+        <section aria-label="Scan">
+          <h3>Fill the queue from what the project already holds</h3>
+          {scanBox}
+        </section>
+      )}
+
+      <section aria-label="Agents">
+        <h3>How the agents work</h3>
+        <div className="work-tests">
+          <div className="work-policy" role="radiogroup" aria-label="What an agent does with something broken it comes across">
+            <span>When an agent comes across something broken that is not its item (a failing test, a bug it notices):</span>
+            {(
+              [
+                ['queue', 'Add it to the queue and carry on', 'It appears under Next, tagged bug, for you to decide when it is done.'],
+                ['fix', 'Fix it right away when it is small', 'It is added to the queue and shown as being done while the agent fixes it; larger things are only added.'],
+              ] as const
+            ).map(([id, label, hint]) => (
+              <label key={id} className="work-done wrap">
+                <input type="radio" name={`found-${proj}`} checked={(data.settings?.found ?? 'queue') === id} disabled={!!busy} onChange={() => void act('settings', { q: 'settings', found: id })} />
+                <span className="work-policy-name">{label}</span> <span>{hint}</span>
+              </label>
+            ))}
+            <span className="muted">Told to a session when it starts, and with every item it is given.</span>
+          </div>
+          <label className="work-done wrap">
+            <input type="checkbox" checked={data.settings?.report !== false} disabled={!!busy} onChange={(e) => void act('settings', { q: 'settings', report: e.target.checked })} /> Have agents record where their item stands when they begin, when a turn ends, and every
+            <input
+              className="work-minutes"
+              type="number"
+              min={0}
+              max={600}
+              key={data.settings?.reportAfter}
+              defaultValue={data.settings?.reportAfter ?? 5}
+              disabled={!!busy || data.settings?.report === false}
+              aria-label="Minutes of work"
+              onBlur={(e) => Number(e.target.value) !== data.settings?.reportAfter && e.target.value !== '' && void act('settings', { q: 'settings', reportAfter: Number(e.target.value) })}
+            />
+            minutes of work
+          </label>
+          <span className="muted">Each asking is one more round of the model. What the agent is seen doing (its tool calls, the files it changes) is shown either way and costs nothing.</span>
+        </div>
+      </section>
+
       <section aria-label="GitHub">
         <h3>GitHub</h3>
         <Mirror proj={proj} data={data} busy={busy} act={act} />
       </section>
+    </div>
+  );
+}
+
+/** For a project that was not built with the queue: looks through it for plans and things to do, and brings in what is picked. */
+function Scan({ proj, tab, busy, act, open, onNewTab }: { proj: string; tab: TabView; busy: string | null; act: Act; open: (w: WorkWant) => void; onNewTab: OnNewTab }) {
+  const [scan, setScan] = useState<WorkScan | null>(null);
+  const [said, setSaid] = useState('');
+  const { pick, agent, name } = useAgent();
+  const look = () => act('scan', { q: 'scan' }).then((r) => r.ok && setScan(r.scan ?? null));
+  const deeper = async () => {
+    const r = await act('scanBrief', { q: 'scanBrief' });
+    if (r.ok && r.text) onNewTab('claude', tab.cwd, { agent, title: 'Scan the project', draft: r.text });
+  };
+  return (
+    <div className="work-tests">
+      <div className="work-fill">
+        <div className="work-fill-opt">
+          <b>Have an agent fill the queue</b>
+          <span className="muted">It reads the project (the history, half-done work, which TODOs matter) and writes the plans and the items. A session opens with the request written out; nothing is sent until you send it.</span>
+          <div className="row">
+            <button className="primary small" disabled={!!busy || !agent} onClick={() => void deeper()}>
+              {busy === 'scanBrief' ? '…' : 'Scan and fill the queue'}
+            </button>
+            <span className="muted">with</span>
+            {pick}
+          </div>
+        </div>
+        <div className="work-fill-opt">
+          <b>Bring in the task lists it has</b>
+          <span className="muted">Looks through the repository for plans, task lists and TODO comments, without an agent. Looking changes nothing; you pick what to bring in.</span>
+          <div className="row">
+            <button className="ghost bordered small" disabled={!!busy} onClick={() => void look()}>
+              {busy === 'scan' ? '…' : scan ? 'Look again' : 'Look for task lists'}
+            </button>
+          </div>
+        </div>
+      </div>
+      {scan && !scan.docs.length && <div className="muted">No document with a task list, and none named as a plan, roadmap or to-do list.</div>}
+      {scan?.docs.map((d) => (
+        <div key={d.file} className="work-test">
+          <div className="row">
+            <span>
+              <b>{d.title}</b> <code>{d.file}</code>{' '}
+              <span className="muted">
+                {d.open} open, {d.done} done{d.open ? ` · ${d.fresh} not in the queue yet` : ''}
+              </span>
+            </span>
+            <span className="grow" />
+            {d.plan && (
+              <button className="link" onClick={() => open({ plan: d.plan })}>
+                Its plan
+              </button>
+            )}
+            {(!d.plan || d.fresh > 0) && (
+              <button
+                className="ghost bordered small"
+                disabled={!!busy}
+                title={d.plan ? 'Adds its open tasks that are not in the queue yet to its plan' : 'Makes a plan with this name, and an item for each open task'}
+                onClick={() =>
+                  void act('scanTake', { q: 'scanTake', file: d.file }).then((r) => {
+                    if (!r.ok) return;
+                    setSaid(`${d.title}: ${r.text ?? ''}`);
+                    void look();
+                  })
+                }
+              >
+                {d.plan ? `Add the ${d.fresh} new` : 'Bring in as a plan'}
+              </button>
+            )}
+          </div>
+          {d.some.length > 0 && !d.plan && <div className="muted work-some">{d.some.join(' · ')}{d.open > d.some.length ? ' · …' : ''}</div>}
+        </div>
+      ))}
+      {said && <div className="muted">{said}</div>}
+      {scan && scan.todoTotal > 0 && (
+        <div className="muted" title={scan.todoFiles.map((t) => `${t.file}: ${t.count}`).join('\n')}>
+          {scan.todoTotal} TODO and FIXME comment{scan.todoTotal === 1 ? '' : 's'} in {scan.todoIn} file{scan.todoIn === 1 ? '' : 's'}, most in {scan.todoFiles.slice(0, 3).map((t) => `${t.file} (${t.count})`).join(', ')}. They are not brought in one by one: which of them are real work takes reading.
+        </div>
+      )}
     </div>
   );
 }
@@ -791,6 +1229,14 @@ function Item({
             onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
           />
         </label>
+        <label className="work-field narrow">
+          <span className="muted">Priority</span>
+          <select value={item.priority ?? 'normal'} disabled={!!busy} onChange={(e) => void save({ priority: e.target.value as WorkPriority })}>
+            <option value="high">High</option>
+            <option value="normal">Normal</option>
+            <option value="low">Low</option>
+          </select>
+        </label>
         <label className="work-field">
           <span className="muted">Plan</span>
           <select value={plans.some((p) => p.id === item.plan) ? item.plan : ''} disabled={!!busy} onChange={(e) => void save({ plan: e.target.value || null })}>
@@ -839,6 +1285,7 @@ function Item({
         <div className="work-block">
           <h3>How it is going</h3>
           <Progress p={item.progress} full />
+          <Seen a={item.activity} />
           {its && itsDir && data && <Tests proj={proj} data={data} busy={busy} act={act} only={{ dir: itsDir, tab: its.id }} />}
         </div>
       )}
@@ -859,6 +1306,8 @@ function Item({
             {itsDir ? 'Where the work is' : 'Here'}
           </button>
           <span className="muted">The session is told where the work stands; nothing is sent until you send it.</span>
+          <OpenSession tabs={tabs} label="Or send it to an open session now:" doing="Send it" hint="The item is sent to that session as a message, at once; it waits its turn if the session is busy" busy={!!busy} onPick={(t) => void act('send', { q: 'send', item: item.id, tab: t })} />
+          <OpenSession tabs={tabs} not={its?.id} label="Or say that an open session is already at it:" doing="It is this one" busy={!!busy} onPick={(t) => void act('give', { q: 'give', item: item.id, tab: t })} />
         </div>
       )}
 
@@ -1018,6 +1467,7 @@ function Plan({
           On this plan
         </button>
         <span className="muted">It carries on from what the files say, so a session can be closed at any time.</span>
+        <OpenSession tabs={tabs.filter((t) => t.plan !== plan.id)} label="Or put an open session on it:" doing="Put it on this plan" busy={!!busy} onPick={(t) => void act('attach', { q: 'attach', tab: t, plan: plan.id })} />
         {sessions.length > 0 && (
           <span className="where">
             <span className="muted">Open now:</span>
@@ -1149,6 +1599,7 @@ export function WorkStrip({ proj, tab }: { proj: string; tab: TabView }) {
             <span className="muted">{w.id}</span> <span className="strip-title">{w.title}</span>
             {steps.length > 0 && <Bar done={steps.filter((s) => s.done).length} total={steps.length} />}
             {now && <span className="muted strip-now">Now: {now.text}</span>}
+            {!steps.length && w.activity && !w.activity.over && <span className="muted strip-now">{w.activity.tools} tool calls this turn</span>}
             {w.status === 'review' && <span className="badge work-review">to review</span>}
             {!!w.progress?.problems.length && (
               <span className="badge warn" title={w.progress.problems.join('\n')}>

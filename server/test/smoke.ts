@@ -1678,6 +1678,13 @@ async function main(): Promise<void> {
     const tab = mine().tabs[had].id;
     const given = await work({ q: 'give', item: 1, tab });
     check('an item given to an agent is being done, on the branch of that tab', given.item?.status === 'doing' && given.item.branch === 'main' && !!given.item.base && given.item.tab === tab, given);
+    // Asked at once, not after the five minutes of work a real project waits for.
+    await work({ q: 'settings', reportAfter: 0 });
+    const shown: string[] = [];
+    const unseen = c.tap((m) => {
+      if (m.type === 'claudeEvent' && m.tab === tab) shown.push(`${m.event.k}:${'text' in m.event ? m.event.text : ''}`);
+      if (m.type === 'claudeDelta' && m.tab === tab) shown.push(`delta:${m.text}`);
+    });
     const ended = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === tab && m.event.k === 'result');
     c.send({ type: 'claudeSend', proj, tab, text: 'write made.txt' });
     await ended;
@@ -1687,11 +1694,91 @@ async function main(): Promise<void> {
       after = await work({ q: 'list' });
     }
     check('a turn that left changes puts the item up for review, saying what it left', one(after)?.status === 'review' && !!one(after)?.log.some((l) => /Echo ended its turn: 1 changed file not committed/.test(l)), one(after));
+    // The turn changed a file and said nothing of where the item stands: the agent is asked, out of the conversation.
+    for (let i = 0; i < 40 && !(one(after)?.progress && !mine().tabs.find((t) => t.id === tab)?.busy); i++) {
+      await new Promise((r) => setTimeout(r, 250));
+      after = await work({ q: 'list' });
+    }
+    const told = one(after)?.progress;
+    check('an agent that says nothing of its progress is asked, and its answer is recorded', told?.steps.map((s) => `${s.done ? 'x' : ' '}${s.text}`).join() === 'xWrite the file, Have it looked at' && told.problems.join() === 'Nothing reads the file yet' && /Echo wrote/.test(told.standing), one(after));
+    check('neither the question nor the answer is in the conversation', shown.length > 0 && !shown.some((l) => /PROGRESS REPORT|STANDING/.test(l)) && shown.filter((l) => l.startsWith('text')).length === 1 && shown.filter((l) => l.startsWith('user')).length === 1, shown);
+    check('what the agent did in the turn was seen', one(after)?.activity?.tools === 1 && one(after)?.activity?.files.join() === 'made.txt' && one(after)?.activity?.over === true && /^Write made\.txt/.test(one(after)?.activity?.last ?? ''), one(after)?.activity);
+    // A turn that changes nothing owes nothing; nor does any turn of a project that does not want the asking.
+    await work({ q: 'update', item: 1, progress: { steps: [{ text: 'All of it', done: true }], problems: [], standing: 'Finished.' }, status: 'doing' });
+    let over = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === tab && m.event.k === 'result');
+    c.send({ type: 'claudeSend', proj, tab, text: 'just talk' });
+    await over;
+    check('the setting is kept in the project', (await work({ q: 'settings', report: false })).settings?.report === false && /"report": false/.test(readFileSync(join(dir, '.lightshell', 'settings.json'), 'utf8')));
+    check('and how long to wait', (await work({ q: 'settings', report: true, reportAfter: 30 })).settings?.reportAfter === 30);
+    over = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === tab && m.event.k === 'result');
+    c.send({ type: 'claudeSend', proj, tab, text: 'write made.txt' });
+    await over;
+    await new Promise((r) => setTimeout(r, 1200));
+    after = await work({ q: 'list' });
+    check('a turn that changed nothing, or a short one with every step recorded as done, is not asked', one(after)?.progress?.steps.map((x) => x.text).join() === 'All of it' && !shown.some((l) => /PROGRESS REPORT|STANDING/.test(l)), [one(after), shown]);
+    // Work that has begun with nothing recorded of it is asked about without waiting for the clock.
+    await work({ q: 'update', item: 1, progress: null });
+    over = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === tab && m.event.k === 'result');
+    c.send({ type: 'claudeSend', proj, tab, text: 'write made.txt' });
+    await over;
+    for (let i = 0; i < 40 && !(one(after)?.progress?.steps.length === 2 && !mine().tabs.find((t) => t.id === tab)?.busy); i++) {
+      await new Promise((r) => setTimeout(r, 250));
+      after = await work({ q: 'list' });
+    }
+    check('work that began with nothing recorded is asked about at once, long before the clock', one(after)?.progress?.steps.length === 2 && after.seen?.[tab]?.over === true, [one(after), after.seen]);
+    unseen();
     commit('the work');
     const merged = await work({ q: 'list' });
     check('work whose commits are in the default branch is done', one(merged)?.status === 'done' && one(merged)?.evidence?.commits === 1 && one(merged)?.evidence?.merged === true, one(merged));
     const gone = await work({ q: 'remove', item: 2 });
     check('an item can be removed, and its file with it', gone.ok && !existsSync(join(dir, second.item?.file ?? 'none')) && (await work({ q: 'list' })).items?.length === 1);
+
+    // Priorities, sending the next item to an agent, and having one work through the queue.
+    {
+      const plain = await work({ q: 'add', title: 'Plain thing' });
+      const stuck = await work({ q: 'add', title: 'A stuck thing', priority: 'low', tags: ['later'] });
+      const urgent = await work({ q: 'add', title: 'Urgent thing', priority: 'high' });
+      const ids = [plain, stuck, urgent].map((a) => a.item?.id ?? 0);
+      let now = await work({ q: 'list' });
+      const todo = () => now.items?.filter((w) => w.status === 'todo').map((w) => w.id).join();
+      check('a high priority comes first in the queue and a low one last', todo() === [ids[2], ids[0], ids[1]].join() && /priority: high/.test(readFileSync(join(dir, urgent.item?.file ?? 'none'), 'utf8')), now.items);
+      const got: string[] = [];
+      const untap = c.tap((m) => {
+        if (m.type === 'claudeEvent' && m.tab === tab && m.event.k === 'user') got.push(m.event.text);
+      });
+      let ends = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === tab && m.event.k === 'result');
+      const sent = await work({ q: 'send', tab });
+      await ends;
+      check('the next item is given to an agent and sent to it', sent.item?.id === ids[2] && sent.item.status === 'doing' && sent.item.tab === tab && /^Please work on item \d+ of this project's work queue: Urgent thing/.test(got[0] ?? ''), [sent, got]);
+      check('sending the next of a filter with nothing in it is refused', !(await work({ q: 'send', tab, filter: { tag: 'nosuch' } })).ok);
+      const ran = await work({ q: 'run', tab, commit: true });
+      const wait = async (ok: (a: Ans) => boolean | undefined) => {
+        for (let i = 0; i < 60; i++) {
+          now = await work({ q: 'list' });
+          if (ok(now)) return;
+          await new Promise((r) => setTimeout(r, 250));
+        }
+      };
+      await wait((a) => a.run?.state === 'paused');
+      const it = (n: number) => now.items?.find((w) => w.id === n);
+      check('an agent works through the queue, one item after the other', ran.ok && now.run?.done.join() === String(ids[0]) && it(ids[0])?.status === 'review' && got.length === 3 && /Plain thing/.test(got[1]) && /ITEM DONE/.test(got[1]) && /commit the work/.test(got[1]), [now.run, got]);
+      check('and stops at an item it cannot finish, saying why', now.run?.item === ids[1] && /echo is stuck/.test(now.run?.why ?? '') && it(ids[1])?.tab === tab, now.run);
+      check('a second run is refused while one is on', !(await work({ q: 'run', tab })).ok);
+      const more = await work({ q: 'add', title: 'One more thing', tags: ['later'] });
+      await work({ q: 'runSet', how: 'go' });
+      await wait((a) => a.run?.state === 'ended');
+      check('carried on, it goes through what was added meanwhile and ends when nothing is left', now.run?.state === 'ended' && now.run.done.join() === [ids[0], ids[1], more.item?.id].join() && got.length === 4, [now.run, got]);
+      await work({ q: 'runSet', how: 'end' });
+      check('a run that is over can be dismissed', !(await work({ q: 'list' })).run);
+      untap();
+      for (const n of [...ids, more.item?.id ?? 0]) await work({ q: 'remove', item: n });
+      // What an agent does with something broken that is not its item is the project's to say.
+      const policy = await work({ q: 'settings', found: 'fix' });
+      const fixBrief = await work({ q: 'brief', item: 1 });
+      check('the policy for what is found along the way is kept in the project and told with an item', policy.settings?.found === 'fix' && /"found": "fix"/.test(readFileSync(join(dir, '.lightshell', 'settings.json'), 'utf8')) && /fix it right away when the fix is small/.test(fixBrief.text ?? '') && /take that item/.test(fixBrief.text ?? ''), [policy, fixBrief.text]);
+      const back = await work({ q: 'settings', found: 'queue' });
+      check('and by default such things go to the queue', back.settings?.found === 'queue' && /do not fix it now/.test((await work({ q: 'brief', item: 1 })).text ?? ''), back);
+    }
 
     // Plans, progress, what a new session is told, the tests, and the issues on GitHub.
     const until = async (ok: (a: Ans) => boolean | undefined): Promise<Ans> => {
@@ -1784,6 +1871,26 @@ async function main(): Promise<void> {
       check('and then the two agree', /already agree/.test(said.text ?? '') && !(await work({ q: 'list' })).mirror?.error, said);
       await work({ q: 'settings', mirror: false });
     }
+
+    // A project that was not built with the queue: its documents are found, and brought in when asked.
+    mkdirSync(join(dir, 'docs'), { recursive: true });
+    writeFileSync(join(dir, 'docs', 'ROADMAP.md'), '# Road to 2.0\n\nSome words.\n\n- [x] Old thing\n- [ ] Ship the **installer**\n- [ ] Build on Windows\n\n```\n- [ ] not a task, an example\n```\n');
+    writeFileSync(join(dir, 'notes.md'), 'Nothing to do in here.\n');
+    writeFileSync(join(dir, 'code.js'), '// TODO: tidy this\n// FIXME later\nlet x = 1;\n');
+    let scan = (await work({ q: 'scan' })).scan;
+    const road = scan?.docs.find((d) => d.file === 'docs/ROADMAP.md');
+    check('a scan finds the documents that hold tasks, and the TODO comments', scan?.docs.length === 1 && road?.title === 'Road to 2.0' && road.open === 2 && road.done === 1 && road.fresh === 1 && scan.todoTotal === 2 && scan.todoFiles[0]?.file === 'code.js', scan);
+    check('looking writes nothing', (await work({ q: 'list' })).plans?.length === 1);
+    const took = await work({ q: 'scanTake', file: 'docs/ROADMAP.md' });
+    now = await work({ q: 'list' });
+    const roadPlan = now.plans?.find((x) => x.title === 'Road to 2.0');
+    check('a document is brought in as a plan with its open tasks, less what the queue has', took.ok && !!roadPlan && /ROADMAP\.md/.test(roadPlan.body) && now.items?.filter((w) => w.plan === roadPlan.id).map((w) => w.title).join() === 'Ship the installer', [took, now.plans, now.items]);
+    const again = await work({ q: 'scanTake', file: 'docs/ROADMAP.md' });
+    scan = (await work({ q: 'scan' })).scan;
+    check('bringing it in again adds nothing', again.ok && (await work({ q: 'list' })).items?.length === now.items?.length && scan?.docs[0]?.fresh === 0 && scan.docs[0].plan === roadPlan?.id, [again, scan]);
+    const ask = await work({ q: 'scanBrief' });
+    check('an agent can be asked for the deeper look, and is told what is there', ask.ok && /docs\/ROADMAP\.md/.test(ask.text ?? '') && /\.lightshell\/work/.test(ask.text ?? '') && /Road to 2\.0/.test(ask.text ?? ''), ask);
+    check('a file that is not such a document is refused', !(await work({ q: 'scanTake', file: 'notes.md' })).ok);
 
     tied = await work({ q: 'planRemove', plan: 'portability' });
     now = await work({ q: 'list' });
