@@ -501,7 +501,7 @@ store those credentials. See
 - Each tab keeps its agent session id, so the conversation resumes after a server restart.
 - When Claude asks a multiple-choice question, the tab shows a form; pick options or type your own answer.
 - Attach images with the Image button, by pasting, or by dropping them on the message box (up to 8 per message; large ones are scaled down in the browser).
-- A message sent while Claude is working is queued and delivered when the turn ends. Queued messages can be removed, and are lost if the server restarts.
+- A message sent while Claude is working is handed to it at once, and Claude reads it at its next step: after the tool call under way, or when the turn ends if there is no further step. It joins the conversation where it was read. **Queue**, shown beside **Send** while Claude works, holds a message until the turn ends instead. Commands (`/…`), messages sent with **Queue**, and messages to an agent that cannot read mid-turn, wait for the turn to end; those can be removed while they wait. Waiting messages are lost if the server restarts.
 
 A dot marks a tab where Claude finished or is waiting for an answer, or a
 command that ran over ten seconds ended, while you were looking elsewhere; the
@@ -638,6 +638,12 @@ for viewing only.
 can also be dropped on the list. Each row has **Rename** and **Delete** (shown
 on hover). Delete removes a folder with everything in it and cannot be undone,
 so it asks first. An upload does not replace an existing file.
+
+A file that is a program (marked executable, or a script such as `.sh`, `.py`
+or `.js`) also has **▶ Run**. It shows the command first, to change or add
+arguments to, and on **Run** runs it in that folder, in a shell tab named
+“run”. The same tab serves the next run; a second one is opened only while
+something is still running in the first.
 
 File paths in shell output and in Claude's replies are links: click one to open
 it in the project's Files tab (one is made if needed), with its preview. Paths

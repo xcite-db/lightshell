@@ -5,7 +5,7 @@
 
 import { execFileSync, fork, type ChildProcess } from 'node:child_process';
 import { get as httpsGet } from 'node:https';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -578,6 +578,7 @@ async function main(): Promise<void> {
   writeFileSync(join(filesDir, 'b.txt'), 'hello file browser');
   writeFileSync(join(filesDir, 'a.md'), '# title');
   writeFileSync(join(filesDir, 'blob.dat'), Buffer.from([0, 1, 2, 3]));
+  if (process.platform !== 'win32') chmodSync(join(filesDir, 'blob.dat'), 0o755);
   c.send({ type: 'createTab', proj, kind: 'files' });
   await c.wait((m) => m.type === 'projects' && m.projects[0].tabs.length === 3);
   const ftab = c.projects[0].tabs[2].id;
@@ -587,6 +588,7 @@ async function main(): Promise<void> {
   c.send({ type: 'fsList', proj, tab: ftab, path: filesDir });
   const list = await listed;
   check('folder listed, folders first', list.entries.map((e) => e.name).join() === 'inner,a.md,b.txt,blob.dat', list);
+  if (process.platform !== 'win32') check('a file that can be run is marked, and no other', list.entries.map((e) => !!e.exec).join() === 'false,false,false,true', list);
   check('listing has sizes and a parent', list.entries[2].size === 18 && !!list.parent, list);
   await c.wait((m) => m.type === 'projects' && m.projects[0].tabs[2].cwd === list.path, 3000).catch(() => undefined);
   check('tab remembers its folder', c.projects[0].tabs[2].cwd === list.path, c.projects[0].tabs[2]);
@@ -1092,12 +1094,14 @@ async function main(): Promise<void> {
       };
       const who = await gh({ q: 'account' });
       check('the GitHub account is known', who.ok && who.account?.installed === true && who.account.login === 'tester', who);
+      check('with the organizations a repository can go to', who.account?.orgs?.join() === 'acme,other-org', who);
       const hub = join(dataDir, 'made', 'hub');
-      made = await make({ name: 'hub', root: hub, make: 'folder', github: 'private' });
+      made = await make({ name: 'hub', root: hub, make: 'folder', github: 'private', owner: 'acme' });
       const hubProj = made.proj!;
       let hubSt = c.wait<Status>((m) => m.type === 'gitStatus' && m.proj === hubProj);
       c.send({ type: 'gitStatus', proj: hubProj });
       check('a new project can be put on GitHub', made.ok && !made.warning && (await hubSt).remote === 'origin' && existsSync(join(process.env.FAKE_GH_DIR!, 'hub.git')), made);
+      check('under an organization', readFileSync(join(process.env.FAKE_GH_DIR!, 'last-created'), 'utf8') === 'acme/hub');
       did = await gitOp({ op: 'publish', name: 'fresh', private: true }, c.projects.find((p) => p.root === fresh)!.id);
       check('an existing project can be put on GitHub', did.ok && /github\.com\/tester\/fresh/.test(did.url ?? ''), did);
       did = await gitOp({ op: 'publish', name: 'fresh', private: true }, c.projects.find((p) => p.root === fresh)!.id);
@@ -1383,6 +1387,30 @@ async function main(): Promise<void> {
     const wroteEnd = await wrote;
     check('what a turn changed is noted for any agent', wroteEnd?.k === 'result' && wroteEnd.changed?.files === 1, wroteEnd);
 
+    // An agent that can reads a message during the turn; it is in the conversation from then.
+    {
+      const read = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === et.id && m.event.k === 'text' && m.event.text.startsWith('read meanwhile'), 8000).then((m) => m.event, () => undefined);
+      const shown = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === et.id && m.event.k === 'user' && m.event.text === 'steer left', 8000).then(() => true, () => false);
+      const handed = c.wait<{ queued: { text: string; handed?: boolean }[] }>((m) => m.type === 'claudeQueue' && m.tab === et.id && m.queued.length === 1, 8000).then((m) => m.queued[0], () => undefined);
+      const over = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === et.id && m.event.k === 'result', 8000);
+      c.send({ type: 'claudeSend', proj, tab: et.id, text: 'slow two' });
+      await c.wait((m) => m.type === 'projects' && !!m.projects[0]?.tabs[3]?.busy);
+      c.send({ type: 'claudeSend', proj, tab: et.id, text: 'steer left' });
+      check('a message sent during a turn is handed to the agent', (await handed)?.handed === true);
+      const got = await read;
+      check('and read before the turn ends', (await shown) && got?.k === 'text' && got.text === 'read meanwhile: steer left', got);
+      // Asked to wait, the same message is kept for the end of the turn.
+      const kept = c.wait<{ queued: { text: string; handed?: boolean }[] }>((m) => m.type === 'claudeQueue' && m.tab === et.id && m.queued.length === 1, 8000).then((m) => m.queued[0], () => undefined);
+      const later = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === et.id && m.event.k === 'text' && m.event.text.endsWith(': steer later'), 8000).then(() => true, () => false);
+      const laterOver = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === et.id && m.event.k === 'result' && m.event.ok, 8000).catch(() => undefined);
+      c.send({ type: 'claudeSend', proj, tab: et.id, text: 'steer later', wait: true });
+      const k = await kept;
+      c.send({ type: 'claudeInterrupt', proj, tab: et.id });
+      await over;
+      check('a message asked to wait is sent when the turn ends', k?.text === 'steer later' && !k.handed && (await later), k);
+      await laterOver;
+    }
+
     // Messages sent meanwhile wait their turn; stopping ends the turn.
     const stopped = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === et.id && m.event.k === 'result' && !m.event.ok);
     const after = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === et.id && m.event.k === 'text' && m.event.text.endsWith('next'));
@@ -1397,7 +1425,7 @@ async function main(): Promise<void> {
     const ehist = c.wait<Extract<ServerMsg, { type: 'claudeHistory' }>>((m) => m.type === 'claudeHistory' && m.tab === et.id);
     c.send({ type: 'openTab', proj, tab: et.id });
     const eh = await ehist;
-    check('its conversation is stored like any other', eh.events.filter((e) => e.k === 'user').length === 4 && eh.events.some((e) => e.k === 'tool' && e.result === 'written'), eh.events.map((e) => e.k));
+    check('its conversation is stored like any other', eh.events.filter((e) => e.k === 'user').length === 7 && eh.events.some((e) => e.k === 'tool' && e.result === 'written'), eh.events.map((e) => e.k));
     check('it is not shown another agent\'s models or limits', eh.models.length === 0 && eh.quota === undefined, eh.models);
     c.send({ type: 'closeTab', proj, tab: et.id });
     await c.wait((m) => m.type === 'projects' && m.projects[0].tabs.length === 3);

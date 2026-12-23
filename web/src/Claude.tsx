@@ -794,7 +794,7 @@ export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; s
     el.style.height = `${Math.min(el.scrollHeight, 240)}px`;
   }, [text]);
 
-  const send = () => {
+  const send = (wait = false) => {
     if (!text.trim() && !atts.length) return;
     if (conn.status !== 'online') return conn.fail('Not connected to the server; your message was kept.');
     conn.send({
@@ -803,6 +803,7 @@ export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; s
       tab: tab.id,
       text,
       images: atts.length ? atts.map(({ mime, data }) => ({ mime, data })) : undefined,
+      wait: wait || undefined,
     });
     for (const a of atts) URL.revokeObjectURL(a.url);
     changeAtts([]);
@@ -957,15 +958,15 @@ export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; s
           {state.queued.map((m) => (
             <div key={m.id} className="msg user queued">
               <div className="who">
-                Queued · sent when {who} finishes
-                <button
+                {m.handed ? `Sent · ${who} reads it at its next step` : `Queued · sent when ${who} finishes`}
+                {!m.handed && <button
                   className="x"
                   aria-label="Remove queued message"
                   title="Remove"
                   onClick={() => conn.send({ type: 'claudeUnqueue', proj, tab: tab.id, id: m.id })}
                 >
                   ×
-                </button>
+                </button>}
               </div>
               {m.text && <div className="plain">{m.text}</div>}
               {m.images > 0 && <div className="q-note">{m.images === 1 ? '1 image' : `${m.images} images`}</div>}
@@ -1028,7 +1029,7 @@ export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; s
               rows={1}
               value={text}
               aria-label={`Message to ${who}`}
-              placeholder={busy ? `Queue a message for when ${who} finishes · Esc stops it` : `Message ${who}${agent.commands ? ', or type / for commands' : ''}`}
+              placeholder={busy ? (agent.steers ? `Message ${who} while it works: it reads it at its next step · Esc stops it` : `Queue a message for when ${who} finishes · Esc stops it`) : `Message ${who}${agent.commands ? ', or type / for commands' : ''}`}
               onChange={(e) => change(e.target.value)}
               onKeyDown={onKey}
               onPaste={(e) => {
@@ -1063,13 +1064,18 @@ export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; s
                 Stop
               </button>
             )}
+            {busy && agent.steers && (
+              <button className="send queue" onClick={() => send(true)} disabled={!text.trim() && !atts.length} title={`Sent when ${who} finishes the current turn`}>
+                Queue
+              </button>
+            )}
             <button
               className="primary send"
-              onClick={send}
+              onClick={() => send()}
               disabled={!text.trim() && !atts.length}
-              title={busy ? `Sent when ${who} finishes the current turn` : undefined}
+              title={busy ? (agent.steers ? `${who} reads it at its next step` : `Sent when ${who} finishes the current turn`) : undefined}
             >
-              {busy ? 'Queue' : 'Send'}
+              {busy && !agent.steers ? 'Queue' : 'Send'}
             </button>
           </div>
           <div className="controls">

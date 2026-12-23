@@ -121,6 +121,8 @@ export interface GhAccount {
   installed: boolean;
   /** The signed-in user; unset when gh is not signed in. */
   login?: string;
+  /** The organizations the user belongs to, where a new repository can also go. */
+  orgs?: string[];
 }
 
 export interface GhLabel {
@@ -332,6 +334,8 @@ export interface FsEntry {
   dir: boolean;
   size: number;
   mtime: number;
+  /** A file marked as a program that can be run. Never set on Windows, which has no such mark. */
+  exec?: boolean;
   /** In a git repository: the file's status as in GitFile, or for a folder `M` when something inside changed. */
   git?: string;
 }
@@ -433,6 +437,8 @@ export interface AgentInfo {
   about?: string;
   /** Pictures can be attached to a message. */
   images: boolean;
+  /** A message sent while it works is read at its next step, not only after the turn. */
+  steers?: boolean;
   /** Its sessions say which models can be picked, and which slash commands they run. */
   models: boolean;
   commands: boolean;
@@ -528,12 +534,14 @@ export interface ImageData {
   data: string;
 }
 
-/** A message waiting for Claude to finish the current turn. */
+/** A message sent while the agent works, which it has not read yet. */
 export interface QueuedMsg {
   id: number;
   text: string;
   /** Number of attached images. */
   images: number;
+  /** The agent has it and reads it at its next step; otherwise it waits for the turn to end. */
+  handed?: boolean;
 }
 
 /** One stored entry of a Claude tab's conversation. */
@@ -652,7 +660,7 @@ export type ClientMsg =
    * with `make: 'clone'` it is the folder to clone `repo` into, under its own name. `git` starts a
    * repository in a new folder, `github` also makes one on GitHub. With `id`, projectMade answers.
    */
-  | { type: 'createProject'; name: string; root?: string; id?: number; make?: 'folder' | 'clone'; git?: boolean; github?: 'private' | 'public'; repo?: string }
+  | { type: 'createProject'; name: string; root?: string; id?: number; make?: 'folder' | 'clone'; git?: boolean; github?: 'private' | 'public'; owner?: string; repo?: string }
   | { type: 'renameProject'; proj: string; name: string }
   /**
    * Gives a project another folder. With `rename` its folder is renamed or moved to `root` on disk;
@@ -691,8 +699,8 @@ export type ClientMsg =
   | { type: 'complete'; proj: string; tab: string; id: number; text: string; pos: number }
   | { type: 'interrupt'; proj: string; tab: string }
   | { type: 'resize'; proj: string; tab: string; cols: number; rows: number }
-  /** Sent while Claude is working, the message is queued and delivered when the turn ends. */
-  | { type: 'claudeSend'; proj: string; tab: string; text: string; images?: ImageData[] }
+  /** Sent while the agent is working, the message is read at its next step, or when the turn ends if the agent cannot take it sooner or `wait` asks for that. */
+  | { type: 'claudeSend'; proj: string; tab: string; text: string; images?: ImageData[]; wait?: boolean }
   | { type: 'claudeUnqueue'; proj: string; tab: string; id: number }
   /** Answers to an AskUserQuestion call, keyed by question text. */
   | { type: 'claudeAnswer'; proj: string; tab: string; id: string; answers: Record<string, string> }

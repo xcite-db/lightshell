@@ -449,7 +449,7 @@ async function handle(ws: WebSocket, viewer: Viewer, m: ClientMsg): Promise<void
     case 'resize':
       return manager.resize(m.proj, m.tab, Number(m.cols), Number(m.rows));
     case 'claudeSend':
-      return manager.claudeSend(m.proj, m.tab, String(m.text ?? ''), m.images ?? []);
+      return manager.claudeSend(m.proj, m.tab, String(m.text ?? ''), m.images ?? [], m.wait === true);
     case 'claudeUnqueue':
       return manager.claudeUnqueue(m.proj, m.tab, Number(m.id));
     case 'claudeAnswer':

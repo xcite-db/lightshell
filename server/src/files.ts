@@ -104,7 +104,7 @@ export async function listDir(
       const full = join(dir, d.name);
       try {
         const s = await stat(full); // follows links, so a linked folder opens as a folder
-        return { name: d.name, path: full, dir: s.isDirectory(), size: s.size, mtime: s.mtimeMs };
+        return { name: d.name, path: full, dir: s.isDirectory(), size: s.size, mtime: s.mtimeMs, ...(s.isFile() && process.platform !== 'win32' && s.mode & 0o111 ? { exec: true } : {}) };
       } catch {
         return { name: d.name, path: full, dir: d.isDirectory(), size: 0, mtime: 0 };
       }

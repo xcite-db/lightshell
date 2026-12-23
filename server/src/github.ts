@@ -50,7 +50,15 @@ export async function ghAccount(cwd: string, fresh = false): Promise<GhAccount> 
         else resolve(`${stdout}\n${stderr}`);
       });
     });
-    value = { installed: true, login: /Logged in to \S+ (?:account|as) (\S+)/.exec(said)?.[1] };
+    const login = /Logged in to \S+ (?:account|as) (\S+)/.exec(said)?.[1];
+    // Only some of these let the user make a repository; GitHub says which when one is made.
+    const orgs = login
+      ? await gh(cwd, ['api', '--method', 'GET', '--paginate', 'user/orgs', '--jq', '.[].login']).then(
+          (out) => out.split(/\s+/).filter((o) => /^[\w.-]+$/.test(o)),
+          () => [],
+        )
+      : [];
+    value = { installed: true, login, ...(orgs.length ? { orgs } : {}) };
   } catch {
     value = { installed: false };
   }

@@ -34,6 +34,16 @@ class EchoSession implements AgentSession {
     this.timer = setTimeout(() => this.work(text, reply, began), text.startsWith('slow') ? 60_000 : 300);
   }
 
+  // "steer …" is read during the turn; anything else waits for the turn to end.
+  steer(ref: number, text: string): boolean {
+    if (!this.busy || !text.startsWith('steer')) return false;
+    setTimeout(() => {
+      this.cb.taken(ref);
+      this.cb.event({ k: 'text', text: `read meanwhile: ${text}` });
+    }, 50);
+    return true;
+  }
+
   private work(text: string, reply: string, began: number): void {
     // "write NAME" changes a file, as an agent's tool would.
     const file = /^write (\S+)/.exec(text)?.[1];

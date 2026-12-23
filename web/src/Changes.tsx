@@ -320,12 +320,46 @@ function BranchMenu({
 
 // ---------- putting a repository on GitHub ----------
 
+/** Whose the new repository is: the user's own, or an organization they belong to. The last choice is kept. */
+export function useOwner(account: GhAccount | null): [string, (o: string) => void] {
+  const [owner, setOwner] = useState(() => localStorage.getItem('lightshell.ghOwner') ?? '');
+  const known = !!account?.login && (owner === account.login || !!account.orgs?.includes(owner));
+  return [
+    known ? owner : (account?.login ?? ''),
+    (o) => {
+      setOwner(o);
+      localStorage.setItem('lightshell.ghOwner', o);
+    },
+  ];
+}
+
+/** The name to make the repository under. An owner typed into the name itself wins. */
+export const ownedName = (account: GhAccount, owner: string, name: string): string => {
+  name = name.trim();
+  return name.includes('/') || !owner || owner === account.login ? name : `${owner}/${name}`;
+};
+
+export function OwnerPick({ account, owner, setOwner, disabled }: { account: GhAccount; owner: string; setOwner: (o: string) => void; disabled?: boolean }) {
+  if (!account.login || !account.orgs?.length) return null;
+  return (
+    <select className="owner-pick" aria-label="Owner" title="Whose repository this is: yours, or an organization's" value={owner} disabled={disabled} onChange={(e) => setOwner(e.target.value)}>
+      <option value={account.login}>{account.login}</option>
+      {account.orgs.map((o) => (
+        <option key={o} value={o}>
+          {o}
+        </option>
+      ))}
+    </select>
+  );
+}
+
 function PublishBox({ sum, busy, run }: { sum: Summary; busy: boolean; run: (ask: GitAsk) => Promise<GitDone> }) {
   const [open, setOpen] = useState(false);
   const [name, setName] = useState('');
   const [priv, setPriv] = useState(true);
   const [url, setUrl] = useState('');
   const [account, setAccount] = useState<GhAccount | null>(null);
+  const [owner, setOwner] = useOwner(account);
   const box = useDismiss(open, () => setOpen(false));
 
   useEffect(() => {
@@ -360,12 +394,15 @@ function PublishBox({ sum, busy, run }: { sum: Summary; busy: boolean; run: (ask
               className="tree-new"
               onSubmit={(e) => {
                 e.preventDefault();
-                if (name.trim()) void go({ op: 'publish', name: name.trim(), private: priv });
+                if (name.trim()) void go({ op: 'publish', name: ownedName(account, owner, name), private: priv });
               }}
             >
               <label>
-                New repository on GitHub, as {account.login}
-                <input value={name} onChange={(e) => setName(e.target.value)} placeholder="my-app, or my-org/my-app" spellCheck={false} autoCapitalize="off" />
+                New repository on GitHub{account.orgs?.length ? '' : `, as ${account.login}`}
+                <div className="owned">
+                  <OwnerPick account={account} owner={owner} setOwner={setOwner} disabled={name.includes('/')} />
+                  <input value={name} onChange={(e) => setName(e.target.value)} placeholder={account.orgs?.length ? 'my-app' : 'my-app, or my-org/my-app'} spellCheck={false} autoCapitalize="off" />
+                </div>
               </label>
               <div className="tree-acts choice">
                 <label>

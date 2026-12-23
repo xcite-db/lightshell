@@ -14,7 +14,7 @@ import qrcode from 'qrcode-generator';
 import type { GhAccount, NetworkView, ProjectView, ServerMsg, TabType } from '../../server/src/protocol.ts';
 import type { AnsiScreen, Style } from './ansi.ts';
 import { BrowserPane } from './Browser.tsx';
-import { ago, ChangesPane } from './Changes.tsx';
+import { ago, ChangesPane, OwnerPick, useOwner } from './Changes.tsx';
 import { addClaudeDraft, ClaudePane } from './Claude.tsx';
 import { NewTabMenu, tabGlyph, tabKinds } from './NewTab.tsx';
 import { NARROW, TOUCH, useMedia } from './media.ts';
@@ -1060,6 +1060,7 @@ function ProjectForm({ home, windows, onDone, onMade, autoFocus }: { home?: stri
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const [account, setAccount] = useState<GhAccount | null>(null);
+  const [owner, setOwner] = useOwner(account);
 
   useEffect(() => {
     if (where !== 'existing' && !account) void conn.gh(undefined, undefined, { q: 'account' }).then((r) => setAccount(r.account ?? { installed: false }));
@@ -1082,7 +1083,7 @@ function ProjectForm({ home, windows, onDone, onMade, autoFocus }: { home?: stri
       where === 'existing'
         ? { name: title, root: root.trim() || undefined }
         : where === 'new'
-          ? { name: title, root: `${into}${sep}${folder}`, make: 'folder', git: git || (github && canGithub), github: github && canGithub ? (priv ? 'private' : 'public') : undefined }
+          ? { name: title, root: `${into}${sep}${folder}`, make: 'folder', git: git || (github && canGithub), github: github && canGithub ? (priv ? 'private' : 'public') : undefined, owner: github && canGithub && owner !== account?.login ? owner : undefined }
           : { name: title, root: into, make: 'clone', repo: repo.trim() },
     );
     setBusy(false);
@@ -1164,6 +1165,7 @@ function ProjectForm({ home, windows, onDone, onMade, autoFocus }: { home?: stri
           </label>
           {github && canGithub && (
             <div className="check choice">
+              {account && <OwnerPick account={account} owner={owner} setOwner={setOwner} />}
               <label>
                 <input type="radio" name="project-vis" checked={priv} onChange={() => setPriv(true)} /> Private
               </label>
@@ -1869,7 +1871,7 @@ export function App() {
             ) : tab && isBrowser ? (
               <BrowserPane key={tab.id} proj={project.id} tab={tab} />
             ) : tab && isFiles ? (
-              <FilesPane key={tab.id} proj={project.id} tab={tab} root={project.root} />
+              <FilesPane key={tab.id} proj={project.id} tab={tab} root={project.root} onNewTab={newTab} onShowTab={(id) => pickTab(project.id, id)} />
             ) : tab && claudeState ? (
               <ClaudePane key={tab.id} proj={project.id} tab={tab} state={claudeState} />
             ) : tab && state ? (

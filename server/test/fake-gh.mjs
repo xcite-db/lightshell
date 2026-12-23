@@ -114,6 +114,8 @@ const apiPath = args.find((a) => a.startsWith('repos/{owner}/{repo}/'))?.slice('
 const [group, verb] = args;
 if (group === 'auth' && verb === 'status') {
   console.log('github.com\n  ✓ Logged in to github.com account tester (keyring)');
+} else if (group === 'api' && args.includes('user/orgs')) {
+  console.log('acme\nother-org');
 } else if (group === 'issue' && verb === 'list') {
   const want = flag('--state') === 'closed' ? 'CLOSED' : 'OPEN';
   const search = (flag('--search') ?? '').toLowerCase();
@@ -200,7 +202,9 @@ if (group === 'auth' && verb === 'status') {
   git('init', '--quiet', '--bare', bare);
   git('remote', 'add', flag('--remote') ?? 'origin', bare);
   if (args.includes('--push')) git('push', '--quiet', '--set-upstream', 'origin', 'HEAD');
-  console.log(`https://github.com/tester/${name}`);
+  const owner = args[2].includes('/') ? args[2].split('/')[0] : 'tester';
+  writeFileSync(join(dir, 'last-created'), `${owner}/${name}`);
+  console.log(`https://github.com/${owner}/${name}`);
 } else if (group === 'repo' && verb === 'clone') {
   const bare = join(dir, `${args[2].split('/').pop()}.git`);
   if (!existsSync(bare)) fail('GraphQL: Could not resolve to a Repository');

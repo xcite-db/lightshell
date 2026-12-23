@@ -9,6 +9,7 @@
 // The session is kept in streaming-input mode so one process serves the whole
 // conversation, can be interrupted, and can ask for tool approvals.
 
+import { randomUUID } from 'node:crypto';
 import { copyFileSync, cpSync, existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
@@ -191,6 +192,8 @@ export class ClaudeSession implements AgentSession {
         permissionMode: mode,
         model: extra.model,
         includePartialMessages: true,
+        // Each message comes back when Claude takes it up, which is how `steer` learns it was read.
+        extraArgs: { 'replay-user-messages': null },
         pathToClaudeCodeExecutable: findClaude(),
         systemPrompt: { type: 'preset', preset: 'claude_code' },
         mcpServers: extra.mcpServers,
@@ -228,7 +231,26 @@ export class ClaudeSession implements AgentSession {
     if (this.dead) throw new Error('the Claude session has ended');
     if (this.busy) throw new Error('Claude is still working on the previous message');
     this.busy = true;
-    this.inbox.push({
+    this.inbox.push(this.message(text, images));
+  }
+
+  /** Messages handed over during a turn that Claude has not taken up yet, by the uuid each went with. */
+  private steered = new Map<string, number>();
+
+  /**
+   * Claude Code reads a message sent during a turn after the tool call under way, and starts a
+   * turn with it when the turn ends first. Commands are left to wait: they are not for mid-turn.
+   */
+  steer(ref: number, text: string, images: ImageData[] = []): boolean {
+    if (this.dead || this.closing || !this.busy || text.trimStart().startsWith('/')) return false;
+    const uuid = randomUUID();
+    this.steered.set(uuid, ref);
+    this.inbox.push({ ...this.message(text, images), uuid } as SDKUserMessage);
+    return true;
+  }
+
+  private message(text: string, images: ImageData[]): SDKUserMessage {
+    return {
       type: 'user',
       message: {
         role: 'user',
@@ -244,7 +266,7 @@ export class ClaudeSession implements AgentSession {
       },
       parent_tool_use_id: null,
       origin: { kind: 'human' },
-    } as SDKUserMessage);
+    } as SDKUserMessage;
   }
 
   async interrupt(): Promise<void> {
@@ -639,6 +661,15 @@ export class ClaudeSession implements AgentSession {
         break;
       }
       case 'user': {
+        if ('isReplay' in m && m.isReplay) {
+          const ref = this.steered.get(m.uuid);
+          if (ref === undefined) break;
+          this.steered.delete(m.uuid);
+          // Taken up after the turn it was sent in: it starts one.
+          this.wake();
+          this.cb.taken(ref);
+          break;
+        }
         const content = m.message.content;
         if (!Array.isArray(content)) break;
         for (const block of content) {
@@ -726,6 +757,7 @@ export const claudeAgent: AgentKind = {
   glyph: '✳',
   about: 'Ask Claude to work on the project',
   images: true,
+  steers: true,
   models: true,
   commands: true,
   modes: [

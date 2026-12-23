@@ -120,6 +120,10 @@ interface Queued {
   id: number;
   text: string;
   images: ImageData[];
+  /** The agent has it already and reads it at its next step; it is not ours to send again. */
+  handed?: boolean;
+  /** The user asked that it wait for the turn to end. */
+  wait?: boolean;
 }
 
 interface Running {
@@ -310,7 +314,7 @@ export class Manager {
    * on GitHub too), or a clone of a repository. Returns the project's id, and what could not be done
    * of the optional parts.
    */
-  async createProject(name: string, root?: string, how: Partial<Pick<Extract<ClientMsg, { type: 'createProject' }>, 'make' | 'git' | 'github' | 'repo'>> = {}): Promise<{ proj: string; warning?: string }> {
+  async createProject(name: string, root?: string, how: Partial<Pick<Extract<ClientMsg, { type: 'createProject' }>, 'make' | 'git' | 'github' | 'owner' | 'repo'>> = {}): Promise<{ proj: string; warning?: string }> {
     name = name.trim();
     if (!name) throw new Error('project name is empty');
     let dir = resolve(root?.trim() || homedir());
@@ -333,7 +337,7 @@ export class Manager {
       if (how.git || how.github) {
         try {
           await gitInit(dir);
-          if (how.github) await ghPublish(dir, basename(dir), how.github !== 'public', false);
+          if (how.github) await ghPublish(dir, how.owner ? `${String(how.owner).trim()}/${basename(dir)}` : basename(dir), how.github !== 'public', false);
         } catch (err) {
           // The folder is there and worth keeping; the rest can be done again from a Changes tab.
           warning = `The folder was made, but ${how.github && existsSync(join(dir, '.git')) ? 'not the repository on GitHub' : 'no git repository was started'}: ${err instanceof Error ? err.message : String(err)}`;
@@ -1468,7 +1472,7 @@ export class Manager {
 
   // ---------- Claude tabs ----------
 
-  async claudeSend(proj: string, tab: string, text: string, images: ImageData[] = []): Promise<void> {
+  async claudeSend(proj: string, tab: string, text: string, images: ImageData[] = [], wait = false): Promise<void> {
     const kind = this.kindOf(this.tab(proj, tab));
     if (!Array.isArray(images)) throw new Error('images must be a list');
     if (images.length > MAX_IMAGES) throw new Error(`at most ${MAX_IMAGES} images per message`);
@@ -1482,7 +1486,8 @@ export class Manager {
     const k = key(proj, tab);
     const a = this.agent(proj, tab);
     if (a.busy || this.queue.get(k)?.length) {
-      this.queue.set(k, [...(this.queue.get(k) ?? []), { id: ++this.queueId, text, images }]);
+      this.queue.set(k, [...(this.queue.get(k) ?? []), { id: ++this.queueId, text, images, ...(wait ? { wait } : {}) }]);
+      this.hand(proj, tab, a);
       this.announceQueue(proj, tab);
       if (!a.busy) this.drain(proj, tab);
       return;
@@ -1493,7 +1498,8 @@ export class Manager {
   claudeUnqueue(proj: string, tab: string, id: number): void {
     const k = key(proj, tab);
     const q = this.queue.get(k);
-    if (!q?.some((m) => m.id === id)) return;
+    // One the agent already has cannot be taken back.
+    if (!q?.some((m) => m.id === id && !m.handed)) return;
     this.queue.set(k, q.filter((m) => m.id !== id));
     this.announceQueue(proj, tab);
   }
@@ -1512,7 +1518,8 @@ export class Manager {
     return { type: 'claudeImage', proj, tab, seq, n, image: this.store.getImage(proj, tab, seq, n) ?? null };
   }
 
-  private deliver(proj: string, tab: string, a: AgentSession, text: string, images: ImageData[]): void {
+  /** Puts what the user said in the conversation. */
+  private said(proj: string, tab: string, text: string, images: ImageData[]): void {
     const e = this.addEvent(proj, tab, {
       k: 'user',
       text,
@@ -1521,6 +1528,37 @@ export class Manager {
         : undefined,
     });
     if (e) images.forEach((img, n) => this.store.putImage(proj, tab, e.seq, n, img));
+  }
+
+  /**
+   * Gives a working agent the waiting messages, in order, to read at its next step. An agent
+   * that cannot take one leaves it and those after it to wait for the turn to end.
+   */
+  private hand(proj: string, tab: string, a: AgentSession): void {
+    for (const m of this.queue.get(key(proj, tab)) ?? []) {
+      if (m.handed) continue;
+      if (m.wait || !a.busy || !a.steer?.(m.id, m.text, m.images)) return;
+      m.handed = true;
+    }
+  }
+
+  /** The agent read a message it was handed: it goes where it was read in the conversation. */
+  private taken(proj: string, tab: string, id: number): void {
+    const k = key(proj, tab);
+    const q = this.queue.get(k);
+    const m = q?.find((x) => x.id === id && x.handed);
+    if (!q || !m) return;
+    this.queue.set(k, q.filter((x) => x !== m));
+    this.said(proj, tab, m.text, m.images);
+    this.agentUsed.set(k, Date.now());
+    const a = this.agents.get(k);
+    if (a) this.hand(proj, tab, a);
+    this.announceQueue(proj, tab);
+    this.announce();
+  }
+
+  private deliver(proj: string, tab: string, a: AgentSession, text: string, images: ImageData[]): void {
+    this.said(proj, tab, text, images);
     const t = this.tabCache.get(key(proj, tab)) ?? this.tab(proj, tab);
     this.turnBase.set(key(proj, tab), gitSnapshot(t.tree ?? t.cwd).catch(() => undefined));
     this.agentUsed.set(key(proj, tab), Date.now());
@@ -1529,7 +1567,7 @@ export class Manager {
   }
 
   private queueView(k: string) {
-    return (this.queue.get(k) ?? []).map((m) => ({ id: m.id, text: m.text, images: m.images.length }));
+    return (this.queue.get(k) ?? []).map((m) => ({ id: m.id, text: m.text, images: m.images.length, ...(m.handed ? { handed: true } : {}) }));
   }
 
   private announceQueue(proj: string, tab: string): void {
@@ -1545,11 +1583,13 @@ export class Manager {
       if (this.stopping || !q?.length) return;
       try {
         const a = this.agent(proj, tab);
-        if (a.busy) return;
+        // The agent starts the next turn itself with a message it already has.
+        if (a.busy || q[0].handed) return;
         const [next, ...rest] = q;
         this.queue.set(k, rest);
-        this.announceQueue(proj, tab);
         this.deliver(proj, tab, a, next.text, next.images);
+        this.hand(proj, tab, a);
+        this.announceQueue(proj, tab);
       } catch {
         this.queue.delete(k); // the tab is gone
       }
@@ -1738,6 +1778,7 @@ export class Manager {
         this.drain(proj, tab);
       },
       woke: () => this.announce(),
+      taken: (ref) => this.taken(proj, tab, ref),
       context: (context) => {
         this.contexts.set(k, context);
         this.broadcast({ type: 'claudeContext', proj, tab, context });
@@ -1773,6 +1814,11 @@ export class Manager {
           if (this.tools.get(k) === tools) this.tools.delete(k);
         }
         this.live.delete(k);
+        // What it was handed and never read goes to the next session.
+        if (this.queue.get(k)?.some((m) => m.handed)) {
+          for (const m of this.queue.get(k)!) m.handed = false;
+          this.announceQueue(proj, tab);
+        }
         const cur = this.tabCache.get(k) ?? this.store.getTab(proj, tab);
         // A session that only ever failed to sign in holds nothing worth resuming.
         if (created.authFailed && !t.sessionId && cur?.sessionId) void this.saveTab({ ...cur, sessionId: undefined });

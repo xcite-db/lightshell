@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import type { FsEntry, ProjectView } from '../../server/src/protocol.ts';
+import type { FsEntry, ProjectView, TabType } from '../../server/src/protocol.ts';
 import { DiffView } from './Changes.tsx';
 import { conn, useConn, type FileInfo, type FilesTabState } from './conn.ts';
-import { hub } from './hub.ts';
+import { hub, type NewTabOptions } from './hub.ts';
 import { PathContext } from './paths.tsx';
 import { Markdown } from './markdown.tsx';
 import { mdKey, MdToolbar, put } from './MdTools.tsx';
@@ -497,7 +497,31 @@ function loadSort(): Sort {
   return { by: 'name', desc: false };
 }
 
-export function FilesPane({ proj, tab, root }: { proj: string; tab: TabView; root: string }) {
+/** Programs that run a file of a kind, by the end of its name. */
+const RUN_WITH: Record<string, string> = { sh: 'bash', bash: 'bash', zsh: 'zsh', fish: 'fish', py: 'python3', js: 'node', mjs: 'node', cjs: 'node', ts: 'npx tsx', mts: 'npx tsx', rb: 'ruby', pl: 'perl', php: 'php', lua: 'lua', R: 'Rscript', jl: 'julia' };
+const RUN_WINDOWS: Record<string, string> = { ps1: 'powershell -File', py: 'python' };
+const RUNS_ITSELF = new Set(['exe', 'bat', 'cmd', 'com']);
+
+/** The command that runs a file from its own folder; undefined for one that is not a program. */
+function runLine(e: FsEntry): string | undefined {
+  if (e.dir) return undefined;
+  const windows = /^[A-Za-z]:|^\\\\/.test(e.path);
+  const ext = /\.([^.]+)$/.exec(e.name)?.[1] ?? '';
+  const plain = /^[\w.+@%-]+$/.test(e.name);
+  const name = plain ? e.name : windows ? `"${e.name}"` : `'${e.name.replace(/'/g, `'\\''`)}'`;
+  if (windows) {
+    if (RUNS_ITSELF.has(ext.toLowerCase())) return plain ? `.\\${e.name}` : `& ".\\${e.name}"`;
+    const how = RUN_WINDOWS[ext] ?? RUN_WITH[ext];
+    return how ? `${how} ${name}` : undefined;
+  }
+  if (e.exec) return plain ? `./${e.name}` : `./${name}`;
+  return RUN_WITH[ext] ? `${RUN_WITH[ext]} ${name}` : undefined;
+}
+
+/** The name of the shell tab that files are run in. */
+const RUN_TAB = 'run';
+
+export function FilesPane({ proj, tab, root, onNewTab, onShowTab }: { proj: string; tab: TabView; root: string; onNewTab: (kind: TabType, cwd?: string, options?: NewTabOptions) => void; onShowTab: (id: string) => void }) {
   const c = useConn();
   const st = c.filesTab(proj, tab.id);
   const [showHidden, setShowHidden] = useState(() => localStorage.getItem(HIDDEN_KEY) === '1');
@@ -511,7 +535,7 @@ export function FilesPane({ proj, tab, root }: { proj: string; tab: TabView; roo
   const refocus = useRef(false);
   const needList = !st.list && c.status === 'online';
   /** A file action in progress: naming something new, renaming, or confirming a delete. */
-  const [act, setAct] = useState<{ kind: 'create' | 'mkdir' | 'rename' | 'delete'; path: string; name: string } | null>(null);
+  const [act, setAct] = useState<{ kind: 'create' | 'mkdir' | 'rename' | 'delete' | 'run'; path: string; name: string } | null>(null);
   const [uploading, setUploading] = useState<string | null>(null);
   const [dropping, setDropping] = useState(false);
   const picker = useRef<HTMLInputElement>(null);
@@ -543,6 +567,19 @@ export function FilesPane({ proj, tab, root }: { proj: string; tab: TabView; roo
   const runAct = () => {
     if (!act) return;
     if (act.kind !== 'delete' && !act.name.trim()) return;
+    if (act.kind === 'run') {
+      // In a shell tab kept for this, so what it prints and how it ends stay to read. The same tab
+      // serves the next run, unless something is still running in it.
+      const text = act.name.trim();
+      const free = c.projects.find((p) => p.id === proj)?.tabs.find((t) => t.type === 'shell' && t.title === RUN_TAB && !t.busy);
+      if (free) {
+        const windows = /^[A-Za-z]:|^\\\\/.test(here);
+        const go = free.cwd === here ? '' : windows ? `cd "${here}"; ` : `cd '${here.replace(/'/g, `'\\''`)}' && `;
+        conn.send({ type: 'run', proj, tab: free.id, text: go + text });
+        onShowTab(free.id);
+      } else onNewTab('shell', here, { title: RUN_TAB, then: (key) => conn.send({ type: 'run', proj, tab: key.slice(key.indexOf('#') + 1), text }) });
+      return setAct(null);
+    }
     conn.send({ type: 'fsOp', proj, tab: tab.id, op: act.kind, path: act.path, name: act.kind === 'delete' ? undefined : act.name.trim() });
     setAct(null);
   };
@@ -795,6 +832,38 @@ export function FilesPane({ proj, tab, root }: { proj: string; tab: TabView; roo
               <div key={e.path} role="listitem">
                 {nameForm(`New name for ${e.name}`)}
               </div>
+            ) : act && act.path === e.path && act.kind === 'run' ? (
+              <form
+                key={e.path}
+                role="listitem"
+                className="entry-act entry-run"
+                onSubmit={(ev) => {
+                  ev.preventDefault();
+                  runAct();
+                }}
+              >
+                <span className="run-say">Run in the “{RUN_TAB}” shell tab:</span>
+                <input
+                  autoFocus
+                  className="mono"
+                  value={act.name}
+                  aria-label={`Command that runs ${e.name}`}
+                  spellCheck={false}
+                  autoCapitalize="off"
+                  onChange={(ev) => setAct({ ...act, name: ev.target.value })}
+                  onFocus={(ev) => ev.target.setSelectionRange(ev.target.value.length, ev.target.value.length)}
+                  onKeyDown={(ev) => {
+                    ev.stopPropagation();
+                    if (ev.key === 'Escape') setAct(null);
+                  }}
+                />
+                <button className="primary small" disabled={!act.name.trim()}>
+                  Run
+                </button>
+                <button type="button" className="ghost small" onClick={() => setAct(null)}>
+                  Cancel
+                </button>
+              </form>
             ) : act && act.path === e.path && act.kind === 'delete' ? (
               <div key={e.path} role="listitem" className="entry-act">
                 <span className="grow">
@@ -832,6 +901,11 @@ export function FilesPane({ proj, tab, root }: { proj: string; tab: TabView; roo
               <span className="entry-date">{shortWhen(e.mtime)}</span>
             </button>
               <span className="entry-tools">
+                {runLine(e) && (
+                  <button title={`Run ${e.name} in a shell tab; you see the command first`} aria-label={`Run ${e.name}`} onClick={() => setAct({ kind: 'run', path: e.path, name: runLine(e)! })}>
+                    ▶ Run
+                  </button>
+                )}
                 <button title={`Rename ${e.name}`} aria-label={`Rename ${e.name}`} onClick={() => setAct({ kind: 'rename', path: e.path, name: e.name })}>
                   Rename
                 </button>

@@ -1337,3 +1337,13 @@ body { overscroll-behavior: none; }
 .project .x + .x { margin-left: -4px; }
 .project .x[aria-expanded='true'] { visibility: visible; color: var(--fg); }
 .move-note { color: var(--muted); }
+
+/* ---------- whose a new GitHub repository is ---------- */
+.owned { display: flex; gap: 6px; align-items: center; }
+.owned input { flex: 1; min-width: 0; }
+.owner-pick { max-width: 45%; flex: none; background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; font: inherit; font-size: 12.5px; }
+
+/* ---------- running a file from the file browser ---------- */
+.entry-run { flex-wrap: wrap; }
+.entry-run .run-say { color: var(--muted); font-size: 12px; flex: none; }
+.entry-run input { font-family: var(--mono, ui-monospace, monospace); font-size: 12.5px; min-width: 120px; }

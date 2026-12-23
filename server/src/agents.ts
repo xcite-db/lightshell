@@ -61,6 +61,8 @@ export interface AgentCallbacks {
   quota(q: ClaudeQuota | null): void;
   /** The agent started a turn by itself, for example to report what a background task found. */
   woke(): void;
+  /** The agent has read a message it was handed during a turn (see `steer`); `ref` is the one given then. */
+  taken(ref: number): void;
   /** The subagents and background commands changed. */
   tasks(list: ClaudeTask[]): void;
   /**
@@ -82,6 +84,12 @@ export interface AgentSession {
   readonly authFailed?: boolean;
   /** Starts a turn. Not called while `busy`; `images` only when the kind takes them. */
   send(text: string, images: ImageData[]): void;
+  /**
+   * Hands the agent a message during a turn, to read at its next step instead of after the turn.
+   * `taken(ref)` follows once it has; if the turn ends first, the message starts the next turn
+   * and `taken` follows then. False when it cannot be handed over now: it then waits for the turn to end.
+   */
+  steer?(ref: number, text: string, images: ImageData[]): boolean;
   /** Stops the turn under way. */
   interrupt(): Promise<void>;
   close(): void;
@@ -127,6 +135,8 @@ export interface AgentKind {
   about?: string;
   /** Pictures can be attached to a message. */
   images?: boolean;
+  /** Its sessions read a message sent during a turn at their next step (`steer`). */
+  steers?: boolean;
   /** Its sessions report models to pick from (the `models` callback), and slash commands (`commands`). */
   models?: boolean;
   commands?: boolean;
@@ -173,6 +183,7 @@ export function agentInfos(): AgentInfo[] {
     glyph: k.glyph,
     about: k.about,
     images: !!k.images,
+    steers: !!k.steers,
     models: !!k.models,
     commands: !!k.commands,
     modes: k.modes ?? [],
