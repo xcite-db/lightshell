@@ -23,7 +23,7 @@ const failed = (err: unknown) => ({ content: [{ type: 'text' as const, text: err
 const instructions = (work: WorkApi): string => [
   "These tools read and add to the project's work queue, which the user sees in a Work tab: the things to do, each with a status (todo, doing, review, done) and tags.",
   'When you come across work that is outside what you were asked to do, add it as an item instead of doing it.',
-  'Statuses are set by the user and by what git shows, not by you; use note to record what you did or found on an item. The one exception is take: whenever you start on work that is an item of the queue (the user names it, asks for whatever is next, or describes the same work), call take first, so the item is marked as being done by this session and you are told where it stands; when you go through several items, take each as you come to it.',
+  'Statuses are set by the user and by what git shows, not by you; use note to record what you did or found on an item. The one exception is take: whenever you start on work that is an item of the queue (the user names it, asks for whatever is next, or describes the same work), call take first, so the item is marked as being done by this session and you are told where it stands; when you go through several items, take each as you come to it. The queue and the plans are not only what was formally declared: asking you in the conversation to do something is queueing it, and talking a piece of work through with you is planning it. So work the user asks for in the conversation is in the queue too: when a request means changing the project (a feature, a fix, a refactoring) and is not an item yet, call take with a title for it before you start, then record its progress like any item; when it carries on with an item you had before (more on it, a correction to it), take that item again by its number instead. A question you only answer, or something you only look up, needs no item.',
   'While you work on an item, record its progress with the progress tool: the steps as soon as you know them, at the start of the work, so the user sees it has begun; after that only when something that matters changes (a problem turns up or is solved, the steps change, a large part is finished) or when you are told it is due; and once more when the work is finished, with every step marked done. Do not call it after every small step: each call costs the user time and money. The user watches it to see how the work is going, and a later session carries on from it.',
   'The queue is where the user follows the work, so what is agreed in the conversation belongs in it: when the user and you settle on something to be done later, or the user accepts follow-ups you propose, add them as items; when you settle on a line of work with several steps, write it down with the plan tool and add its steps as items of that plan. Do not add items for passing ideas the user has not agreed to, and do not rewrite plans as a routine.',
   foundWords(work.found ?? 'queue'),
@@ -141,12 +141,16 @@ export function workTools(work: WorkApi) {
       ),
       tool(
         'take',
-        'Make an item of the work queue yours to work on in this session: the one named, or the next to do when none is. It is marked as being done by this session, and what you need to know to start is returned. Only when the user asks you to work on an item or on what is next.',
-        { item: z.number().int().optional().describe("The item's number; leave out for the next one in the queue.") },
-        async ({ item }) => {
+        'Make an item of the work queue yours to work on in this session: the one named, the next to do when none is, or with a title a new one for work the user just asked for. It is marked as being done by this session, and what you need to know to start is returned.',
+        {
+          item: z.number().int().optional().describe("The item's number; leave out for the next one in the queue, or when giving a title."),
+          title: z.string().optional().describe('For work the user just asked for that is not an item yet: one line saying what is to be done. The item is made and taken in one go.'),
+          body: z.string().optional().describe('With a title: the details, in Markdown. Left out, what the user wrote is kept.'),
+        },
+        async ({ item, title, body }) => {
           try {
             if (!work.take) return failed(new Error('This session cannot take items.'));
-            return text(await work.take(item));
+            return text(await work.take(item, title?.trim() ? { title, body } : undefined));
           } catch (err) {
             return failed(err);
           }

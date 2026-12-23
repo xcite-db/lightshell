@@ -47,7 +47,8 @@ export class TurnWatch {
   private recordedAt = 0;
   private toldAt = 0;
 
-  tool(name: string, input: unknown): void {
+  /** Answers the file the call writes when it is the first file the turn writes. */
+  tool(name: string, input: unknown): string | undefined {
     const now = Date.now();
     const c = (this.cur ??= { since: now, at: now, tools: 0, files: [], failed: 0 });
     c.tools++;
@@ -56,7 +57,15 @@ export class TurnWatch {
     if (CHANGES.test(name)) this.changing++;
     const i = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
     const file = str(i.file_path) || str(i.path) || str(i.notebook_path);
-    if (file && WRITES_FILE.test(name) && !c.files.includes(file) && c.files.length < 50) c.files.push(file);
+    if (!file || !WRITES_FILE.test(name) || c.files.includes(file) || c.files.length >= 50) return undefined;
+    c.files.push(file);
+    return this.wrote++ ? undefined : file;
+  }
+  /** Files of the project written in this turn that are not the queue's own. */
+  private wrote = 0;
+  /** A file that does not count as the turn's work: the next one is the first. */
+  notWork(): void {
+    this.wrote = 0;
   }
 
   failed(): void {
@@ -90,6 +99,7 @@ export class TurnWatch {
   end(): number {
     const n = this.changing;
     this.changing = 0;
+    this.wrote = 0;
     this.before = this.worked(this.cur?.at);
     this.recordedAt = 0;
     if (this.cur) this.last = { ...this.cur, over: true };

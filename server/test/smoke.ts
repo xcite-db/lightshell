@@ -1710,6 +1710,9 @@ async function main(): Promise<void> {
     await over;
     check('the setting is kept in the project', (await work({ q: 'settings', report: false })).settings?.report === false && /"report": false/.test(readFileSync(join(dir, '.lightshell', 'settings.json'), 'utf8')));
     check('and how long to wait', (await work({ q: 'settings', report: true, reportAfter: 30 })).settings?.reportAfter === 30);
+    // (Once the turn before has said what it left.)
+    await new Promise((r) => setTimeout(r, 800));
+    await work({ q: 'update', item: 1, status: 'doing' });
     over = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === tab && m.event.k === 'result');
     c.send({ type: 'claudeSend', proj, tab, text: 'write made.txt' });
     await over;
@@ -1717,7 +1720,7 @@ async function main(): Promise<void> {
     after = await work({ q: 'list' });
     check('a turn that changed nothing, or a short one with every step recorded as done, is not asked', one(after)?.progress?.steps.map((x) => x.text).join() === 'All of it' && !shown.some((l) => /PROGRESS REPORT|STANDING/.test(l)), [one(after), shown]);
     // Work that has begun with nothing recorded of it is asked about without waiting for the clock.
-    await work({ q: 'update', item: 1, progress: null });
+    await work({ q: 'update', item: 1, progress: null, status: 'doing' });
     over = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === tab && m.event.k === 'result');
     c.send({ type: 'claudeSend', proj, tab, text: 'write made.txt' });
     await over;
@@ -1730,8 +1733,24 @@ async function main(): Promise<void> {
     commit('the work');
     const merged = await work({ q: 'list' });
     check('work whose commits are in the default branch is done', one(merged)?.status === 'done' && one(merged)?.evidence?.commits === 1 && one(merged)?.evidence?.merged === true, one(merged));
+    // Work asked for in a session with no item being done becomes one, made from what was asked.
+    over = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === tab && m.event.k === 'result');
+    c.send({ type: 'claudeSend', proj, tab, text: 'write other.txt\nand say so' });
+    await over;
+    let wanted = await work({ q: 'list' });
+    for (let i = 0; i < 20 && !wanted.items?.some((w) => w.title === 'write other.txt' && w.status === 'review'); i++) {
+      await new Promise((r) => setTimeout(r, 250));
+      wanted = await work({ q: 'list' });
+    }
+    const fresh = wanted.items?.find((w) => w.title === 'write other.txt');
+    check('work asked for in a session with no item becomes an item of the queue, being done by it', fresh?.tab === tab && fresh.status === 'review' && /and say so/.test(fresh.body) && fresh.log.some((l) => /Made from what was asked in the tab/.test(l)), wanted.items);
+    over = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === tab && m.event.k === 'result');
+    c.send({ type: 'claudeSend', proj, tab, text: 'just talk some more' });
+    await over;
+    check('a message that changes nothing makes no item', (await work({ q: 'list' })).items?.length === wanted.items?.length);
+    if (fresh) await work({ q: 'remove', item: fresh.id });
     const gone = await work({ q: 'remove', item: 2 });
-    check('an item can be removed, and its file with it', gone.ok && !existsSync(join(dir, second.item?.file ?? 'none')) && (await work({ q: 'list' })).items?.length === 1);
+    check('an item can be removed, and its file with it', gone.ok && !existsSync(join(dir, second.item?.file ?? 'none')) && (await work({ q: 'list' })).items?.length === 1, (await work({ q: 'list' })).items?.map((w) => [w.id, w.title, w.status, w.log]));
 
     // Priorities, sending the next item to an agent, and having one work through the queue.
     {
@@ -1775,7 +1794,7 @@ async function main(): Promise<void> {
       // What an agent does with something broken that is not its item is the project's to say.
       const policy = await work({ q: 'settings', found: 'fix' });
       const fixBrief = await work({ q: 'brief', item: 1 });
-      check('the policy for what is found along the way is kept in the project and told with an item', policy.settings?.found === 'fix' && /"found": "fix"/.test(readFileSync(join(dir, '.lightshell', 'settings.json'), 'utf8')) && /fix it right away when the fix is small/.test(fixBrief.text ?? '') && /take that item/.test(fixBrief.text ?? ''), [policy, fixBrief.text]);
+      check('the policy for what is found along the way is kept in the project and told with an item', policy.settings?.found === 'fix' && /"found": "fix"/.test(readFileSync(join(dir, '.lightshell', 'settings.json'), 'utf8')) && /fix it right away when the fix is small/.test(fixBrief.text ?? '') && /take that item/.test(fixBrief.text ?? '') && /fix it as part of your item/.test(fixBrief.text ?? ''), [policy, fixBrief.text]);
       const back = await work({ q: 'settings', found: 'queue' });
       check('and by default such things go to the queue', back.settings?.found === 'queue' && /do not fix it now/.test((await work({ q: 'brief', item: 1 })).text ?? ''), back);
     }

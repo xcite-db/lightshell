@@ -590,6 +590,14 @@ plans it belongs to, for you and for the agents. It has three views: **Now**,
   new. For what takes reading and judgement (the history, half-done branches,
   which TODOs are real work), *Scan and fill the queue* opens a session of the
   agent you pick with that request written out.
+- **Asking is queueing.** The queue is not only what was formally put in it:
+  asking an agent in its tab to do something is queueing it. An agent that is
+  asked for work that changes the project makes an item for it and takes it
+  before it starts, or takes up again the item the request carries on with.
+  Should it not, lightshell does: when a session with no item being done
+  writes its first file of the project in a turn, an item is made from what
+  you asked and given to that session. A question that is only answered makes
+  no item.
 - **What is agreed in a session reaches the queue.** A plan you approve in a
   Claude tab (its *Plan only* mode) is saved as a plan of the project, the tab
   is put on it, and Claude is told to add its steps as items and to take each
@@ -598,15 +606,20 @@ plans it belongs to, for you and for the agents. It has three views: **Now**,
   items, and can write a plan down themselves. Loose ideas nobody agreed to
   are not added. A project needs no queue for this: the first plan or item
   written in a session starts one.
-- **Something broken along the way.** The Now page says what an agent does
-  with a failing test or a bug that is not its item (`"found": "fix"` in
+- **Something broken along the way.** A failing test or a bug an agent
+  notices is one of three kinds. What its own change broke is part of its
+  work: it fixes it. What it did not cause but belongs to the item (the item
+  cannot be finished or checked without it, or it is in the code the item is
+  about) it fixes as part of the item too, as a step in the item's progress;
+  when that would be large or is yours to decide, it adds an item of high
+  priority and says its own item waits for it. For what has nothing to do
+  with the item, the Now page says what happens (`"found": "fix"` in
   `.lightshell/settings.json`): *add it to the queue and carry on* (the
   default), or *fix it right away when it is small*, in which case the fix is
   an item of its own that the agent adds and takes, so it shows under *Being
-  done* while it is at it. Either way the item says which session added it and
-  while at what, and what agents added in the last day is listed on the Now
-  page as *Found along the way*. A failure the agent's own change caused is
-  part of its work and is fixed.
+  done* while it is at it. An item an agent adds says which session added it
+  and while at what, and what agents added in the last day is listed on the
+  Now page as *Found along the way*.
 - **For the agents.** Claude tabs in a project that has a queue get tools for
   it: list the queue and the plans, read the briefing of a plan or item, write
   down progress, add a note, add an item (for work found along the way that

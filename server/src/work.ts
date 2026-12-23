@@ -77,7 +77,7 @@ export interface WorkApi {
   /** What to do with something broken that is not the item. */
   found?: 'queue' | 'fix';
   /** Makes an item this session's to work on, the one named or the next to do; answers what it needs to know to start. Undefined for a session with no tab. */
-  take?(item?: number): Promise<string>;
+  take?(item?: number, fresh?: { title: string; body?: string }): Promise<string>;
   /** Adds a line to an item's log. */
   note(id: number, text: string): Promise<WorkItem>;
   /** Says where the work on an item stands: its steps, and what stands in the way. */
@@ -549,9 +549,14 @@ export function foundPolicy(root: string): 'queue' | 'fix' {
 
 /** What an agent is told to do with something broken that is not its item. */
 export const foundWords = (found: 'queue' | 'fix'): string =>
-  found === 'fix'
-    ? 'When you come across something broken that is not what you were asked to do (a test that fails for a reason other than your change, a bug you notice): fix it right away when the fix is small and safe, but as work of its own that the user can see: first add it to the work queue as a new item (tag it "bug") and take that item, so it shows as being done; fix it and record its progress with every step done; then go back to what you were at. When it is large, risky, or a decision that is the user\'s, only add the item (with high priority when it stands in the way), do not take it, and carry on. A failure your own change caused is part of your work: fix it.'
-    : 'When you come across something broken that is not what you were asked to do (a test that fails for a reason other than your change, a bug you notice): do not fix it now. Add it to the work queue as a new item saying what fails and how to see it (tag it "bug", with high priority when it stands in the way), mention it in your answer, and carry on. A failure your own change caused is part of your work: fix it.';
+  [
+    'When something turns out broken while you work (a failing test, a bug you notice), which of three kinds it is decides what you do.',
+    'Your own change caused it: it is part of your work, fix it.',
+    'You did not cause it, but it belongs to what you are at (the item cannot be finished or checked without it, or it is in the very code the item is about): fix it as part of your item, as a step of its own in the item\'s progress, with a problem line there while it is open. Only when that would be large, risky, or a decision that is the user\'s: add it to the work queue as a new item of high priority, record it as a problem on your item, and say that your item waits for it.',
+    found === 'fix'
+      ? 'It has nothing to do with what you are at: fix it right away when the fix is small and safe, but as work of its own that the user can see: first add it to the work queue as a new item (tag it "bug") and take that item, so it shows as being done; fix it and record its progress with every step done; then go back to what you were at. When it is large, risky, or a decision that is the user\'s, only add the item, do not take it, and carry on.'
+      : 'It has nothing to do with what you are at: do not fix it now. Add it to the work queue as a new item saying what fails and how to see it (tag it "bug"), mention it in your answer, and carry on.',
+  ].join(' ');
 
 export function writeSettings(root: string, patch: { test?: string | null; mirror?: boolean; report?: boolean; reportAfter?: number; found?: 'queue' | 'fix' }): Promise<WorkSettings> {
   return inTurn(root, async () => {

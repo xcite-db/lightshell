@@ -752,7 +752,9 @@ function Now({ proj, data, tab, tabs, busy, act, open, onNewTab }: { proj: strin
                   given no item now; it last had {title(lastOf(t)!)}
                 </span>
               ) : (
-                <span className="muted">not on an item of the queue</span>
+                <span className="muted" title="A question that is only answered needs no item. Once the session changes a file of the project, what was asked of it becomes an item.">
+                  no item yet: it has changed nothing so far
+                </span>
               )}
               <span className="grow" />
               <button className="link" onClick={() => hub.showTab(t.id)} title="Show the session">
@@ -895,7 +897,7 @@ function Now({ proj, data, tab, tabs, busy, act, open, onNewTab }: { proj: strin
         <h3>How the agents work</h3>
         <div className="work-tests">
           <div className="work-policy" role="radiogroup" aria-label="What an agent does with something broken it comes across">
-            <span>When an agent comes across something broken that is not its item (a failing test, a bug it notices):</span>
+            <span>When an agent comes across something broken (a failing test, a bug it notices) that has nothing to do with the item it is at:</span>
             {(
               [
                 ['queue', 'Add it to the queue and carry on', 'It appears under Next, tagged bug, for you to decide when it is done.'],
@@ -907,6 +909,9 @@ function Now({ proj, data, tab, tabs, busy, act, open, onNewTab }: { proj: strin
                 <span className="work-policy-name">{label}</span> <span>{hint}</span>
               </label>
             ))}
+            <span className="muted">
+              Not a matter of this choice: what the agent's own change broke, and what stands in the way of its item or is in the code the item is about. Those it fixes as part of the item, as a step in its progress; when such a fix would be large or is yours to decide, it adds an item of high priority and says its own item waits for it.
+            </span>
             <span className="muted">Told to a session when it starts, and with every item it is given.</span>
           </div>
           <label className="work-done wrap">

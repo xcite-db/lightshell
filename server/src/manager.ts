@@ -1545,6 +1545,7 @@ export class Manager {
    */
   private async workTurnEnded(proj: string, tab: string, ok: boolean): Promise<void> {
     try {
+      await this.itemizing.get(key(proj, tab));
       const root = this.project(proj).root;
       const mine = (await listWork(root)).filter((w) => w.tab === tab && w.status === 'doing');
       if (!mine.length) return;
@@ -1589,6 +1590,42 @@ export class Manager {
       this.announce();
     }
     return item;
+  }
+
+  /** What the user last asked for in each agent tab. */
+  private lastAsked = new Map<string, string>();
+  /** Tabs for which that is being found out; the end of their turn waits for it, so it is said of the right item. */
+  private itemizing = new Map<string, Promise<void>>();
+
+  /**
+   * An agent wrote its first file of a turn. Work that changes the project is in the queue: when
+   * the tab has no item being done (the agent took none), one is made from what the user asked.
+   */
+  private wroteFirst(proj: string, tab: string, file: string): void {
+    const k = key(proj, tab);
+    const t = this.tabCache.get(k) ?? this.store.getTab(proj, tab);
+    const root = this.project(proj).root;
+    const path = resolve(t?.tree ?? t?.cwd ?? root, file);
+    const inside = (dir: string | undefined) => !!dir && (path === dir || path.startsWith(dir + sep));
+    // The queue's own files, and files outside the project (a plan being drafted), are not the project's work.
+    if (!t || path.includes(`${sep}.lightshell${sep}`) || !(inside(root) || inside(t.tree) || inside(t.cwd))) return void this.watches.get(k)?.notWork();
+    const asked = this.lastAsked.get(k);
+    if (!asked || this.itemizing.has(k) || this.asides.has(k)) return;
+    const doing = (async () => {
+      try {
+        if ((await listWork(root)).some((w) => w.tab === tab && w.status === 'doing')) return;
+        const line = asked.split('\n').find((l) => l.trim())?.replace(/\s+/g, ' ').trim() ?? '';
+        const made = await addWork(root, { title: line.length > 90 ? `${line.slice(0, 89)}…` : line, body: asked, plan: t.plan, note: `Made from what was asked in the tab “${t.title}”.` });
+        await this.giveItem(proj, made.id, tab);
+        this.lastAsked.delete(k);
+        this.workChanged(proj);
+      } catch {
+        /* the project is gone, or what was asked has no words for a title */
+      } finally {
+        this.itemizing.delete(k);
+      }
+    })();
+    this.itemizing.set(k, doing);
   }
 
   /** The first item to do that a filter lets through, leaving some out. */
@@ -1786,7 +1823,9 @@ export class Manager {
     const settings = await readSettings(root);
     if (!settings.report) return no();
     const after = settings.reportAfter * 60_000;
-    const item = (await listWork(root)).find((w) => w.tab === tab && (w.status === 'doing' || w.status === 'review'));
+    // The one being done, before one that waits to be looked at.
+    const mine = (await listWork(root)).filter((w) => w.tab === tab && (w.status === 'doing' || w.status === 'review'));
+    const item = mine.find((w) => w.status === 'doing') ?? mine[0];
     if (!item) return no();
     // Written in the file by the agent itself meanwhile.
     if (item.progress && this.progressSeen.has(`${proj}#${item.id}`) && progressSum(item.progress) !== this.progressSeen.get(`${proj}#${item.id}`)) {
@@ -1904,7 +1943,14 @@ export class Manager {
       brief: (what) => workBrief(root, what),
       ...(tab
         ? {
-            take: async (n?: number) => {
+            take: async (n?: number, fresh?: { title: string; body?: string }) => {
+              if (fresh) {
+                const t = this.tab(proj, tab);
+                const made = await addWork(root, { title: fresh.title, body: fresh.body || this.lastAsked.get(key(proj, tab)), plan: t.plan, note: `Made from what was asked in the tab “${t.title}”.` });
+                this.lastAsked.delete(key(proj, tab));
+                told(await this.giveItem(proj, made.id, tab));
+                return `It is item ${made.id} of the work queue (${made.file}), marked as being done by this session. Record its progress with the progress tool: the steps as soon as you know them, and again when it is finished.`;
+              }
               const want = n === undefined ? await this.nextItem(root, undefined) : (await listWork(root)).find((w) => w.id === n);
               if (!want) throw new Error(n === undefined ? 'Nothing in the queue is to do.' : `There is no item ${n} in the work queue.`);
               if (want.status === 'done') throw new Error(`Item ${want.id} is done.`);
@@ -2335,6 +2381,8 @@ export class Manager {
 
   /** Puts what the user said in the conversation. */
   private said(proj: string, tab: string, text: string, images: ImageData[]): void {
+    // What the user last asked for here, should it turn out to be work nobody put in the queue.
+    if (text.trim() && !text.startsWith('/') && !text.startsWith('(From lightshell') && !/^Please (work on item|carry on with the plan)/.test(text)) this.lastAsked.set(key(proj, tab), text);
     const e = this.addEvent(proj, tab, {
       k: 'user',
       text,
@@ -2555,7 +2603,8 @@ export class Manager {
         this.agentUsed.set(k, Date.now());
         if (this.asideEvent(k, body)) return;
         if (body.k === 'tool') {
-          this.watchOf(k).tool(body.name, body.input);
+          const wrote = this.watchOf(k).tool(body.name, body.input);
+          if (wrote) this.wroteFirst(proj, tab, wrote);
           this.activityTick(proj);
           if (tools.has(body.id)) return; // already created from its approval request
           const e = this.addEvent(proj, tab, body);
