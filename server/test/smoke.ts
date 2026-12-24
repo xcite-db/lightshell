@@ -5,9 +5,9 @@
 
 import { execFileSync, fork, type ChildProcess } from 'node:child_process';
 import { get as httpsGet } from 'node:https';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocket } from 'ws';
 import { findBrowser, profileFor, snapOf } from '../src/browser.js';
@@ -36,6 +36,14 @@ function clear(dir: string): void {
   }
 }
 const windows = process.platform === 'win32';
+/** A folder in the one form it has: on Windows git gives the long name of what the system's temporary folder gives a short name for. */
+const real = (dir: string): string => {
+  try {
+    return realpathSync.native(dir);
+  } catch {
+    return dir;
+  }
+};
 const isPowerShell = /powershell|pwsh/i.test(process.env.LIGHTSHELL_SHELL ?? '');
 
 let failures = 0;
@@ -1550,6 +1558,7 @@ async function main(): Promise<void> {
     const treeMade = c.wait<Extract<ServerMsg, { type: 'worktrees' }>>((m) => m.type === 'worktrees' && m.proj === mp && !!m.op);
     c.send({ type: 'worktreeAdd', proj: mp, name: 'side' });
     const sidePath = (await treeMade).op?.added ?? '';
+    const sideBelow = relative(real(was), real(sidePath));
     const move = async (root: string, rename: boolean) => {
       const got = c.wait<Moved>((m) => m.type === 'projectMoved');
       c.send({ type: 'moveProject', proj: mp, root, rename, id: 9002 });
@@ -1563,18 +1572,29 @@ async function main(): Promise<void> {
     check('its tabs are at the same place inside it', tabsOf()[0].cwd === join(now, 'sub'), tabsOf()[0].cwd);
     if (!isPowerShell) {
       const where = await c.run(mp, sh, 'pwd');
-      check('and the shell starts again there', where.out.trim() === join(now, 'sub') && tabsOf()[0].nextSeq > 2, where.out);
+      // (Git's bash on Windows names folders its own way: /tmp/…)
+      check('and the shell starts again there', (windows ? where.out.trim().endsWith('/new name/sub') : where.out.trim() === join(now, 'sub')) && tabsOf()[0].nextSeq > 2, where.out);
     }
     const listed = c.wait<Extract<ServerMsg, { type: 'worktrees' }>>((m) => m.type === 'worktrees' && m.proj === mp && !m.op);
     c.send({ type: 'worktrees', proj: mp });
     const side2 = (await listed).list.find((w) => w.branch === 'side');
-    const movedSide = sidePath.replace(was, now);
-    check('worktrees inside the folder still work', !r.warning && !!sidePath && side2?.path === movedSide && !side2.missing && selfGit(movedSide, 'status', '--short') === '', [r.warning, side2, movedSide]);
+    const movedSide = join(now, sideBelow);
+    check('worktrees inside the folder still work', !r.warning && !!sidePath && !sideBelow.startsWith('..') && real(side2?.path ?? '') === real(movedSide) && !side2?.missing && selfGit(movedSide, 'status', '--short') === '', [r.warning, side2, movedSide]);
     // Moved by other means: the project is pointed at where the folder is now.
     const third = join(base, 'third');
-    renameSync(now, third);
-    const p3 = await move(third, false);
-    check('a project is pointed at a folder moved by other means', p3.ok && c.projects.find((p) => p.id === mp)!.root === third && tabsOf()[0].cwd === join(third, 'sub'), [p3, tabsOf()[0].cwd]);
+    // Windows does not let a folder be renamed while the tab's shell stands in it, by anyone.
+    let renamed = true;
+    try {
+      renameSync(now, third);
+    } catch (err) {
+      if (!windows) throw err;
+      renamed = false;
+      console.log(`     (not moved by other means here: ${err instanceof Error ? err.message : String(err)})`);
+    }
+    if (renamed) {
+      const p3 = await move(third, false);
+      check('a project is pointed at a folder moved by other means', p3.ok && c.projects.find((p) => p.id === mp)!.root === third && tabsOf()[0].cwd === join(third, 'sub'), [p3, tabsOf()[0].cwd]);
+    }
     check('a folder that is not there is refused', /not a directory/.test((await move(join(base, 'nowhere'), false)).error ?? ''));
     c.send({ type: 'deleteProject', proj: mp });
     await c.wait((m) => m.type === 'projects' && m.projects.length === 0);

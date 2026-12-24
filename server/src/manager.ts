@@ -6,7 +6,7 @@ import { homedir, totalmem } from 'node:os';
 import type { BrowserHost, BrowserPage, KeyInput, MouseInput } from './browser.js';
 import { Displays } from './display.js';
 import { agentKind, agentKinds, DEFAULT_AGENT, type AgentKind, type AgentSession } from './agents.js';
-import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { describeFile, fileOp, listDir, resolvePath, writeText, type FileOp } from './files.js';
 import type {
   ClaudeEvent,
@@ -47,6 +47,7 @@ import {
   gitFiles,
   gitIsMerged,
   gitLastCommitTime,
+  canon,
   gitRange,
   gitRel,
   gitTreeWithout,
@@ -481,8 +482,14 @@ export class Manager {
     if (!to?.trim()) throw new Error('Say which folder.');
     const dest = resolve(to.trim());
     if (dest === from) throw new Error('That is the folder the project has now.');
-    const inside = (dir: string | undefined) => !!dir && (dir === from || dir.startsWith(from + sep));
-    const moved = (dir: string) => dest + dir.slice(from.length);
+    // Where a folder is below the project's, '' for the project's own; undefined when it is not in it. Not by
+    // comparing text: on Windows git and the system can name the same folder differently.
+    const below = (dir: string): string | undefined => {
+      const rel = relative(canon(from), canon(dir));
+      return rel.startsWith('..') || isAbsolute(rel) ? undefined : rel;
+    };
+    const inside = (dir: string | undefined) => !!dir && below(dir) !== undefined;
+    const moved = (dir: string) => join(dest, below(dir) ?? '');
     const tabs = this.store.listTabs(proj).map((t) => this.tabCache.get(key(proj, t.id)) ?? t);
     if (rename) {
       if (!existsSync(from) || !statSync(from).isDirectory()) throw new Error(`${from} is not there to rename. To point the project at where it is now, do not ask for the folder to be renamed.`);
