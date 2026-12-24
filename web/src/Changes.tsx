@@ -6,7 +6,9 @@ import type { GhAccount, GhPull, GitAsk, GitBranch, GitCommit, GitFile, ProjectV
 
 type TabView = ProjectView['tabs'][number];
 import { Splitter, useStoredWidth } from './Splitter.tsx';
-import { conn, useConn, type GitDone } from './conn.ts';
+import { CheckoutRail } from './Checkouts.tsx';
+import { conn, useConn, type GitBranchWorkMsg, type GitDone } from './conn.ts';
+import { treeOf } from './Worktrees.tsx';
 import { hub, issueOf, mayDisturb, useWant, type ChangesWant } from './hub.ts';
 
 type Summary = RepoStatus;
@@ -452,6 +454,14 @@ const drafting = new Set<string>();
 const AUTO_KEY = 'lightshell.autoMessage';
 /** Comments on lines that were not sent to Claude yet, by proj#tab. */
 const reviews = new Map<string, DiffNote[]>();
+/** What the person wrote in a Changes tab and would lose with it, in words. `tab` is proj#tab. */
+export function unsentIn(tab: string): string | undefined {
+  // (In every checkout the tab has shown. A message Claude wrote and nobody touched can be written again.)
+  const mine = (key: string) => key.startsWith(`${tab}@`);
+  if ([...reviews].some(([k, notes]) => mine(k) && notes.length)) return 'comments that were not sent';
+  if ([...messages].some(([k, text]) => mine(k) && text.trim() && text !== drafted.get(k)?.text)) return 'a commit message that was not used';
+  return undefined;
+}
 
 /** Asked about before they are done in a checkout where Claude is in the middle of a turn. */
 const DISTURBS: Partial<Record<GitAsk['op'], string>> = {
@@ -468,20 +478,243 @@ const DISTURBS: Partial<Record<GitAsk['op'], string>> = {
 
 const CHECKS = { passing: '✓ checks pass', failing: '✗ checks fail', pending: '… checks running' } as const;
 
-export function ChangesPane({ proj, tab, onNewTab }: { proj: string; tab: TabView; onNewTab: (kind: TabType, cwd?: string, options?: { title?: string; draft?: string }) => void }) {
+type Note = { ok: boolean; text?: string; error?: string; diverged?: boolean; conflicts?: string[]; op?: string; url?: string; left?: string; unmerged?: boolean };
+type OpenTab = (kind: TabType, cwd?: string, options?: { title?: string; draft?: string }) => void;
+
+/** A Changes tab: the checkouts and branches of the repository, and what is in the one picked. */
+export function ChangesTab({ project, tab, onNewTab }: { project: ProjectView; tab: TabView; onNewTab: OpenTab }) {
+  const c = useConn();
+  const proj = project.id;
+  const o = c.overview.get(proj);
+  /** A branch looked at by itself, against the default branch. */
+  const [branch, setBranch] = useState<string | null>(null);
+  // (Kept here, as finishing a worktree turns the tab to the main checkout.)
+  const [note, setNote] = useState<Note | null>(null);
+  useEffect(() => void conn.lookAtCheckouts(proj), [proj]);
+  // Something else asked the tab for another checkout: that is what it shows.
+  useEffect(() => setBranch(null), [tab.cwd]);
+  const windows = c.info?.platform === 'win32';
+  const at = treeOf(tab.cwd, o?.checkouts, windows) ?? o?.checkouts.find((w) => w.main);
+  const holder = branch ? o?.checkouts.find((w) => w.branch === branch) : undefined;
+  return (
+    <div className="git-tab">
+      <CheckoutRail
+        project={project}
+        at={at?.path}
+        branch={branch && !holder ? branch : undefined}
+        onCheckout={(w) => {
+          setBranch(null);
+          if (w.path === at?.path) return;
+          setNote(null);
+          conn.send({ type: 'changesDir', proj, tab: tab.id, path: w.path });
+        }}
+        onBranch={(b) => setBranch(b.name)}
+      />
+      {branch ? (
+        <BranchPane key={branch} proj={proj} tab={tab.id} name={branch} main={o?.defaultBranch ?? 'the default branch'} checkedOut={!!holder} onBack={() => setBranch(null)} />
+      ) : (
+        <ChangesPane key={tab.cwd} proj={proj} tab={tab} onNewTab={onNewTab} note={note} setNote={setNote} onBranch={setBranch} />
+      )}
+    </div>
+  );
+}
+
+/** What a branch adds to the default branch: its commits, and the files they changed. */
+function BranchPane({ proj, tab, name, main, checkedOut, onBack }: { proj: string; tab: string; name: string; main: string; checkedOut: boolean; onBack: () => void }) {
+  const c = useConn();
+  const [width, setWidth] = useStoredWidth('lightshell.changesWidth', 340);
+  const [work, setWork] = useState<GitBranchWorkMsg | null>(null);
+  const [view, setView] = useState<'files' | 'commits'>('files');
+  const [shown, setShown] = useState<{ path?: string; commit?: GitCommit; body?: string; diff?: string; clipped?: boolean; error?: string } | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const tip = JSON.stringify([...(c.overview.get(proj)?.checkouts ?? []), ...(c.overview.get(proj)?.branches ?? [])].filter((b) => ('name' in b ? b.name : b.branch) === name).map((b) => [b.date, b.own, b.lacks]));
+  useEffect(() => {
+    let stale = false;
+    void conn.gitBranchWork(proj, name).then((r) => {
+      if (stale) return;
+      setWork(r);
+      if (r.ok) setShown((cur) => cur ?? (r.files[0] ? { path: r.files[0].path } : null));
+    });
+    return () => {
+      stale = true;
+    };
+  }, [proj, name, tip]);
+  const path = shown?.path;
+  const hash = shown?.commit?.hash;
+  const from = work?.from;
+  const to = work?.to;
+  useEffect(() => {
+    if (!from || !to || (!path && !hash)) return;
+    let stale = false;
+    void conn.gitShow(proj, tab, hash ? { hash } : { from, to, path: path! }).then((r) => {
+      if (!stale) setShown((cur) => cur && { path: cur.path, commit: cur.commit, ...(r.ok ? { body: r.body, diff: r.diff, clipped: r.clipped } : { error: r.error ?? 'The difference could not be read.' }) });
+    });
+    return () => {
+      stale = true;
+    };
+  }, [proj, tab, path, hash, from, to]);
+  // A worktree asked for here: the tab goes on in it.
+  const wanted = useRef(false);
+  useEffect(
+    () =>
+      conn.tap((m) => {
+        if (m.type !== 'worktrees' || m.proj !== proj || !m.op || !wanted.current) return;
+        wanted.current = false;
+        if (m.op.ok && m.op.added) conn.send({ type: 'changesDir', proj, tab, path: m.op.added });
+        else setProblem(m.op.error ?? 'The worktree was not made.');
+      }),
+    [proj, tab],
+  );
+  const files = work?.files ?? [];
+  const commits = work?.commits ?? [];
+  return (
+    <div className="git-pane">
+      <div className="git-bar">
+        <span className="branch-said">
+          <b>⑂ {name}</b>{' '}
+          <span className="muted">
+            {!work ? 'Reading…' : !commits.length ? `Everything on it is in ${main}.` : `What it adds to ${main}, in ${commits.length === 1 ? 'one commit' : `${commits.length} commits`}.`}
+          </span>
+        </span>
+        <span className="grow" />
+        {checkedOut ? (
+          <button className="ghost bordered small" onClick={onBack}>
+            Back to the checkout
+          </button>
+        ) : (
+          <>
+            <button
+              className="ghost bordered small"
+              title="Checks the branch out in a folder of its own, to go on with it; nothing else changes"
+              onClick={() => {
+                wanted.current = true;
+                setProblem(null);
+                conn.send({ type: 'worktreeAdd', proj, name });
+              }}
+            >
+              Open as a worktree
+            </button>
+            <button className="ghost small" onClick={onBack}>
+              Close
+            </button>
+          </>
+        )}
+      </div>
+      {(problem || (work && !work.ok)) && (
+        <div className="git-note bad" role="alert">
+          {problem ?? work?.error}
+        </div>
+      )}
+      <div className="changes">
+        <div className="changes-list" style={{ width }}>
+          <div className="seg view-pick" role="group" aria-label="What the list shows">
+            <button aria-pressed={view === 'files'} onClick={() => setView('files')}>
+              Files{files.length ? ` (${files.length})` : ''}
+            </button>
+            <button aria-pressed={view === 'commits'} onClick={() => setView('commits')}>
+              Commits{commits.length ? ` (${commits.length})` : ''}
+            </button>
+          </div>
+          {!work ? (
+            <div className="hint">Reading…</div>
+          ) : view === 'files' ? (
+            files.length ? (
+              <ul aria-label="Files changed on the branch">
+                {files.map((f) => {
+                  const slash = f.path.lastIndexOf('/');
+                  return (
+                    <li key={f.path} className={f.path === path ? 'current' : ''}>
+                      <button aria-current={f.path === path} onClick={() => setShown({ path: f.path })} title={`${STATUS[f.status] ?? f.status}: ${f.from ? `${f.from} → ` : ''}${f.path}`}>
+                        <span className={`st st-${f.status}`}>{f.status}</span>
+                        <span className="name">{f.path.slice(slash + 1)}</span>
+                        <span className="dir">{f.path.slice(0, Math.max(0, slash))}</span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            ) : (
+              <div className="hint">It changes no files that {main} does not have.</div>
+            )
+          ) : commits.length ? (
+            <ul aria-label="Commits" className="commits">
+              {commits.map((x) => (
+                <li key={x.hash} className={x.hash === hash ? 'current' : ''}>
+                  <button aria-current={x.hash === hash} onClick={() => setShown({ commit: x })} title={`${x.short}  ${new Date(x.date).toLocaleString()}`}>
+                    <span className="issue-title">{x.subject}</span>
+                    <span className="issue-sub">
+                      <span className="muted">
+                        {x.author} · {ago(x.date)}
+                      </span>
+                    </span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <div className="hint">No commits that {main} does not have.</div>
+          )}
+        </div>
+        <Splitter label="Resize the list of changed files" width={width} onChange={setWidth} min={200} keepRight={260} initial={340} />
+        <div className="changes-diff">
+          {!shown ? (
+            <div className="center">
+              <div className="hint">{work && !commits.length ? `Nothing here is missing from ${main}.` : 'Pick a file or a commit to see what it changed.'}</div>
+            </div>
+          ) : (
+            <>
+              <div className="changes-head">
+                <span className="path">{shown.path ?? shown.commit?.short}</span>
+                <span className="muted">{shown.commit ? `${shown.commit.author} · ${new Date(shown.commit.date).toLocaleString()}` : `on ${name}, against ${main}`}</span>
+              </div>
+              {shown.error ? (
+                <div className="hint">{shown.error}</div>
+              ) : shown.diff === undefined ? (
+                <div className="hint">Loading…</div>
+              ) : (
+                <>
+                  {shown.commit && <pre className="commit-message">{shown.body}</pre>}
+                  <DiffView text={shown.diff || 'No differences in content.'} file={shown.path} />
+                  {shown.clipped && <div className="hint">The rest of this difference is too long to show.</div>}
+                </>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ChangesPane({
+  proj,
+  tab,
+  onNewTab,
+  note,
+  setNote,
+  onBranch,
+}: {
+  proj: string;
+  tab: TabView;
+  onNewTab: OpenTab;
+  note: Note | null;
+  setNote: (n: Note | null) => void;
+  /** Shows what a branch adds to the default branch. */
+  onBranch: (name: string) => void;
+}) {
   const [sum, setSum] = useState<Summary | null>(null);
   const [picked, setPicked] = useState<string | null>(null);
   const [diff, setDiff] = useState<{ path: string; diff: string; clipped: boolean; error?: string } | null>(null);
   const [width, setWidth] = useStoredWidth('lightshell.changesWidth', 340);
   const pickedRef = useRef(picked);
   pickedRef.current = picked;
-  const key = `${proj}#${tab.id}`;
+  // (What is written for one checkout is not for the next one the tab shows.)
+  const key = `${proj}#${tab.id}@${tab.cwd}`;
   const [message, setMessageState] = useState(() => messages.get(key) ?? '');
   /** Files left out of the next commit. */
   const [off, setOff] = useState<Set<string>>(new Set());
   /** The operation under way. */
   const [busy, setBusy] = useState<GitAsk['op'] | 'pullCreate' | null>(null);
-  const [note, setNote] = useState<{ ok: boolean; text?: string; error?: string; diverged?: boolean; conflicts?: string[]; op?: string; url?: string; left?: string; unmerged?: boolean } | null>(null);
   /** The left column lists the uncommitted changes, or the commits made so far. */
   const [view, setView] = useState<'changes' | 'history' | 'turn'>('changes');
   /** What a Claude turn changed, when its "Review" was clicked: the files, and the one being read. */
@@ -489,9 +722,10 @@ export function ChangesPane({ proj, tab, onNewTab }: { proj: string; tab: TabVie
   const [turnFile, setTurnFile] = useState<{ path: string; diff?: string; clipped?: boolean; error?: string } | null>(null);
   /** The history shows only the commits that changed this file. */
   const [histPath, setHistPath] = useState<string | null>(null);
-  const [notes, setNotesState] = useState<DiffNote[]>(() => reviews.get(`${proj}#${tab.id}`) ?? []);
-  const worktrees = useConn().worktrees.get(proj)?.list;
-  const [writing, setWriting] = useState(() => drafting.has(`${proj}#${tab.id}`));
+  const [notes, setNotesState] = useState<DiffNote[]>(() => reviews.get(key) ?? []);
+  const c = useConn();
+  const worktrees = c.worktrees.get(proj)?.list;
+  const [writing, setWriting] = useState(() => drafting.has(key));
   /** Whether Claude drafts the message by itself when the tab is opened. */
   const [auto, setAutoState] = useState(() => localStorage.getItem(AUTO_KEY) !== '0');
   const messageRef = useRef(message);
@@ -673,20 +907,18 @@ export function ChangesPane({ proj, tab, onNewTab }: { proj: string; tab: TabVie
     return r;
   };
 
-  // A worktree asked for from the branch menu: when it is there, show it in a Changes tab of its own.
+  // A worktree asked for from the branch menu: when it is there, the tab goes on in it.
   const wantTree = useRef(false);
-  const newTabRef = useRef(onNewTab);
-  newTabRef.current = onNewTab;
   useEffect(
     () =>
       conn.tap((m) => {
         if (m.type !== 'worktrees' || m.proj !== proj || !m.op || !wantTree.current) return;
         wantTree.current = false;
         setBusy(null);
-        if (m.op.ok && m.op.added) newTabRef.current('changes', m.op.added);
+        if (m.op.ok && m.op.added) conn.send({ type: 'changesDir', proj, tab: tab.id, path: m.op.added });
         else setNote({ ok: false, error: m.op.error ?? 'The worktree was not made.' });
       }),
-    [proj],
+    [proj, tab.id],
   );
   const makeWorktree = (name: string) => {
     wantTree.current = true;
@@ -755,13 +987,15 @@ export function ChangesPane({ proj, tab, onNewTab }: { proj: string; tab: TabVie
     });
   };
   const issue = issueOf(sum.branch);
+  /** Commits of this branch that are not in the default branch. */
+  const own = (side && c.overview.get(proj)?.checkouts.find((w) => w.branch === sum.branch)?.own) || 0;
   /** This checkout, when it is a worktree and not the main one. */
   const worktree = worktrees?.find((w) => !w.main && w.path === sum.root);
   const finish = (force: boolean) => {
     const merged = pull?.state === 'merged';
     const ask = force && !merged
       ? `${sum.branch} has commits that are not in ${main}. Remove the worktree and delete the branch anyway? The commits are lost.`
-      : `Finish the work on ${sum.branch}?\nThis removes the worktree, closes its tabs, deletes the branch here${sum.remote ? ` and on ${sum.remote}` : ''}, and pulls ${main}.`;
+      : `Finish the work on ${sum.branch}?\nThis removes the worktree, closes the tabs opened in it, deletes the branch here${sum.remote ? ` and on ${sum.remote}` : ''}, and pulls ${main}.`;
     if (confirm(ask)) void run({ op: 'finish', force: force || merged });
   };
   const sendReview = () => {
@@ -871,7 +1105,7 @@ export function ChangesPane({ proj, tab, onNewTab }: { proj: string; tab: TabVie
               title={
                 sum.files.length
                   ? 'Commit or discard the changes here first'
-                  : `When this work is in ${main}: removes the worktree, closes its tabs, deletes the branch here${sum.remote ? ` and on ${sum.remote}` : ''}, and pulls ${main}`
+                  : `When this work is in ${main}: removes the worktree, closes the tabs opened in it, deletes the branch here${sum.remote ? ` and on ${sum.remote}` : ''}, and pulls ${main}`
               }
               onClick={() => finish(false)}
             >
@@ -943,7 +1177,7 @@ export function ChangesPane({ proj, tab, onNewTab }: { proj: string; tab: TabVie
             </button>
           )}
           {note.op === 'mergeToMain' && note.ok && worktree && !note.left && (
-            <button className="ghost bordered small" disabled={!!busy || sum.files.length > 0} title="Removes this worktree, closes its tabs and deletes the branch" onClick={() => finish(false)}>
+            <button className="ghost bordered small" disabled={!!busy || sum.files.length > 0} title="Removes this worktree, closes the tabs opened in it and deletes the branch" onClick={() => finish(false)}>
               Finish this worktree…
             </button>
           )}
@@ -971,6 +1205,11 @@ export function ChangesPane({ proj, tab, onNewTab }: { proj: string; tab: TabVie
             <button aria-pressed={view === 'history'} onClick={() => setView('history')}>
               History
             </button>
+            {own > 0 && (
+              <button aria-pressed={false} onClick={() => onBranch(sum.branch!)} title={`All that ${sum.branch} adds to ${main}: ${own === 1 ? '1 commit' : `${own} commits`} and the files changed in ${own === 1 ? 'it' : 'them'}`}>
+                Not in {main} ({own})
+              </button>
+            )}
             {turn && (
               <button aria-pressed={view === 'turn'} onClick={() => setView('turn')} title={turn.what ? `What changed for ${turn.what}` : 'What Claude changed in the turn you asked to review'}>
                 {turn.what ? 'The work' : "Claude's turn"}

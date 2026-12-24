@@ -20,6 +20,7 @@ import type {
   Worktree,
   CommandRec,
   ProjectView,
+  ArchivedProject,
   QueuedMsg,
   ServerInfo,
   ServerMsg, AgentInfo, WorkAsk,
@@ -86,6 +87,8 @@ export type GitFilesMsg = Extract<ServerMsg, { type: 'gitFiles' }>;
 export type BrowserShotMsg = Extract<ServerMsg, { type: 'browserShot' }>;
 export type GitMessageMsg = Extract<ServerMsg, { type: 'gitMessage' }>;
 export type ProjectMade = Extract<ServerMsg, { type: 'projectMade' }>;
+export type GitOverviewMsg = Extract<ServerMsg, { type: 'gitOverview' }>;
+export type GitBranchWorkMsg = Extract<ServerMsg, { type: 'gitBranchWork' }>;
 export type GitStatusMsg = Extract<ServerMsg, { type: 'gitStatus' }>;
 export type { FileInfo };
 
@@ -134,6 +137,8 @@ function takeTokenFromUrl(): string | null {
 class Conn {
   status: Status = 'connecting';
   projects: ProjectView[] = [];
+  /** Projects that were put away; nothing more is known of them here until they are restored. */
+  archived: ArchivedProject[] = [];
   info: ServerInfo | null = null;
   error: string | null = null;
   tabs = new Map<string, TabState>();
@@ -299,6 +304,32 @@ class Conn {
     });
     this.send({ type: 'orderTabs', proj, order });
     this.notify();
+  }
+
+  /** All checkouts and branches of a project's repository, as last seen. */
+  overview = new Map<string, GitOverviewMsg>();
+  private overviewAsked = new Map<string, number>();
+
+  /** Looks at them again, unless that was just done. */
+  async lookAtCheckouts(proj: string, now = false): Promise<void> {
+    if (this.status !== 'online') return;
+    const last = this.overviewAsked.get(proj) ?? 0;
+    // (An answer may take a while in a large repository: the next question waits for it, within reason.)
+    if (!now && Date.now() - last < 30_000) return;
+    const at = Date.now();
+    this.overviewAsked.set(proj, at);
+    const r = await this.ask<GitOverviewMsg>((id) => ({ type: 'gitOverview', proj, id }));
+    if (this.overviewAsked.get(proj) !== at) return;
+    this.overviewAsked.delete(proj);
+    if (!r.checkouts) return; // the connection went
+    const text = (m: GitOverviewMsg | undefined) => m && JSON.stringify({ ...m, id: 0 });
+    if (text(r) === text(this.overview.get(proj))) return;
+    this.overview.set(proj, r);
+    this.notify();
+  }
+
+  gitBranchWork(proj: string, branch: string): Promise<GitBranchWorkMsg> {
+    return this.ask((id) => ({ type: 'gitBranchWork', proj, id, branch }));
   }
 
   /** The project's worktrees; asks the server for them the first time. */
@@ -509,6 +540,17 @@ class Conn {
 
   browserShot(proj: string, tab: string): Promise<BrowserShotMsg> {
     return this.ask((id) => ({ type: 'browserShot', proj, tab, id }));
+  }
+
+  /** Lets go of what was loaded of a project that is no longer listed; the server has it, should it come back. */
+  private forget(proj: string): void {
+    for (const [k, url] of this.images) if (url && k.startsWith(`${proj}#`)) URL.revokeObjectURL(url);
+    const kept: { keys(): Iterable<string>; delete(k: string): boolean }[] = [
+      this.tabs, this.claude, this.files, this.browsers, this.displays, this.worktrees, this.worktreesAsked, this.termBacklog,
+      this.images, this.imagesAsked, this.unread, this.repo, this.overview, this.overviewAsked, this.pullsSeen, this.pullNews,
+      this.runs, this.runNews, this.runsSeen, this.runsAsked, this.workData,
+    ];
+    for (const m of kept) for (const k of [...m.keys()]) if (k === proj || k.startsWith(`${proj}#`)) m.delete(k);
   }
 
   /** The state of the checkout in each project's folder, kept current for the sidebar and the tab bar. */
@@ -809,6 +851,8 @@ class Conn {
       case 'gitDiff':
         return;
       case 'gitRange':
+      case 'gitOverview':
+      case 'gitBranchWork':
       case 'gitFiles':
       case 'browserShot':
       case 'gitDone':
@@ -874,7 +918,9 @@ class Conn {
       case 'projects': {
         const first = !this.projects.length || !this.repoTimer;
         const fresh = m.projects.some((p) => !this.projects.some((x) => x.id === p.id));
+        for (const p of this.projects) if (!m.projects.some((x) => x.id === p.id)) this.forget(p.id);
         this.projects = m.projects;
+        this.archived = m.archived;
         if (first || fresh) this.askRepos(true);
         if (!this.repoTimer) {
           this.repoTimer = window.setInterval(() => {

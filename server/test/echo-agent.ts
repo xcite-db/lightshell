@@ -85,6 +85,13 @@ class EchoSession implements AgentSession {
       writeFileSync(resolve(this.opts.cwd, made), `made by echo: ${text}\n`);
       this.cb.toolResult(id, '', false);
     }
+    // "calls COMMAND" says it ran that command, without running it.
+    const command = /^calls (.+)/.exec(text)?.[1];
+    if (command) {
+      const id = `call-${++this.turns}`;
+      this.cb.event({ k: 'tool', id, name: 'Bash', input: { command } });
+      this.cb.toolResult(id, '', false);
+    }
     this.finish(reply, began, true);
   }
 

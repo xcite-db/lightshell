@@ -134,6 +134,16 @@ code { font-family: var(--mono); font-size: 0.92em; }
   direction: rtl;
   text-align: left;
 }
+/* Projects that were put away */
+.archived { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.archived li { padding: 5px 8px; border-radius: 6px; }
+.archived li:hover { background: var(--raised); }
+.archived .line { display: flex; align-items: center; gap: 4px; }
+.archived .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; color: var(--muted); }
+.archived button { flex: none; padding: 1px 6px; font-size: 12px; }
+.archived .sub { color: var(--muted); font: 11.5px var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
+.archived .when { color: var(--muted); font-size: 11.5px; }
+
 .project:hover .x, .project:focus-within .x, .tab:hover .x, .tab.active .x, .banner .x { visibility: visible; }
 
 .add { text-align: left; }
@@ -952,10 +962,32 @@ a.url.quiet:hover { color: var(--accent); text-decoration: underline; }
 
 /* Git: the project's state, in the tab bar */
 .git-chip { display: flex; align-items: center; gap: 5px; font-size: 12px; white-space: nowrap; padding: 2px 8px; border: 1px solid var(--line); border-radius: 10px; margin-right: 4px; }
-.git-chip.elsewhere { border-color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, transparent); }
 .git-chip .branch { font-family: var(--mono); max-width: 12em; overflow: hidden; text-overflow: ellipsis; color: var(--fg); }
 .git-chip .changed { color: var(--warn); }
 .git-chip .behind { color: var(--accent); }
+
+/* Every checkout and branch of the repository, over a Changes tab */
+.git-tab { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; }
+.co-rail { flex: none; display: flex; align-items: stretch; gap: 6px; padding: 8px 10px; overflow-x: auto; border-bottom: 1px solid var(--line); background: var(--panel); }
+.co-card { position: relative; flex: none; display: flex; flex-direction: column; gap: 3px; min-width: 150px; max-width: 330px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); font-size: 12px; }
+.co-card.loose { border-style: dashed; }
+.co-card:hover { border-color: var(--muted); }
+.co-card.current { border-color: var(--accent); border-style: solid; box-shadow: inset 0 0 0 1px var(--accent); }
+.co-pick { display: flex; flex-direction: column; gap: 3px; padding: 0; text-align: left; border-radius: 0; }
+/* (The whole card picks it; the sessions on it lie above.) */
+.co-pick::after { content: ''; position: absolute; inset: 0; border-radius: 8px; }
+.co-name { font: 600 12.5px var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.co-dir { font: 400 11.5px var(--ui); color: var(--muted); }
+.co-line { display: flex; align-items: center; flex-wrap: wrap; gap: 3px 8px; min-height: 18px; font-size: 12px; }
+.co-line .muted, .co-line.muted, .git-chip .muted, .co-user .muted, .branch-said .muted { color: var(--muted); }
+.co-files { color: var(--warn); }
+.co-own { color: var(--accent); }
+.co-user { position: relative; z-index: 1; display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 0 7px; font-size: 11.5px; border: 1px solid var(--line); border-radius: 9px; background: var(--raised); }
+.co-user:hover { border-color: var(--accent); }
+.co-user.past { background: none; color: var(--muted); }
+.co-user-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.co-more { flex: none; align-self: center; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.branch-said { font-size: 13px; }
 
 /* Choices side by side: which issues, where a project comes from */
 .seg { display: flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; flex: none; }

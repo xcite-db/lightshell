@@ -3,7 +3,9 @@
 
 import { useEffect, useRef, useState } from 'react';
 import type { ProjectView, TabType, Worktree } from '../../server/src/protocol.ts';
+import { Standing, Users } from './Checkouts.tsx';
 import { conn, useConn } from './conn.ts';
+import { hub } from './hub.ts';
 
 type TabView = ProjectView['tabs'][number];
 
@@ -14,10 +16,10 @@ function norm(path: string, windows: boolean): string {
 }
 
 /** The worktree a folder is in, other than the main checkout. */
-export function treeOf(path: string | undefined, list: Worktree[] | undefined, windows: boolean): Worktree | undefined {
+export function treeOf<T extends Worktree>(path: string | undefined, list: T[] | undefined, windows: boolean): T | undefined {
   if (!path || !list) return undefined;
   const p = norm(path, windows);
-  let best: Worktree | undefined;
+  let best: T | undefined;
   for (const w of list) {
     const root = norm(w.path, windows);
     if ((p === root || p.startsWith(root + (windows ? '\\' : '/'))) && (!best || w.path.length > best.path.length)) best = w;
@@ -31,7 +33,6 @@ const KINDS: { kind: TabType; label: string }[] = [
   { kind: 'shell', label: 'Shell' },
   { kind: 'claude', label: 'Claude' },
   { kind: 'files', label: 'Files' },
-  { kind: 'changes', label: 'Changes' },
 ];
 
 export function Worktrees({
@@ -56,11 +57,13 @@ export function Worktrees({
   const asked = useRef<{ remove?: string } | null>(null);
   const box = useRef<HTMLDivElement>(null);
   const state = c.worktreesOf(project.id);
+  const overview = c.overview.get(project.id);
   const seen = useRef(state?.op?.n);
 
   useEffect(() => {
     if (!open) return;
     conn.send({ type: 'worktrees', proj: project.id });
+    void conn.lookAtCheckouts(project.id);
     const away = (e: MouseEvent) => {
       if (!box.current?.contains(e.target as Node)) setOpen(false);
     };
@@ -136,7 +139,9 @@ export function Worktrees({
           ) : (
             <>
               <ul>
-                {state.list.map((w) => (
+                {state.list.map((w) => {
+                  const more = overview?.checkouts.find((x) => x.path === w.path);
+                  return (
                   <li key={w.path}>
                     <div className="tree-line">
                       <span className="tree-name">{treeName(w)}</span>
@@ -144,11 +149,33 @@ export function Worktrees({
                       {w.missing && <span className="badge warn">folder is gone</span>}
                       {w.locked && <span className="badge">locked</span>}
                       {!w.branch && w.head && <span className="muted">at {w.head}</span>}
+                      {more && !w.missing && (
+                        <span className="co-line">
+                          <Standing w={more} main={overview?.defaultBranch} />
+                        </span>
+                      )}
                     </div>
                     <div className="tree-path" title={w.path}>
                       {short(w.path)}
                     </div>
+                    {more && (
+                      <div className="co-line co-who" onClick={(e) => (e.target as HTMLElement).closest('button') && setOpen(false)}>
+                        <Users project={project} users={more.users} all />
+                      </div>
+                    )}
                     <div className="tree-acts">
+                      {!w.missing && (
+                        <button
+                          className="ghost bordered small"
+                          title="Show what has changed in this checkout"
+                          onClick={() => {
+                            hub.openChanges(w.path);
+                            setOpen(false);
+                          }}
+                        >
+                          Changes
+                        </button>
+                      )}
                       {!w.missing &&
                         KINDS.map((k) => (
                           <button
@@ -178,7 +205,8 @@ export function Worktrees({
                       </div>
                     )}
                   </li>
-                ))}
+                  );
+                })}
               </ul>
               <form
                 className="tree-new"

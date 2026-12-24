@@ -16,14 +16,15 @@ import type { AnsiScreen, Style } from './ansi.ts';
 import { BrowserPane } from './Browser.tsx';
 import { DisplayPane } from './Display.tsx';
 import { WorkPane } from './Work.tsx';
-import { ago, ChangesPane, OwnerPick, useOwner } from './Changes.tsx';
-import { addClaudeDraft, ClaudePane } from './Claude.tsx';
+import { branchOf, folderOf, Standing } from './Checkouts.tsx';
+import { ago, ChangesTab, unsentIn, OwnerPick, useOwner } from './Changes.tsx';
+import { addClaudeDraft, ClaudePane, hasClaudeDraft } from './Claude.tsx';
 import { NewTabMenu, tabGlyph, tabKinds } from './NewTab.tsx';
 import { NARROW, TOUCH, useMedia } from './media.ts';
-import { hub, want, type ChangesWant, type IssuesWant, type NewTabOptions } from './hub.ts';
+import { hub, want, type ChangesWant, type IssuesWant, type NewTabOptions, writingIssue } from './hub.ts';
 import { IssuesPane } from './Issues.tsx';
 import { Palette } from './Palette.tsx';
-import { FilesPane } from './Files.tsx';
+import { FilesPane, hasEdits } from './Files.tsx';
 import { LinksContext, PathContext, PathText, type TabLinks } from './paths.tsx';
 import { Splitter, useStoredWidth } from './Splitter.tsx';
 import { FullScreen } from './Term.tsx';
@@ -203,6 +204,82 @@ const drafts = new Map<string, string>();
 conn.tap((m) => {
   if (m.type === 'shellDraft') drafts.set(`${m.proj}#${m.tab}`, m.text);
 });
+
+/** What to ask before a tab is closed; undefined when nothing is lost with it. */
+function closeQuestion(project: ProjectView, t: TabView): string | undefined {
+  const key = `${project.id}#${t.id}`;
+  const name = `Close “${t.title}”`;
+  switch (t.type) {
+    case 'shell':
+    case 'claude': {
+      if (t.busy || t.bg) return `${name}? What is running in it is stopped, and its history is deleted.`;
+      if (t.nextSeq > 1) return `${name} and delete its history?`;
+      return (t.type === 'claude' ? hasClaudeDraft(key) : drafts.get(key)?.trim()) ? `${name}? What is written in it was not sent.` : undefined;
+    }
+    case 'files':
+      return hasEdits(t.file) ? `${name}? The file shown has changes that were not saved.` : undefined;
+    case 'changes': {
+      const unsent = unsentIn(key);
+      return unsent && `${name}? It has ${unsent}.`;
+    }
+    case 'issues':
+      return writingIssue.has(key) ? `${name}? What is being written in it was not sent.` : undefined;
+    case 'display': {
+      // The screen, and the programs on it, end with the last tab that shows it.
+      const screen = conn.displayOf(project.id);
+      const last = !project.tabs.some((x) => x.type === 'display' && x.id !== t.id);
+      return last && (screen.state || !screen.loaded) ? `${name}? The project's screen ends with it, and the programs on it lose their windows.` : undefined;
+    }
+    default:
+      return undefined;
+  }
+}
+
+/** What to ask before a project is archived; undefined when nothing that runs is ended by it. */
+function archiveQuestion(project: ProjectView): string | undefined {
+  // An agent in the middle of a turn: the server says no, and why.
+  if (project.tabs.some((t) => t.busy && t.type === 'claude')) return undefined;
+  const ends = project.tabs.filter((t) => t.busy || t.bg).map((t) => `“${t.title}”`);
+  if (conn.displayOf(project.id).state) ends.push('its screen for windows');
+  return ends.length ? `Archive “${project.name}”? What is running in it is stopped: ${ends.join(', ')}.` : undefined;
+}
+
+/** The projects that were put away, to bring back or delete. */
+function ArchivedList({ home, onRestore }: { home?: string; onRestore: (proj: string) => void }) {
+  const c = useConn();
+  return (
+    <ul className="archived" aria-label="Archived projects">
+      {c.archived.map((p) => (
+        <li key={p.id}>
+          <div className="line">
+            <span className="name" title={p.name}>
+              {p.name}
+            </span>
+            <button className="ghost" title="Bring it back as it was" aria-label={`Restore project ${p.name}`} onClick={() => onRestore(p.id)}>
+              Restore
+            </button>
+            <button
+              className="ghost"
+              title="Delete project"
+              aria-label={`Delete archived project ${p.name}`}
+              onClick={() => {
+                if (confirm(`Delete project “${p.name}” with all its tabs and history? Files on disk are not touched.`)) conn.send({ type: 'deleteProject', proj: p.id });
+              }}
+            >
+              ×
+            </button>
+          </div>
+          <div className="sub" title={p.root}>
+            {shortPath(p.root, home)}
+          </div>
+          <div className="when">
+            {p.tabs} {p.tabs === 1 ? 'tab' : 'tabs'} · archived {ago(p.archived)}
+          </div>
+        </li>
+      ))}
+    </ul>
+  );
+}
 
 let linksKey = '';
 let linksValue: TabLinks = {};
@@ -1482,6 +1559,7 @@ export function App() {
   const c = useConn();
   const [sel, setSel] = useState<Selection>(loadSelection);
   const [adding, setAdding] = useState(false);
+  const [showArchived, setShowArchived] = useState(false);
   /** The project whose folder is being changed. */
   const [moving, setMoving] = useState<string | null>(null);
   const [sideWidth, setSideWidth] = useStoredWidth('lightshell.sidebar.width', 230);
@@ -1595,9 +1673,33 @@ export function App() {
     document.querySelector('.tabs-open .tab.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }, [tab?.id, narrow]);
 
+  // What is in the project's checkouts and branches, kept current while it is on screen.
+  const front = project?.id;
+  useEffect(() => {
+    if (!front) return;
+    const look = (now = false) => void (document.hidden || conn.lookAtCheckouts(front, now));
+    look(true);
+    const timer = window.setInterval(look, 6000);
+    const off = conn.tap((m) => {
+      if ((m.type === 'gitDone' || m.type === 'worktrees') && m.proj === front) look(true);
+    });
+    const focus = () => look();
+    window.addEventListener('focus', focus);
+    return () => {
+      clearInterval(timer);
+      off();
+      window.removeEventListener('focus', focus);
+    };
+  }, [front, c.status]);
+
   if (c.status === 'needToken') return <TokenScreen />;
 
   const pickTab = (proj: string, id: string) => setSel((s) => ({ proj, tabs: { ...s.tabs, [proj]: id } }));
+  const restore = (proj: string) => {
+    conn.send({ type: 'archiveProject', proj, on: false });
+    setSel((s) => ({ ...s, proj }));
+    setDrawer(false);
+  };
   const home = c.info?.home;
   const windows = c.info?.platform === 'win32';
   const trees = project ? c.worktreesOf(project.id)?.list : undefined;
@@ -1627,11 +1729,14 @@ export function App() {
   const openChanges = (cwd?: string, w?: ChangesWant) => {
     if (!project) return;
     const at = checkoutOf(cwd);
-    const have = project.tabs.find((t) => t.type === 'changes' && checkoutOf(t.cwd) === at);
-    if (have) {
-      if (w) want(`${project.id}#${have.id}`, w);
-      pickTab(project.id, have.id);
-    } else newTab('changes', at === project.root ? undefined : at, { then: w ? (key) => want(key, w) : undefined });
+    const all = project.tabs.filter((t) => t.type === 'changes');
+    const have = all.find((t) => checkoutOf(t.cwd) === at) ?? all[0];
+    if (!have) return newTab('changes', at === project.root ? undefined : at, { then: w ? (key) => want(`${key}@${at}`, w) : undefined });
+    // One that shows another checkout is turned to this one.
+    const there = checkoutOf(have.cwd) === at;
+    if (!there) conn.send({ type: 'changesDir', proj: project.id, tab: have.id, path: treeOf(cwd, trees, windows)?.path ?? trees?.find((x) => x.main)?.path ?? project.root });
+    if (w) want(`${project.id}#${have.id}@${there ? have.cwd : at}`, w);
+    pickTab(project.id, have.id);
   };
   const openIssues = (w: IssuesWant) => {
     if (!project) return;
@@ -1674,7 +1779,8 @@ export function App() {
   // Tabs are shown by checkout: the project's own first, then each worktree's together.
   const groups: { tree?: ReturnType<typeof treeOf>; tabs: TabView[] }[] = [];
   for (const t of project?.tabs ?? []) {
-    const tree = treeOf(t.tree ?? t.cwd, trees, windows);
+    // (A Changes tab goes from checkout to checkout; it says itself which one it shows.)
+    const tree = t.type === 'changes' ? undefined : treeOf(t.tree ?? t.cwd, trees, windows);
     const g = groups.find((x) => x.tree?.path === tree?.path);
     if (g) g.tabs.push(t);
     else if (tree) groups.push({ tree, tabs: [t] });
@@ -1688,30 +1794,36 @@ export function App() {
     if (order.some((id, i) => id !== project.tabs[i].id)) conn.orderTabs(project.id, order);
   };
 
+  /** The worktree the tab on screen works in, when that is not the project's folder. */
+  const elsewhere = tab && tab.type !== 'work' && tab.type !== 'issues' ? treeOf(tab.tree ?? tab.cwd, trees, windows) : undefined;
+  const overview = project && c.overview.get(project.id);
+  const elsewhereState = elsewhere && overview?.checkouts.find((w) => w.path === elsewhere.path);
+  const mainTree = trees?.find((w) => w.main);
+
   /** What stands at the right of the tab bar; on a narrow screen, in the row above it. */
   const tools = project && (
     <>
       <button className="ghost new-tab" title="Go to a tab, file, branch or issue (Ctrl+K)" aria-label="Go to a tab, file, branch or issue" onClick={() => setPalette(true)}>
         ⌕
       </button>
-      {(() => {
-        // The tab on screen works in another checkout than the project's folder: said beside the folder's own state, so the two are not taken for one.
-        const at = tab && tab.type !== 'work' && tab.type !== 'issues' ? treeOf(tab.tree ?? tab.cwd, trees, windows) : undefined;
-        const main = c.repo.get(project.id);
-        if (!at) return null;
-        return (
-          <span className="git-chip elsewhere" title={`This tab works in the worktree ${at.path}, on ${at.branch ? `the branch ${at.branch}` : `commit ${at.head ?? ''}`}.\nThe project's folder is another checkout${main?.branch ? `, on ${main.branch}` : ''}: switching branches there does not change what this tab works on.`}>
-            <span className="muted">this tab:</span>
-            <span className="branch">⑂ {at.branch || at.head}</span>
-            <span className="muted">in {at.path.split(/[\\/]/).pop()}</span>
-          </span>
-        );
-      })()}
-      <GitChip key={`chip-${project.id}`} proj={project.id} onOpen={() => openChanges()} />
+      {elsewhere ? (
+        // The tab on screen works in another checkout than the project's folder: that one's state is what is shown.
+        <button
+          className="ghost git-chip"
+          title={`${elsewhere.path}\nThis tab works in this worktree, on ${elsewhere.branch ? `the branch ${elsewhere.branch}` : `commit ${elsewhere.head ?? ''}`}${mainTree?.branch ? `; the project's folder is on ${mainTree.branch}` : ''}.\nClick to open the Changes tab on it`}
+          onClick={() => openChanges(elsewhere.path)}
+        >
+          ⑂ <span className="branch">{branchOf(elsewhere)}</span>
+          {elsewhereState && <Standing w={elsewhereState} main={overview?.defaultBranch} brief />}
+          <span className="muted">in {folderOf(elsewhere.path)}</span>
+        </button>
+      ) : (
+        <GitChip key={`chip-${project.id}`} proj={project.id} onOpen={() => openChanges(project.root)} />
+      )}
       <Worktrees key={project.id} project={project} windows={windows} short={(p) => shortPath(p, home)} onNewTab={newTab} />
     </>
   );
-  const elsewhere = c.projects.some((p) => p.id !== project?.id && p.tabs.some((t) => c.unread.has(`${p.id}#${t.id}`)));
+  const unreadElsewhere = c.projects.some((p) => p.id !== project?.id && p.tabs.some((t) => c.unread.has(`${p.id}#${t.id}`)));
 
   return (
     <div className={`app${narrow ? ' narrow' : ''}${drawer ? ' drawer' : ''}`}>
@@ -1755,6 +1867,18 @@ export function App() {
                 </button>
                 <button
                   className="x"
+                  title="Archive project: put it away with its tabs, to restore later"
+                  aria-label={`Archive project ${p.name}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    const ask = archiveQuestion(p);
+                    if (!ask || confirm(ask)) conn.send({ type: 'archiveProject', proj: p.id, on: true });
+                  }}
+                >
+                  ⤓
+                </button>
+                <button
+                  className="x"
                   title="Delete project"
                   aria-label={`Delete project ${p.name}`}
                   onClick={(e) => {
@@ -1780,6 +1904,14 @@ export function App() {
           <button className="ghost add" onClick={() => setAdding(true)}>
             + New project
           </button>
+        )}
+        {c.archived.length > 0 && (
+          <>
+            <button className="ghost add" aria-expanded={showArchived} onClick={() => setShowArchived(!showArchived)}>
+              {showArchived ? '▾' : '▸'} Archived ({c.archived.length})
+            </button>
+            {showArchived && <ArchivedList home={home} onRestore={restore} />}
+          </>
         )}
         {c.info && c.lan && <NetworkBox networks={c.lan.networks} port={c.lan.port} hasPassword={c.info.hasPassword} />}
         {c.info && <PasswordBox has={c.info.hasPassword} result={c.passwordResult} />}
@@ -1815,7 +1947,7 @@ export function App() {
         {narrow && (
           <div className="topbar">
             <button className="ghost menu-btn" aria-label="Projects and settings" aria-expanded={drawer} onClick={() => setDrawer(true)}>
-              ☰{elsewhere && <span className="unread-dot" title="Something in another project finished or is waiting for you" />}
+              ☰{unreadElsewhere && <span className="unread-dot" title="Something in another project finished or is waiting for you" />}
             </button>
             <span className="topbar-name">{project?.name ?? 'lightshell'}</span>
             <span className={`dot ${c.status}`} title={c.status} />
@@ -1838,7 +1970,13 @@ export function App() {
               <div className="hint">Connecting…</div>
             ) : (
               <div className="card">
-                <h1>Create your first project</h1>
+                {c.archived.length > 0 && (
+                  <>
+                    <h1>All projects are archived</h1>
+                    <ArchivedList home={home} onRestore={restore} />
+                  </>
+                )}
+                <h1>{c.archived.length ? 'Or create a new one' : 'Create your first project'}</h1>
                 <p>A project is a directory on the server with its own set of tabs. Tabs and their history are kept until you delete them.</p>
                 <ProjectForm home={home} windows={windows} autoFocus />
               </div>
@@ -1900,6 +2038,7 @@ export function App() {
                     value={t.title}
                     onSave={(title) => conn.send({ type: 'renameTab', proj: project.id, tab: t.id, title })}
                   />
+                  {t.type === 'changes' && treeOf(t.cwd, trees, windows) ? <span className="tree-badge">{treeName(treeOf(t.cwd, trees, windows)!)}</span> : null}
                   {t.bg ? (
                     <span className="bg-badge" title={`${t.bg} background ${t.bg === 1 ? 'task is' : 'tasks are'} running`}>
                       {t.bg}
@@ -1911,7 +2050,8 @@ export function App() {
                     aria-label={`Close tab ${t.title}`}
                     onClick={(e) => {
                       e.stopPropagation();
-                      if (confirm(`Close “${t.title}” and delete its history?`)) {
+                      const ask = closeQuestion(project, t);
+                      if (!ask || confirm(ask)) {
                         conn.send({ type: 'closeTab', proj: project.id, tab: t.id });
                       }
                     }}
@@ -1929,7 +2069,7 @@ export function App() {
             </div>
             <LinksContext.Provider value={linksFor(project.id, tab?.id, tab?.type)}>
             {tab && tab.type === 'changes' ? (
-              <ChangesPane key={tab.id} proj={project.id} tab={tab} onNewTab={newTab} />
+              <ChangesTab key={tab.id} project={project} tab={tab} onNewTab={newTab} />
             ) : tab && tab.type === 'issues' ? (
               <IssuesPane key={tab.id} proj={project.id} tab={tab} onNewTab={newTab} />
             ) : tab && isBrowser ? (

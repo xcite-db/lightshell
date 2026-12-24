@@ -105,7 +105,7 @@ export type GitAsk =
   /** Brings back what was put aside last. */
   | { op: 'stashPop' }
   /**
-   * Ends the work in a worktree: removes it, closes its tabs, deletes its branch here and on the remote,
+   * Ends the work in a worktree: removes it, closes the tabs opened in it, deletes its branch here and on the remote,
    * and pulls the default branch. Without `force`, only when the branch's commits are in the default branch.
    */
   | { op: 'finish'; force?: boolean }
@@ -381,6 +381,44 @@ export interface Worktree {
   missing?: boolean;
 }
 
+/** An agent's tab in a checkout: it works there now, or did earlier. */
+export interface CheckoutUser {
+  tab: string;
+  /** When it was last seen working there, in ms since 1970; unset when it was only opened there. */
+  at?: number;
+  /** This is the checkout it works in now. */
+  now: boolean;
+}
+
+/** Work on a branch that is not in the default branch, counted in commits. */
+export interface BranchWork {
+  /** Commits the default branch does not have. */
+  own?: number;
+  /** Commits of the default branch it does not have. */
+  lacks?: number;
+  /** Everything on it is in the default branch. */
+  merged?: boolean;
+  /** Its last commit. */
+  date?: number;
+  subject?: string;
+}
+
+/** A checkout with what is in it, for seeing all the work in a repository at once. */
+export interface CheckoutState extends Worktree, BranchWork {
+  /** Files changed and not committed. */
+  files: number;
+  /** Commits to push and to pull. */
+  ahead?: number;
+  behind?: number;
+  merging?: boolean;
+  users: CheckoutUser[];
+}
+
+/** A branch that is not checked out anywhere. */
+export interface LooseBranch extends BranchWork {
+  name: string;
+}
+
 /** Work a Claude session runs beside its main thread: a subagent, a background command, a monitor. */
 export interface ClaudeTask {
   id: string;
@@ -496,6 +534,18 @@ export interface ProjectMeta {
   root: string;
   tabOrder: string[];
   created: number;
+  /** When it was put away. Its tabs and their history stay in the store, but nothing of it runs or is shown. */
+  archived?: number;
+}
+
+/** A project that was put away, as shown in the list of them. */
+export interface ArchivedProject {
+  id: string;
+  name: string;
+  root: string;
+  archived: number;
+  /** How many tabs it has. */
+  tabs: number;
 }
 
 export interface TabMeta {
@@ -521,8 +571,10 @@ export interface TabMeta {
   model?: string;
   /** Claude tabs: the model the user picked; unset means Claude Code's default. */
   wantModel?: string;
-  /** Claude tabs: the worktree Claude moved its work into, while it is in one. */
+  /** Agent tabs: the worktree the agent works in, while that is another than the tab's folder. */
   tree?: string;
+  /** Agent tabs: the checkouts it was seen working in and when last, the latest first. */
+  places?: { path: string; at: number }[];
   /** Agent tabs: the plan this session works on, by its name; see WorkPlan. */
   plan?: string;
 }
@@ -968,6 +1020,11 @@ export type ClientMsg =
    */
   | { type: 'moveProject'; proj: string; root: string; rename: boolean; id: number }
   | { type: 'deleteProject'; proj: string }
+  /**
+   * Puts a project away (`on`), or brings it back as it was. Commands, background tasks and the screen
+   * of one that is put away are ended; it is refused while an agent of it is working.
+   */
+  | { type: 'archiveProject'; proj: string; on: boolean }
   /** `cwd`: the folder the tab starts in, such as a worktree; the project's folder when left out. */
   /** `agent`: for an agent tab (kind "claude"), which agent; the default one when left out. */
   | { type: 'createTab'; proj: string; title?: string; kind?: TabType; cwd?: string; agent?: string }
@@ -1067,6 +1124,12 @@ export type ClientMsg =
   /** The commits of the current branch, newest first; `skip` leaves out that many for the next page. */
   /** `path`: only the commits that changed this file. */
   | { type: 'gitLog'; proj: string; tab?: string; id: number; skip?: number; path?: string }
+  /** All checkouts and local branches of the project's repository, with the work in each. */
+  | { type: 'gitOverview'; proj: string; id: number }
+  /** What a local branch adds to the default branch: its commits, and the files they change. */
+  | { type: 'gitBranchWork'; proj: string; id: number; branch: string }
+  /** Changes tabs: shows another checkout of the repository, by its folder. */
+  | { type: 'changesDir'; proj: string; tab: string; path: string }
   /**
    * A difference to read. With `hash`, one commit: its message and what it changed. With `from` and
    * `to` (snapshots of a Claude turn) and `path`, what changed in that file between them. With `path`
@@ -1112,7 +1175,7 @@ export type ServerMsg =
   | { type: 'passwordSet'; ok: boolean; error?: string; token?: string; hasPassword: boolean }
   /** The networks and what is decided about each; sent only to browsers on the server's own computer. */
   | { type: 'lan'; networks: NetworkView[]; port: number }
-  | { type: 'projects'; projects: ProjectView[] }
+  | { type: 'projects'; projects: ProjectView[]; archived: ArchivedProject[] }
   | {
       type: 'history';
       proj: string;
@@ -1185,6 +1248,9 @@ export type ServerMsg =
   | { type: 'gitLog'; id: number; ok: boolean; commits: GitCommit[]; more: boolean; error?: string }
   | { type: 'gitShow'; id: number; ok: boolean; body: string; diff: string; clipped: boolean; error?: string }
   | { type: 'gitRange'; id: number; ok: boolean; files: GitFile[]; error?: string }
+  | { type: 'gitOverview'; id: number; ok: boolean; defaultBranch?: string; checkouts: CheckoutState[]; branches: LooseBranch[]; error?: string }
+  /** `from` and `to` are the two commits to compare for a file's difference, with gitShow. */
+  | { type: 'gitBranchWork'; id: number; ok: boolean; from: string; to: string; files: GitFile[]; commits: GitCommit[]; error?: string }
   | { type: 'gitFiles'; id: number; ok: boolean; root?: string; files: string[]; truncated?: boolean; error?: string }
   | { type: 'browserShot'; id: number; ok: boolean; image?: ImageData; console?: string; url?: string; title?: string; error?: string }
   /** `sig` marks the changes the message is for; `from` says what besides the changes it was written from. */

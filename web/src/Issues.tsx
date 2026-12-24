@@ -9,7 +9,7 @@ import { PullsView } from './Pulls.tsx';
 import { RunsView } from './Runs.tsx';
 import { Splitter, useStoredWidth } from './Splitter.tsx';
 import { conn, useConn } from './conn.ts';
-import { hub, issueOf, useWant, type IssuesWant, type NewTabOptions } from './hub.ts';
+import { hub, issueOf, useWant, type IssuesWant, type NewTabOptions, useWriting } from './hub.ts';
 
 export type { NewTabOptions };
 
@@ -125,6 +125,8 @@ function IssuesView({
   const [body, setBody] = useState('');
   const [width, setWidth] = useStoredWidth('lightshell.issuesWidth', 340);
   const asked = useRef(0);
+  const typed = !!(comment.trim() || (picked === 'new' && (title.trim() || body.trim())));
+  useWriting(`${proj}#${tab.id}`, typed);
   const pickedRef = useRef(picked);
   pickedRef.current = picked;
   /** A screenshot for the new issue is on the clipboard. */

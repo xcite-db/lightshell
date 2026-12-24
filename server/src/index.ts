@@ -420,6 +420,8 @@ async function handle(ws: WebSocket, viewer: Viewer, m: ClientMsg): Promise<void
       }
     case 'deleteProject':
       return manager.deleteProject(m.proj);
+    case 'archiveProject':
+      return m.on ? manager.archiveProject(m.proj) : manager.restoreProject(m.proj);
     case 'createTab':
       await manager.createTab(m.proj, m.title, m.kind, m.cwd === undefined ? undefined : String(m.cwd), m.agent === undefined ? undefined : String(m.agent));
       return;
@@ -547,6 +549,12 @@ async function handle(ws: WebSocket, viewer: Viewer, m: ClientMsg): Promise<void
       return send(ws, await manager.gitBranches(m.proj, m.tab, Number(m.id)));
     case 'gitLog':
       return send(ws, await manager.gitLog(m.proj, m.tab, Number(m.id), m.skip === undefined ? undefined : Number(m.skip), m.path === undefined ? undefined : String(m.path)));
+    case 'gitOverview':
+      return send(ws, await manager.gitOverview(m.proj, Number(m.id)));
+    case 'gitBranchWork':
+      return send(ws, await manager.gitBranchWork(m.proj, Number(m.id), String(m.branch ?? '')));
+    case 'changesDir':
+      return manager.changesDir(m.proj, m.tab, String(m.path ?? ''));
     case 'gitShow':
       return send(ws, await manager.gitShow(m.proj, m.tab, Number(m.id), m));
     case 'gitRange':
@@ -612,7 +620,7 @@ wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
             // Lets the browser stay signed in without keeping the password.
             token: result.byPassword ? auth.token : undefined,
           });
-          send(ws, { type: 'projects', projects: manager.projectsView() });
+          send(ws, { type: 'projects', projects: manager.projectsView(), archived: manager.archivedView() });
           if (lan && own) {
             ownClients.add(ws);
             sendLan(ws);

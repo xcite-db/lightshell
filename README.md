@@ -285,7 +285,9 @@ file. Set a password before enabling it.
 ## Projects and tabs
 
 A project is a folder on the server with its own row of tabs. Drag a tab to
-move it along the row; the order is kept. Tabs that are in a worktree stand
+move it along the row; the order is kept. Closing a tab asks first only when
+something would be lost with it: a history, a running program, or text that was
+not saved or sent. Tabs that are in a worktree stand
 together, after the project's own. **New project** takes a folder that
 exists, makes a new one (with a git repository, and one on GitHub, if you
 like), or clones a repository; see [GitHub](#github).
@@ -301,6 +303,16 @@ there, and git worktrees inside it are mended. No tab may be working at the
 time. A Claude conversation is carried along by copying Claude Code's record
 of it to where the new path is looked for; if it cannot be resumed, what was
 said stays on screen and the next message starts afresh.
+
+**⤓** on a project archives it: it leaves the project list, and the server
+stops its shells, agents, browser pages and screen and holds nothing of it in
+memory. Its tabs stay in the store with their order, folders, histories and
+conversations. **Archived** below the list shows the projects put away;
+*Restore* brings one back where it was, and its tabs pick up as after a
+restart of the server: shells start again in their folders, and an agent
+carries its conversation on with the next message. A project is not archived
+while an agent in it is working; for other running commands you are asked
+first. Files on disk are not touched.
 
 **Ctrl+K** (or ⌕ beside the tabs) opens a box to type a few letters of a tab
 in any project, a file or a branch of this one, or one of its open issues,
@@ -335,27 +347,28 @@ branch, so separate pieces of work do not get in each other's way.
   `.claude/worktrees/<name>` inside the project, where Claude Code keeps its
   own. A new branch starts at the current commit; an existing branch is checked
   out as it is.
-- **+ Shell**, **+ Claude**, **+ Files** and **+ Changes** open a tab in that
-  worktree. Such a tab carries the worktree's name.
-- When Claude moves a conversation into a worktree by itself, its tab gets the
-  same label.
+- Each one shows its uncommitted files, the commits that are not in the default
+  branch yet, and the agent tabs working in it; those that did earlier are
+  greyed, with when that was. Click a tab's name to go to it.
+- **Changes** shows what is in that checkout. **+ Shell**, **+ Claude** and
+  **+ Files** open a tab in it. Such a tab stands under the worktree's name.
 - **Finish…**, in a worktree's Changes tab, is for when its work is in the
   default branch (its pull request was merged, or you merged it): it removes
-  the worktree, closes its tabs, deletes the branch here and on the remote,
-  and pulls the default branch. It asks again before losing commits that are
+  the worktree, closes the tabs opened in it, deletes the branch here and on
+  the remote, and pulls the default branch. An agent that went there from
+  another folder keeps its tab. It asks again before losing commits that are
   nowhere else.
 - **Remove** deletes the worktree's folder and keeps the branch and its
   commits. Tabs open in it go back to the project folder. A worktree with
   uncommitted changes is removed only after a second confirmation.
 
-A tab says where it works. When the tab on screen is in another checkout than
-the project's folder, the tab bar shows *this tab: ⑂ branch in folder* beside
-the folder's own branch, and its group of tabs is named after the worktree:
-switching branches in the project's folder does not change what that tab works
-on. A tab also follows its agent: one that goes to work in another worktree by
-itself (a `cd`, or files named by their full path) is shown as being there from
-the first file it writes in it, and as back when it writes in its own folder
-again.
+A tab says where it works. The chip in the tab bar (`⑂ branch ●3 in folder`)
+is about the checkout of the tab on screen, and tabs in a worktree stand
+together under its branch. A tab also follows its agent: one that goes to work
+in another worktree by itself is shown as being there. That is told from the
+files it writes and from its shell commands (`cd ../other && make`,
+`git -C …`): a file written there is enough, of commands it takes three of the
+last five, so a look at another checkout does not move it.
 
 ## Shell tabs
 
@@ -395,9 +408,15 @@ keeps its history and working directory across restarts.
 ## Changes tabs
 
 A Changes tab shows what git says has changed in the project since the last
-commit, and has the buttons for what you do with git every day. One opened
-from the Worktrees menu works on that worktree instead. It refreshes by itself
+commit, and has the buttons for what you do with git every day. It refreshes by itself
 while it is open, so you can watch what a command or Claude is changing.
+
+When the repository has worktrees or more branches, a row at the top shows all
+of them: each checkout with its uncommitted files (●), its commits that are not
+in the default branch (+), and the agents working in it; then the branches that
+are not checked out anywhere. Pick a checkout and the tab turns to it. Pick a
+branch to read what it adds to the default branch, by file or by commit;
+**Not in main** does that for the checkout you are in.
 
 - **Changed files** are listed at the left; pick one to see its differences.
   Write a message and press **Commit** (Ctrl+Enter). Untick a file to leave
@@ -423,7 +442,7 @@ while it is open, so you can watch what a command or Claude is changing.
   Pick one to read its message and what it changed.
 - **The branch button** lists the branches; pick one to switch to it. Type a
   name that does not exist to create it, as a branch here or as a worktree
-  with a Changes tab of its own. **Delete** removes a branch; one marked
+  the tab then turns to. **Delete** removes a branch; one marked
   *merged* has all its commits in the default branch and is deleted on the
   remote too, any other is deleted only after a warning and only here.
 - **Fetch**, **Pull** and **Push** show how many commits are waiting each way

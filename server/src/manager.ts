@@ -9,6 +9,7 @@ import { agentKind, agentKinds, DEFAULT_AGENT, type AgentKind, type AgentSession
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { describeFile, fileOp, listDir, resolvePath, writeText, type FileOp } from './files.js';
 import type {
+  ArchivedProject,
   ClaudeEvent,
   ClaudeEventBody,
   ClaudeContext,
@@ -35,12 +36,15 @@ import type {
   SlashCmd,
   TabMeta,
   TabType,
+  Worktree,
 } from './protocol.js';
 import { complete, type Completion } from './complete.js';
 import {
   addWorktree,
   gitAddRemote,
   gitBranches,
+  gitBranchWork,
+  gitOverview,
   gitChangesText,
   gitDeleteBranch,
   gitDiscard,
@@ -79,6 +83,7 @@ import {
   repairWorktrees,
   type GitResult,
 } from './git.js';
+import { stepOf, Trail, type Step } from './where.js';
 import { addPlan, addWork, listPlans, listWork, PLAN_DIR, readSettings, foundPolicy, matches, removePlan, removeWork, updatePlan, updateWork, WORK_DIR, workBrief, writeSettings, type WorkApi, type WorkPatch } from './work.js';
 import { mirrorWork } from './mirror.js';
 import { guessTest, TestRuns } from './worktest.js';
@@ -240,6 +245,25 @@ const key = (proj: string, tab: string) => `${proj}#${tab}`;
 /** The name a Tasks tab starts with; a project mostly has one, which needs no number. */
 const tasksTitle = (n: number): string => (n > 1 ? `tasks ${n}` : 'tasks');
 
+/** The checkout a file or folder is in: the innermost, as worktrees may be kept inside the main one. */
+function checkoutOf(trees: Worktree[], path: string): string | undefined {
+  return trees.filter((w) => gitRel(w.path, path) !== undefined || canon(w.path) === canon(path)).sort((a, b) => b.path.length - a.path.length)[0]?.path;
+}
+
+/** Takes a step of an agent whose tab was opened in `cwd` along its trail; answers the checkout it works in when that is clear. */
+function stepAlong(trail: Trail, trees: Worktree[], cwd: string, step: Step): string | undefined {
+  const home = checkoutOf(trees, cwd);
+  const been = new Set<string>();
+  for (const p of step.paths) {
+    const at = checkoutOf(trees, p.dir);
+    // A folder named in short may as well be in the checkout the agent has been moved to.
+    if (at && (p.sure || at !== home)) been.add(at);
+  }
+  let where: string | undefined;
+  for (const at of been) where = trail.step(at, step.wrote) ?? where;
+  return where;
+}
+
 export class Manager {
   private sessions = new Map<string, ShellSession>();
   private running = new Map<string, Running>();
@@ -305,7 +329,7 @@ export class Manager {
 
   /** Tasks tabs were called Work before: one that still has the name it was given then gets the new one. */
   private renameWorkTabs(): void {
-    for (const p of this.store.listProjects())
+    for (const p of this.openProjects())
       for (const t of this.store.listTabs(p.id)) {
         const n = t.type === 'work' && /^work (\d+)$/.exec(t.title)?.[1];
         if (n) void this.saveTab({ ...t, title: tasksTitle(Number(n)) });
@@ -314,7 +338,7 @@ export class Manager {
 
   /** Commands left open by a crash or reboot are closed as interrupted. */
   private recover(): void {
-    for (const p of this.store.listProjects()) {
+    for (const p of this.openProjects()) {
       for (const t of this.store.listTabs(p.id)) {
         const last = this.store.getCommand(p.id, t.id, t.nextSeq - 1);
         if (last && last.end === undefined) {
@@ -340,7 +364,7 @@ export class Manager {
     void this.store.putMeta('working', []);
     void this.store.putMeta('stopped', 0);
     const soon = Date.now() - stopped < CARRY_ON_WITHIN_MS;
-    for (const p of this.store.listProjects()) {
+    for (const p of this.openProjects()) {
       for (const t of this.store.listTabs(p.id)) {
         if (t.type !== 'claude') continue;
         const k = key(p.id, t.id);
@@ -414,9 +438,21 @@ export class Manager {
     return undefined;
   }
 
-  projectsView(): ProjectView[] {
+  /** The projects that are not archived. */
+  private openProjects(): ProjectMeta[] {
+    return this.store.listProjects().filter((p) => !p.archived);
+  }
+
+  /** The archived projects, the last one put away first. */
+  archivedView(): ArchivedProject[] {
     return this.store
       .listProjects()
+      .flatMap((p) => (p.archived ? [{ id: p.id, name: p.name, root: p.root, archived: p.archived, tabs: this.store.listTabs(p.id).length }] : []))
+      .sort((a, b) => b.archived - a.archived);
+  }
+
+  projectsView(): ProjectView[] {
+    return this.openProjects()
       .sort((a, b) => a.created - b.created)
       .map((p) => {
         const tabs = new Map(
@@ -444,7 +480,7 @@ export class Manager {
   }
 
   private announce(): void {
-    this.broadcast({ type: 'projects', projects: this.projectsView() });
+    this.broadcast({ type: 'projects', projects: this.projectsView(), archived: this.archivedView() });
   }
 
   /**
@@ -526,7 +562,7 @@ export class Manager {
       if (!existsSync(dirname(dest)) || !statSync(dirname(dest)).isDirectory()) throw new Error(`not a directory on the server: ${dirname(dest)}`);
       // Another project in this folder, or inside it, would be left pointing at nothing.
       const other = this.store.listProjects().find((x) => x.id !== p.id && inside(x.root));
-      if (other) throw new Error(`The project “${other.name}” is in that folder too (${other.root}). Move or delete it first.`);
+      if (other) throw new Error(`The project “${other.name}” is in that folder too (${other.root}). ${other.archived ? 'It is archived: restore it to move it, or delete it.' : 'Move or delete it first.'}`);
     } else if (!existsSync(dest) || !statSync(dest).isDirectory()) throw new Error(`not a directory on the server: ${dest}`);
     const busy = tabs.find((t) => this.isBusy(key(proj, t.id)));
     if (busy) throw new Error(`“${busy.title}” is working. Stop it first, or wait for it.`);
@@ -590,12 +626,53 @@ export class Manager {
   }
 
   async deleteProject(proj: string): Promise<void> {
-    this.project(proj);
-    for (const t of this.store.listTabs(proj)) this.dropSession(proj, t.id);
-    this.displayStop(proj);
-    this.watchers.delete(proj);
+    // An archived one can be deleted too.
+    if (!this.store.getProject(proj)) throw new Error('no such project');
+    this.unload(proj);
     await this.store.deleteProject(proj);
     this.announce();
+  }
+
+  /** Puts a project away: what the store has of it stays, and everything else is let go. */
+  async archiveProject(proj: string): Promise<void> {
+    const p = this.project(proj);
+    const tabs = this.store.listTabs(proj);
+    // An agent is not cut off in the middle of its work, nor a message left that would be sent on the day it is restored.
+    const busy = tabs.find((t) => this.agents.get(key(proj, t.id))?.busy || this.queue.get(key(proj, t.id))?.length);
+    if (busy) throw new Error(`“${busy.title}” is working. Stop it first, or wait for it, to archive “${p.name}”.`);
+    for (const t of tabs) this.finish(proj, t.id, { exit: null, cwd: t.cwd }, true);
+    // Once this is written so is all that came before it, and the tabs can be forgotten.
+    await this.store.putProject({ ...p, archived: Date.now() });
+    this.unload(proj);
+    this.announce();
+  }
+
+  /** Brings an archived project back. Its tabs start what they need when they are looked at, as after a restart. */
+  async restoreProject(proj: string): Promise<void> {
+    const p = this.store.getProject(proj);
+    if (!p) throw new Error('no such project');
+    if (!p.archived) return;
+    await this.store.putProject({ ...p, archived: undefined });
+    this.announce();
+  }
+
+  /** Ends all that runs for a project and forgets what is held of it in memory. */
+  private unload(proj: string): void {
+    const tabs = this.store.listTabs(proj);
+    const dirs = new Set([this.store.getProject(proj)?.root, ...tabs.map((t) => t.tree ?? t.cwd)]);
+    // (Two projects can be in one folder: the tests there may be the other's.)
+    for (const p of this.openProjects()) if (p.id !== proj) dirs.delete(p.root);
+    for (const d of dirs) if (d) this.tests.stop(d);
+    for (const t of tabs) this.dropSession(proj, t.id);
+    this.displayStop(proj);
+    clearTimeout(this.mirrorTimers.get(proj));
+    clearTimeout(this.activityLater.get(proj));
+    const kept: { keys(): Iterable<string>; delete(k: string): boolean }[] = [
+      this.watchers, this.mirrorTimers, this.mirrored, this.activityLater, this.activityTold, this.treesKnown, this.runs,
+      this.agentUsed, this.pageUsed, this.trails, this.turnBase, this.watches, this.bare, this.asides, this.turnOk,
+      this.lastSaid, this.lastAsked, this.askNow, this.owedNot, this.sawAt, this.stepAt, this.progressSeen,
+    ];
+    for (const m of kept) for (const k of [...m.keys()]) if (k === proj || k.startsWith(`${proj}#`)) m.delete(k);
   }
 
   async createTab(proj: string, title?: string, kind: TabType = 'shell', cwd?: string, agent?: string): Promise<TabMeta> {
@@ -649,7 +726,10 @@ export class Manager {
 
   private async worktreeList(proj: string): Promise<Extract<ServerMsg, { type: 'worktrees' }>> {
     try {
-      return { type: 'worktrees', proj, list: await listWorktrees(this.project(proj).root) };
+      const list = await listWorktrees(this.project(proj).root);
+      this.treesKnown.set(proj, { at: Date.now(), list: Promise.resolve(list) });
+      await this.lookBack(proj, list);
+      return { type: 'worktrees', proj, list };
     } catch (err) {
       return { type: 'worktrees', proj, list: [], error: err instanceof Error ? err.message : String(err) };
     }
@@ -661,7 +741,8 @@ export class Manager {
 
   /** Tells every client what the project's worktrees are now. */
   private worktreesChanged(proj: string): void {
-    if (!this.store.getProject(proj)) return;
+    const p = this.store.getProject(proj);
+    if (!p || p.archived) return;
     void this.worktreeList(proj).then((m) => this.broadcast(m), () => undefined);
   }
 
@@ -730,6 +811,7 @@ export class Manager {
     const closing = this.tab(proj, tab);
     this.dropSession(proj, tab);
     await this.store.deleteTab(proj, tab);
+    this.trails.delete(key(proj, tab));
     // A screen nobody can look at any more is not kept.
     if (closing.type === 'display' && !this.store.listTabs(proj).some((t) => t.type === 'display')) this.displayStop(proj);
     await this.store.putProject({ ...p, tabOrder: p.tabOrder.filter((id) => id !== tab) });
@@ -897,12 +979,14 @@ export class Manager {
   private project(proj: string): ProjectMeta {
     const p = this.store.getProject(proj);
     if (!p) throw new Error('no such project');
+    if (p.archived) throw new Error(`the project “${p.name}” is archived`);
     return p;
   }
 
   private tab(proj: string, tab: string): TabMeta {
     const t = this.tabCache.get(key(proj, tab)) ?? this.store.getTab(proj, tab);
     if (!t) throw new Error('no such tab');
+    this.project(proj); // nothing is started for one that is archived
     return t;
   }
 
@@ -1202,7 +1286,8 @@ export class Manager {
       throw new GitRefusal(`${sum.branch} has commits that are not in ${main} on this computer. Finishing deletes the branch.`, { unmerged: true });
     }
     const inside = (p: string | undefined) => !!p && (p === w.path || p.startsWith(w.path + sep));
-    const mine = this.store.listTabs(proj).map((t) => this.tabCache.get(key(proj, t.id)) ?? t).filter((t) => inside(t.cwd) || inside(t.tree));
+    // An agent that only went there from another folder keeps its tab and its conversation; a Changes tab goes back to the main checkout.
+    const mine = this.store.listTabs(proj).map((t) => this.tabCache.get(key(proj, t.id)) ?? t).filter((t) => inside(t.cwd) && t.type !== 'changes');
     const removed = (await this.worktreeRemove(proj, w.path, false)) as Extract<ServerMsg, { type: 'worktrees' }>;
     if (!removed.op?.ok) throw new Error(removed.op?.error ?? 'The worktree could not be removed.');
     for (const t of mine) await this.closeTab(proj, t.id).catch(() => undefined);
@@ -1711,38 +1796,142 @@ export class Manager {
     const inside = (dir: string | undefined) => !!dir && (path === dir || path.startsWith(dir + sep));
     // The queue's own files, and files outside the project (a plan being drafted), are not the project's work.
     if (!t || path.includes(`${sep}.lightshell${sep}`)) return void this.watches.get(k)?.notWork();
-    const known = inside(root) || inside(t.tree) || inside(t.cwd);
-    if (known) void this.itemFromAsked(proj, tab);
-    // Where the file is says which checkout the agent works in, whatever folder its tab was opened in:
-    // one that went to another worktree by itself (a cd, a full path) is shown as being there.
-    void this.seenIn(proj, tab, path).then((there) => {
-      if (known) return;
-      if (there) void this.itemFromAsked(proj, tab);
+    if (inside(root) || inside(t.tree) || inside(t.cwd)) return void this.itemFromAsked(proj, tab);
+    // Another checkout of the project's repository is the project too.
+    void this.treesOf(proj).then((trees) => {
+      if (checkoutOf(trees, path)) void this.itemFromAsked(proj, tab);
       else this.watches.get(k)?.notWork();
     });
   }
 
-  /** Notes the checkout an agent tab was seen writing in. True when the file is in a checkout of the project's repository. */
-  private async seenIn(proj: string, tab: string, path: string): Promise<boolean> {
-    try {
-      const trees = await listWorktrees(this.project(proj).root);
-      const of = (p: string | undefined) => (p ? trees.filter((w) => gitRel(w.path, p) !== undefined || canon(w.path) === canon(p)).sort((a, b) => b.path.length - a.path.length)[0] : undefined);
-      const at = of(path);
-      if (!at) return false;
-      const cur = this.tabCache.get(key(proj, tab)) ?? this.tab(proj, tab);
-      const was = of(cur.tree ?? cur.cwd);
-      if (was?.path === at.path) return true;
-      // Back in the folder the tab was opened in: it is in no other checkout any more.
-      const tree = of(cur.cwd)?.path === at.path ? undefined : at.path;
-      if (cur.tree !== tree) {
-        await this.saveTab({ ...cur, tree });
-        this.announce();
-        this.worktreesChanged(proj);
-      }
-      return true;
-    } catch {
-      return false; // not a repository
+  // ---------- which checkout an agent works in ----------
+
+  /** The project's checkouts, asked of git once in a few seconds at most; empty outside a repository. */
+  private treesOf(proj: string): Promise<Worktree[]> {
+    const have = this.treesKnown.get(proj);
+    if (have && Date.now() - have.at < 5000) return have.list;
+    const list = listWorktrees(this.project(proj).root).catch(() => []);
+    this.treesKnown.set(proj, { at: Date.now(), list });
+    return list;
+  }
+  private treesKnown = new Map<string, { at: number; list: Promise<Worktree[]> }>();
+  private trails = new Map<string, Trail>();
+  /** Steps being looked at, one after the other, by tab. */
+  private following = new Map<string, Promise<void>>();
+
+  /** An agent does something: where it does it says which checkout it works in, whatever folder its tab was opened in. */
+  private follow(proj: string, tab: string, name: string, input: unknown): void {
+    const k = key(proj, tab);
+    const t = this.tabCache.get(k) ?? this.store.getTab(proj, tab);
+    const step = t && stepOf(name, input, t.cwd);
+    if (!step) return;
+    const next = (this.following.get(k) ?? Promise.resolve())
+      .then(async () => {
+        const trees = await this.treesOf(proj);
+        const cur = this.tabCache.get(k) ?? this.store.getTab(proj, tab);
+        if (!cur || trees.length < 2) return;
+        const trail = this.trails.get(k) ?? new Trail();
+        this.trails.set(k, trail);
+        const at = stepAlong(trail, trees, cur.cwd, step);
+        if (at) await this.workingAt(proj, cur, trees, at, Date.now());
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.following.get(k) === next) this.following.delete(k);
+      });
+    this.following.set(k, next);
+  }
+
+  /** Notes the checkout an agent tab works in. */
+  private async workingAt(proj: string, t: TabMeta, trees: Worktree[], at: string, when: number): Promise<void> {
+    const k = key(proj, t.id);
+    // Back in the folder the tab was opened in: it is in no other checkout any more.
+    const tree = checkoutOf(trees, t.cwd) === at ? undefined : at;
+    const moved = checkoutOf(trees, t.tree ?? t.cwd) !== at;
+    const had = t.places?.find((x) => x.path === at);
+    // (When it was last there is kept to the minute: it is not worth writing at every step.)
+    if (!moved && had && when - had.at < 60_000) return;
+    const places = [{ path: at, at: when }, ...(t.places ?? []).filter((x) => x.path !== at)].slice(0, 8);
+    await this.saveTab({ ...t, places, ...(moved ? { tree } : {}) });
+    if (moved && this.turnBase.has(k)) {
+      // What the turn changes is seen in the checkout it goes on in, from here.
+      this.turnBase.set(k, gitSnapshot(at).catch(() => undefined));
     }
+    this.announce();
+  }
+
+  /** Agent tabs from before this was kept, and ones that were idle since: what they did last says where they work. */
+  private async lookBack(proj: string, trees: Worktree[]): Promise<void> {
+    let changed = false;
+    for (const { id } of this.store.listTabs(proj)) {
+      const t = this.tabCache.get(key(proj, id)) ?? this.store.getTab(proj, id);
+      if (t?.type !== 'claude') continue;
+      if (t.tree && !existsSync(t.tree)) {
+        // Its worktree was removed by someone else.
+        await this.saveTab({ ...t, tree: undefined });
+        changed = true;
+      }
+      if (t.places || trees.length < 2) continue;
+      const trail = new Trail();
+      const places = new Map<string, number>();
+      let last: string | undefined;
+      for (const e of this.store.listEvents(proj, id, Infinity, 600).sort((a, b) => a.seq - b.seq)) {
+        const step = e.k === 'tool' && !e.parent ? stepOf(e.name, e.input, t.cwd) : undefined;
+        const at = step && stepAlong(trail, trees, t.cwd, step);
+        if (!at) continue;
+        last = at;
+        places.set(at, e.ts);
+      }
+      this.trails.set(key(proj, id), trail);
+      const cur = this.tabCache.get(key(proj, id)) ?? t;
+      await this.saveTab({
+        ...cur,
+        places: [...places].map(([path, at]) => ({ path, at })).sort((a, b) => b.at - a.at).slice(0, 8),
+        ...(last ? { tree: checkoutOf(trees, cur.cwd) === last ? undefined : last } : {}),
+      });
+      changed = true;
+    }
+    if (changed) this.announce();
+  }
+
+  /** All the work in the project's repository: every checkout with its state and the agents in it, and the other branches. */
+  async gitOverview(proj: string, id: number): Promise<ServerMsg> {
+    try {
+      const all = await gitOverview(this.project(proj).root);
+      const agents = this.store.listTabs(proj).map((t) => this.tabCache.get(key(proj, t.id)) ?? t).filter((t) => t.type === 'claude');
+      const checkouts = all.checkouts.map((w) => ({
+        ...w,
+        users: agents
+          .map((t) => ({ tab: t.id, at: t.places?.find((x) => x.path === w.path)?.at, now: checkoutOf(all.checkouts, t.tree ?? t.cwd) === w.path }))
+          .filter((u) => u.now || u.at)
+          .sort((a, b) => Number(b.now) - Number(a.now) || (b.at ?? 0) - (a.at ?? 0)),
+      }));
+      return { type: 'gitOverview', id, ok: true, ...all, checkouts };
+    } catch (err) {
+      return { type: 'gitOverview', id, ok: false, checkouts: [], branches: [], error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  async gitBranchWork(proj: string, id: number, branch: string): Promise<ServerMsg> {
+    try {
+      return { type: 'gitBranchWork', id, ok: true, ...(await gitBranchWork(this.project(proj).root, branch)) };
+    } catch (err) {
+      return { type: 'gitBranchWork', id, ok: false, from: '', to: '', files: [], commits: [], error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  /** Turns a Changes tab to another checkout of the project's repository. */
+  async changesDir(proj: string, tab: string, path: string): Promise<void> {
+    const t = this.tab(proj, tab);
+    if (t.type !== 'changes') throw new Error('not a Changes tab');
+    const root = this.project(proj).root;
+    const w = (await listWorktrees(root)).find((x) => x.path === resolve(path));
+    if (!w || w.missing) throw new Error('That folder is not a checkout of this repository.');
+    // (The project may be a folder inside its repository: that is what its own checkout is shown as.)
+    const cwd = w.main && checkoutOf([w], root) ? root : w.path;
+    if (t.cwd === cwd) return;
+    await this.saveTab({ ...t, cwd });
+    this.announce();
   }
 
   /** Makes an item of what the user asked for in a tab that has none being done, and gives it to that tab. */
@@ -1755,6 +1944,8 @@ export class Manager {
     const doing = (async () => {
       try {
         const root = this.project(proj).root;
+        // (The item is said to be done on the branch the agent is on.)
+        await this.following.get(k);
         const t = this.tab(proj, tab);
         if ((await listWork(root)).some((w) => w.tab === tab && w.status === 'doing')) return;
         const line = asked.split('\n').find((l) => l.trim())?.replace(/\s+/g, ' ').trim() ?? '';
@@ -2804,6 +2995,7 @@ export class Manager {
         this.agentUsed.set(k, Date.now());
         if (this.asideEvent(k, body)) return;
         if (body.k === 'tool') {
+          if (!body.parent) this.follow(proj, tab, body.name, body.input);
           const wrote = this.watchOf(k).tool(body.name, body.input);
           if (wrote) this.wroteFirst(proj, tab, wrote);
           // Long at something without changing a file (looking for a bug, say) is work too: it gets its item.
@@ -2899,7 +3091,8 @@ export class Manager {
       worktree: (path) => {
         const cur = this.tabCache.get(k) ?? this.store.getTab(proj, tab);
         if (path !== null && cur && cur.tree !== path) {
-          void this.saveTab({ ...cur, tree: path });
+          this.trails.delete(k);
+          void this.saveTab({ ...cur, tree: path, ...(path ? { places: [{ path, at: Date.now() }, ...(cur.places ?? []).filter((x) => x.path !== path)].slice(0, 8) } : {}) });
           this.announce();
         }
         this.worktreesChanged(proj);

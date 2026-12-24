@@ -68,6 +68,15 @@ export function useWant<T>(key: string, take: (w: T) => void): void {
   }, [w]);
 }
 
+/** Issues tabs, by proj#tab, in which a comment or a new issue is being written. */
+export const writingIssue = new Set<string>();
+export function useWriting(key: string, typed: boolean): void {
+  useEffect(() => {
+    if (typed) writingIssue.add(key);
+    return () => void writingIssue.delete(key);
+  }, [key, typed]);
+}
+
 export const hub = {
   /** Opens a tab in the project on screen. */
   newTab: (_kind: TabType, _cwd?: string, _options?: NewTabOptions): void => undefined,

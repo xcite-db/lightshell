@@ -7,19 +7,20 @@ import { execFileSync, fork, type ChildProcess } from 'node:child_process';
 import { get as httpsGet } from 'node:https';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join, relative } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { mergeProgress } from '../src/work.js';
 import { WebSocket } from 'ws';
 import { findBrowser, profileFor, snapOf } from '../src/browser.js';
 import { gitSnapshot } from '../src/git.js';
+import { commandDirs, stepOf, Trail } from '../src/where.js';
 import { parseStty } from '../src/tty.js';
 import { commitPrompt, turnsOf, withIssue } from '../src/suggest.js';
 import { Lan, normalMac, parseProcArp, parseProcRoutes, subnetOf, type Found } from '../src/lan.js';
 import { isLoopback, isNearby, parseTrusted } from '../src/net.js';
 import type { Store } from '../src/store.js';
 import { selfSigned } from '../src/selfsign.js';
-import type { ClientMsg, CommandRec, ProjectView, ServerMsg } from '../src/protocol.js';
+import type { ClientMsg, CommandRec, ArchivedProject, ProjectView, ServerMsg } from '../src/protocol.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const dataDir = mkdtempSync(join(tmpdir(), 'lightshell-test-'));
@@ -95,6 +96,7 @@ function stopServer(s: Server): Promise<void> {
 
 class Client {
   projects: ProjectView[] = [];
+  archived: ArchivedProject[] = [];
   ws!: WebSocket;
   private waiters: { test: (m: ServerMsg) => boolean; resolve: (m: ServerMsg) => void }[] = [];
   /** Live output keyed by sequence number, for the tab named in watch. */
@@ -109,7 +111,7 @@ class Client {
     });
     this.ws.on('message', (raw) => {
       const m = JSON.parse(raw.toString()) as ServerMsg;
-      if (m.type === 'projects') this.projects = m.projects;
+      if (m.type === 'projects') [this.projects, this.archived] = [m.projects, m.archived];
       if (m.type === 'output' && m.tab === this.watch) this.output.set(m.seq, (this.output.get(m.seq) ?? '') + m.data);
       if (m.type === 'error') console.log(`     server error: ${m.message}`);
       this.waiters = this.waiters.filter((w) => {
@@ -205,6 +207,17 @@ async function main(): Promise<void> {
   process.env.LIGHTSHELL_AGENTS = join(here, 'echo-agent.ts');
   // Codex is played by a script that prints what the real one prints.
   if (process.platform !== 'win32') process.env.LIGHTSHELL_CODEX = join(here, 'fake-codex.mjs');
+  // Where an agent works, told from its commands.
+  {
+    const at = resolve(tmpdir(), 'r');
+    const dirs = (command: string) => commandDirs(command, at).map((x) => `${relative(at, x.dir).split('\\').join('/')}${x.sure ? '!' : ''}`).join();
+    const full = resolve(tmpdir(), 'other');
+    check('the folders a command goes to are read from it', dirs(`cd "${full}" && make; git -C sub log`) === '../other!,../other/sub!' && dirs('cd a; (cd b && ls)') === 'a,a/b', [dirs(`cd "${full}" && make; git -C sub log`), dirs('cd a; (cd b && ls)')]);
+    check('but not from text it writes, or names only the shell knows', dirs("cat > x <<'E'\ncd /nope\nE\necho cd /no; cd $X; cd -") === '', dirs("cat > x <<'E'\ncd /nope\nE\necho cd /no; cd $X; cd -"));
+    const trail = new Trail();
+    check('a look at another checkout is not moving there; several steps or a written file are', !trail.step('a', false) && !trail.step('a', false) && trail.step('a', false) === 'a' && !trail.step('b', false) && trail.step('b', true) === 'b' && stepOf('Read', { file_path: full }, at) === undefined);
+  }
+
   let server = await startServer();
   let c = new Client();
 
@@ -871,6 +884,32 @@ async function main(): Promise<void> {
       wst = c.wait<Extract<ServerMsg, { type: 'gitStatus' }>>((m) => m.type === 'gitStatus' && m.tab === gtab);
       c.send({ type: 'gitStatus', proj: repo, tab: gtab });
       check('the main checkout does not list the worktree as a new file', !(await wst).files.some((f) => f.path.startsWith('.claude')));
+      // All the work in the repository at once, wherever it is.
+      const said = { stdio: 'ignore' as const, cwd: side.path };
+      execFileSync('git', ['branch', 'side/idle'], said);
+      execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@example.com', 'commit', '-qam', 'Work on the side'], said);
+      writeFileSync(join(side.path, 'b.txt'), 'changed once more');
+      type Over = Extract<ServerMsg, { type: 'gitOverview' }>;
+      const over = c.wait<Over>((m) => m.type === 'gitOverview' && m.id === 7001);
+      c.send({ type: 'gitOverview', proj: repo, id: 7001 });
+      const all = await over;
+      const there = all.checkouts.find((w) => w.branch === 'side/work');
+      check('the overview shows what is uncommitted and unmerged in every checkout', all.ok && all.checkouts.length === 2 && all.checkouts[0].main && there?.files === 1 && there.own === 1 && !there.merged, all);
+      check('and the branches that are not checked out', all.branches.some((b) => b.name === 'side/idle' && b.merged) && !all.branches.some((b) => b.name === 'side/work'), all.branches);
+      const added = c.wait<Extract<ServerMsg, { type: 'gitBranchWork' }>>((m) => m.type === 'gitBranchWork' && m.id === 7002);
+      c.send({ type: 'gitBranchWork', proj: repo, id: 7002, branch: 'side/work' });
+      const bw = await added;
+      check('what a branch adds to the default branch can be read', bw.ok && bw.commits.map((x) => x.subject).join() === 'Work on the side' && bw.files.map((f) => f.path).join() === 'b.txt', bw);
+      const turned = (cwd: string) => c.wait((m) => m.type === 'projects' && m.projects.at(-1)!.tabs.find((t) => t.id === wtab.id)?.cwd === cwd, 5000).then(() => true, () => false);
+      let turn = turned(c.projects.at(-1)!.root);
+      c.send({ type: 'changesDir', proj: repo, tab: wtab.id, path: all.checkouts[0].path });
+      const toMain = await turn;
+      turn = turned(side.path);
+      c.send({ type: 'changesDir', proj: repo, tab: wtab.id, path: side.path });
+      check('a Changes tab can be turned to another checkout and back', toMain && (await turn), c.projects.at(-1)!.tabs);
+      execFileSync('git', ['branch', '-D', 'side/idle'], said);
+      // (The commit goes, its changes stay: what follows is about a worktree with uncommitted changes.)
+      execFileSync('git', ['reset', '-q', 'HEAD~1'], said);
       trees = treesAnswer(true);
       c.send({ type: 'worktreeRemove', proj: repo, path: side.path });
       tl = await trees;
@@ -1081,6 +1120,9 @@ async function main(): Promise<void> {
       c.send({ type: 'createTab', proj: repo, kind: 'changes', cwd: where });
       const tabsNow = await c.wait<Extract<ServerMsg, { type: 'projects' }>>((m) => m.type === 'projects' && !!m.projects.find((p) => p.id === repo)?.tabs.some((t) => t.cwd === where));
       const wtab = tabsNow.projects.find((p) => p.id === repo)!.tabs.find((t) => t.cwd === where)!.id;
+      c.send({ type: 'createTab', proj: repo, kind: 'files', cwd: where });
+      const more = await c.wait<Extract<ServerMsg, { type: 'projects' }>>((m) => m.type === 'projects' && !!m.projects.find((p) => p.id === repo)?.tabs.some((t) => t.cwd === where && t.type === 'files'));
+      const stab = more.projects.find((p) => p.id === repo)!.tabs.find((t) => t.cwd === where && t.type === 'files')!.id;
       const inTree = async (ask: Extract<ClientMsg, { type: 'gitOp' }>['ask']) => {
         const id = ++asks;
         const done = c.wait<Extract<ServerMsg, { type: 'gitDone' }>>((m) => m.type === 'gitDone' && m.id === id, 30_000);
@@ -1095,11 +1137,13 @@ async function main(): Promise<void> {
       await inTree({ op: 'commit', message: 'the work' });
       fin = await inTree({ op: 'finish' });
       check('nor one whose commits are nowhere else, unasked', !fin.ok && fin.unmerged === true && existsSync(where), fin);
-      const closed = c.wait<Extract<ServerMsg, { type: 'projects' }>>((m) => m.type === 'projects' && !m.projects.find((p) => p.id === repo)?.tabs.some((t) => t.id === wtab));
+      const closed = c.wait<Extract<ServerMsg, { type: 'projects' }>>((m) => m.type === 'projects' && !m.projects.find((p) => p.id === repo)?.tabs.some((t) => t.id === stab));
       fin = await inTree({ op: 'finish', force: true });
       await closed;
       const left = execFileSync('git', ['branch', '--list', 'issue-3-done'], { cwd: filesDir }).toString();
       check('finishing removes the worktree, its tabs and its branch', fin.ok && !existsSync(where) && left.trim() === '', [fin, left]);
+      const kept = c.projects.find((p) => p.id === repo)!;
+      check('and turns its Changes tab to the main checkout', kept.tabs.find((t) => t.id === wtab)?.cwd === kept.root, kept.tabs);
     }
 
     // ---- New projects: a new folder, on GitHub, and a clone ----
@@ -1844,6 +1888,19 @@ async function main(): Promise<void> {
       check('a tab whose agent writes in another worktree is shown as working there', !!aside && real(treeNow() ?? '') === real(aside), [aside, treeNow()]);
       await went(`write ${join(dir, 'back.txt')}`, () => !treeNow());
       check('and as back in its own folder when it writes there again', treeNow() === undefined, treeNow());
+      // One that only runs commands there is seen as well, once it is clear that it works there.
+      const inAside = `calls cd "${aside}" && git status`;
+      await went(inAside, () => true);
+      await new Promise((r) => setTimeout(r, 500));
+      check('a single command in another worktree does not move the tab', treeNow() === undefined, treeNow());
+      await went(inAside, () => true);
+      await went(inAside, () => !!treeNow());
+      check('a tab whose agent runs its commands in another worktree is shown as working there', real(treeNow() ?? '') === real(aside), treeNow());
+      const users = c.wait<Extract<ServerMsg, { type: 'gitOverview' }>>((m) => m.type === 'gitOverview' && m.id === 7003);
+      c.send({ type: 'gitOverview', proj, id: 7003 });
+      const who = (await users).checkouts;
+      check('the overview says who works in a worktree, and who did before', who.find((w) => w.branch === 'aside')?.users.some((u) => u.tab === tab && u.now) === true && who.find((w) => w.main)?.users.some((u) => u.tab === tab && !u.now && !!u.at) === true, who);
+      await went(`write ${join(dir, 'back.txt')}`, () => !treeNow());
       // (Not by `git worktree remove`, which on Windows gives up at once when a program still stands in the folder.)
       clear(aside);
       selfGit(dir, 'worktree', 'prune');
@@ -2141,6 +2198,77 @@ async function main(): Promise<void> {
     check('and a message that was waiting is sent after it', later > went && at((e) => e.k === 'text' && e.text.endsWith(': later')) > later, said);
     c.send({ type: 'deleteProject', proj: lp });
     await c.wait((m) => m.type === 'projects' && !m.projects.some((p) => p.id === lp));
+  }
+
+  // ---- Archived projects: put away with all their tabs, and brought back as they were ----
+  {
+    type Err = Extract<ServerMsg, { type: 'error' }>;
+    type Hist = Extract<ServerMsg, { type: 'history' }>;
+    const root = join(dataDir, 'shelf');
+    mkdirSync(join(root, 'sub'), { recursive: true });
+    c.send({ type: 'createProject', name: 'shelf', root });
+    await c.wait((m) => m.type === 'projects' && m.projects.some((p) => p.name === 'shelf'));
+    const mine = () => c.projects.find((p) => p.name === 'shelf');
+    const ap = mine()!.id;
+    c.send({ type: 'createTab', proj: ap, title: 'kept shell' });
+    c.send({ type: 'createTab', proj: ap, kind: 'claude', agent: 'echo' });
+    await c.wait((m) => m.type === 'projects' && m.projects.find((p) => p.id === ap)?.tabs.length === 3);
+    const sh = mine()!.tabs.find((t) => t.type === 'shell')!.id;
+    const ai = mine()!.tabs.find((t) => t.type === 'claude')!.id;
+    await c.run(ap, sh, 'cd sub');
+    await c.run(ap, sh, 'echo remember-me');
+
+    const working = c.wait((m) => m.type === 'projects' && !!m.projects.find((p) => p.id === ap)?.tabs.some((t) => t.id === ai && t.busy));
+    c.send({ type: 'claudeSend', proj: ap, tab: ai, text: 'slow thing' });
+    await working;
+    let err = c.wait<Err>((m) => m.type === 'error');
+    c.send({ type: 'archiveProject', proj: ap, on: true });
+    check('a project is not archived while an agent in it works', /is working/.test((await err).message) && !!mine());
+    const calm = c.wait((m) => m.type === 'projects' && !!m.projects.find((p) => p.id === ap)?.tabs.every((t) => !t.busy));
+    c.send({ type: 'claudeInterrupt', proj: ap, tab: ai });
+    await calm;
+
+    const plain = () => mine()!.tabs.map(({ id, title, cwd, nextSeq, sessionId }) => ({ id, title, cwd, nextSeq, sessionId }));
+    const started = c.wait((m) => m.type === 'cmdStart' && m.tab === sh);
+    c.send({ type: 'run', proj: ap, tab: sh, text: 'sleep 300' });
+    await started;
+    await c.wait((m) => m.type === 'projects');
+    const was = plain();
+    c.send({ type: 'archiveProject', proj: ap, on: true });
+    await c.wait((m) => m.type === 'projects' && m.archived.some((p) => p.id === ap));
+    check('an archived project is in the list of those only', !mine() && c.archived[0]?.name === 'shelf' && c.archived[0].tabs === 3 && c.archived[0].root === root, c.archived);
+    err = c.wait<Err>((m) => m.type === 'error');
+    c.send({ type: 'openTab', proj: ap, tab: sh });
+    check('and nothing of it is started', /is archived/.test((await err).message));
+
+    // It stays away through a restart of the server.
+    c.close();
+    await stopServer(server);
+    server = await startServer();
+    c = new Client();
+    await c.connect(server.token);
+    check('it is still archived after a restart', !mine() && c.archived.some((p) => p.id === ap), c.archived);
+    c.send({ type: 'archiveProject', proj: ap, on: false });
+    await c.wait((m) => m.type === 'projects' && m.projects.some((p) => p.id === ap));
+    check('a restored project has its tabs as they were', !c.archived.length && JSON.stringify(plain()) === JSON.stringify(was) && mine()!.tabs.every((t) => !t.busy), [was, plain()]);
+    const hist = c.wait<Hist>((m) => m.type === 'history' && m.tab === sh);
+    c.send({ type: 'openTab', proj: ap, tab: sh });
+    const cmds = (await hist).commands;
+    check('with their history, and what ran marked as cut off', cmds.some((x) => /remember-me/.test(clean(x.output))) && cmds.at(-1)?.text === 'sleep 300' && cmds.at(-1)?.interrupted === true && cmds.at(-1)?.end !== undefined, cmds.at(-1));
+    if (!isPowerShell) {
+      const at = await c.run(ap, sh, 'pwd');
+      check('and a shell starts again in its folder', at.out.endsWith('/shelf/sub'), at.out);
+    }
+    const said = c.wait<Extract<ServerMsg, { type: 'claudeEvent' }>>((m) => m.type === 'claudeEvent' && m.tab === ai && m.event.k === 'text');
+    c.send({ type: 'claudeSend', proj: ap, tab: ai, text: 'hello' });
+    const e = (await said).event;
+    check('and an agent carries its conversation on', e.k === 'text' && e.text.startsWith('again'), e);
+    await c.wait((m) => m.type === 'projects' && !!m.projects.find((p) => p.id === ap)?.tabs.every((t) => !t.busy));
+    c.send({ type: 'archiveProject', proj: ap, on: true });
+    await c.wait((m) => m.type === 'projects' && m.archived.length === 1);
+    c.send({ type: 'deleteProject', proj: ap });
+    await c.wait((m) => m.type === 'projects' && !m.archived.length);
+    check('an archived project can be deleted', !mine());
   }
 
   // ---- Display tabs: a screen for windows, on a Linux server that has Xvfb ----

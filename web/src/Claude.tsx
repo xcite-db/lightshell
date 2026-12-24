@@ -709,6 +709,8 @@ const drafts = new Map<string, string>();
 /** Puts text in a Claude tab's message box before the tab is shown. `key` is proj#tab. */
 export const setClaudeDraft = (key: string, text: string): void => void drafts.set(key, text);
 const draftImages = new Map<string, Attachment[]>();
+/** Whether something is written in a tab's message box that was not sent. */
+export const hasClaudeDraft = (key: string): boolean => !!drafts.get(key)?.trim() || !!draftImages.get(key)?.length;
 /** Adds to what is in a Claude tab's message box, with pictures to attach. The tab must not be on screen. */
 export function addClaudeDraft(key: string, text: string, images?: ImageData[]): void {
   const had = drafts.get(key)?.trimEnd();

@@ -5,7 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import type { GhPull, GhPullDetail, ProjectView, TabType } from '../../server/src/protocol.ts';
 import { ago, DiffView, Out } from './Changes.tsx';
 import { Label } from './Issues.tsx';
-import { hub, mayDisturb, type IssuesWant, type NewTabOptions } from './hub.ts';
+import { hub, mayDisturb, type IssuesWant, type NewTabOptions, useWriting } from './hub.ts';
 import { Markdown } from './markdown.tsx';
 import { Splitter, useStoredWidth } from './Splitter.tsx';
 import { conn, useConn } from './conn.ts';
@@ -50,6 +50,7 @@ export function PullsView({
   const [said, setSaid] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [comment, setComment] = useState('');
+  useWriting(`${proj}#${tab.id}`, !!comment.trim());
   const [how, setHow] = useState<keyof typeof HOW>('merge');
   const [diff, setDiff] = useState<{ text: string; clipped: boolean } | 'loading' | null>(null);
   const [width, setWidth] = useStoredWidth('lightshell.issuesWidth', 340);

@@ -8,7 +8,7 @@ import { copyFile, mkdir, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
-import type { GitBranch, GitCommit, GitFile, RepoStatus, Worktree } from './protocol.js';
+import type { BranchWork, CheckoutState, GitBranch, GitCommit, GitFile, LooseBranch, RepoStatus, Worktree } from './protocol.js';
 
 export interface GitSummary extends RepoStatus {
   root: string;
@@ -126,18 +126,8 @@ async function defaultBranch(root: string, remote: string | undefined, current: 
   return current || undefined;
 }
 
-export async function gitSummary(cwd: string): Promise<GitSummary> {
-  let root: string;
-  let gitDir: string;
-  let common: string;
-  try {
-    const where = (await git(cwd, ['rev-parse', '--show-toplevel', '--absolute-git-dir', '--git-common-dir'])).split(/\r?\n/);
-    root = where[0];
-    gitDir = where[1];
-    common = resolve(cwd, where[2]);
-  } catch (err) {
-    throw notARepo(err);
-  }
+/** What `git status` says: the branch, how it stands to the one it follows, and the changed files. */
+async function readStatus(root: string): Promise<{ branch: string; ahead: number; behind: number; upstream?: string; gone: boolean; unborn: boolean; files: GitFile[] }> {
   const out = await git(root, ['status', '--porcelain=v1', '-z', '--branch', '--untracked-files=all']);
   const parts = out.split('\0');
   let branch = '';
@@ -177,6 +167,22 @@ export async function gitSummary(cwd: string): Promise<GitSummary> {
     else if (x === 'D' || y === 'D') file.status = 'D';
     files.push(file);
   }
+  return { branch, ahead, behind, upstream, gone, unborn, files };
+}
+
+export async function gitSummary(cwd: string): Promise<GitSummary> {
+  let root: string;
+  let gitDir: string;
+  let common: string;
+  try {
+    const where = (await git(cwd, ['rev-parse', '--show-toplevel', '--absolute-git-dir', '--git-common-dir'])).split(/\r?\n/);
+    root = where[0];
+    gitDir = where[1];
+    common = resolve(cwd, where[2]);
+  } catch (err) {
+    throw notARepo(err);
+  }
+  const { branch, ahead, behind, upstream, gone, unborn, files } = await readStatus(root);
   const sum: GitSummary = { root, common, branch, ahead, behind, files };
   if (upstream) sum.upstream = upstream;
   if (gone) sum.gone = true;
@@ -310,6 +316,78 @@ export async function gitBranches(cwd: string): Promise<GitBranch[]> {
     for (const b of local) if (b.name !== main && done.has(b.name)) b.merged = true;
   }
   return [...local, ...far.filter((b) => !have.has(b.name))];
+}
+
+/** How far two commits went apart: kept, as two commits always give the same answer. */
+const apart = new Map<string, Promise<[number, number]>>();
+
+/** Every checkout and every local branch, with the work in each that is not committed or not in the default branch. */
+export async function gitOverview(cwd: string): Promise<{ defaultBranch?: string; checkouts: Omit<CheckoutState, 'users'>[]; branches: LooseBranch[] }> {
+  const trees = await listWorktrees(cwd);
+  const root = trees[0].path;
+  const fmt = ['%(refname)', '%(objectname)', '%(committerdate:unix)', '%(subject)'].join('%00');
+  const [states, refs, remote] = await Promise.all([
+    Promise.all(trees.map((w) => (w.missing ? undefined : readStatus(w.path).catch(() => undefined)))),
+    git(root, ['for-each-ref', '--sort=-committerdate', `--format=${fmt}`, 'refs/heads']),
+    remoteOf(root),
+  ]);
+  const main = await defaultBranch(root, remote, trees[0].branch ?? '');
+  const heads = refs
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => {
+      const [ref, sha, date, subject] = line.split('\0');
+      return { name: ref.slice(11), sha, date: Number(date) * 1000 || undefined, subject: subject || undefined };
+    });
+  const base = heads.find((b) => b.name === main)?.sha;
+  const work = async (b: (typeof heads)[number] | undefined): Promise<BranchWork> => {
+    if (!b) return {};
+    const said: BranchWork = { date: b.date, subject: b.subject };
+    if (!base || b.name === main) return said;
+    const k = `${base} ${b.sha}`;
+    let count = apart.get(k);
+    if (!count) {
+      count = git(root, ['rev-list', '--left-right', '--count', `${base}...${b.sha}`]).then((o) => o.trim().split(/\s+/).map(Number) as [number, number]);
+      count.catch(() => apart.delete(k));
+      if (apart.size > 2000) apart.clear();
+      apart.set(k, count);
+    }
+    const [lacks, own] = await count.catch(() => [0, 0]);
+    return { ...said, own: own || undefined, lacks: lacks || undefined, merged: !own || undefined };
+  };
+  const checkouts = await Promise.all(
+    trees.map(async (w, i) => {
+      const st = states[i];
+      const merging = !!st && existsSync(join(w.main ? join(w.path, '.git') : (await git(w.path, ['rev-parse', '--absolute-git-dir']).catch(() => '')).trim(), 'MERGE_HEAD'));
+      return { ...w, ...(await work(heads.find((b) => b.name === w.branch))), files: st?.files.length ?? 0, ahead: st?.ahead || undefined, behind: st?.behind || undefined, merging: merging || undefined };
+    }),
+  );
+  // One by one would be slow with many branches, all at once heavy: what is old and long is left out.
+  const out = new Set(trees.map((w) => w.branch));
+  const branches: LooseBranch[] = [];
+  const loose = heads.filter((b) => !out.has(b.name)).slice(0, 60);
+  for (let i = 0; i < loose.length; i += 8) branches.push(...(await Promise.all(loose.slice(i, i + 8).map(async (b) => ({ name: b.name, ...(await work(b)) })))));
+  return { defaultBranch: main, checkouts, branches };
+}
+
+/** What a branch adds to the default branch, since the two went apart. */
+export async function gitBranchWork(cwd: string, branch: string): Promise<{ from: string; to: string; files: GitFile[]; commits: GitCommit[] }> {
+  const root = (await listWorktrees(cwd))[0].path;
+  const to = (await git(root, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`], [0, 1])).trim();
+  if (!to) throw new Error(`There is no branch ${branch}.`);
+  const remote = await remoteOf(root);
+  const main = await defaultBranch(root, remote, '');
+  if (!main) throw new Error('This repository has no default branch to compare with.');
+  const ref = (await hasRef(root, `refs/heads/${main}`)) ? `refs/heads/${main}` : `refs/remotes/${remote}/${main}`;
+  const from = (await git(root, ['merge-base', ref, to], [0, 1])).trim();
+  if (!from) throw new Error(`${branch} has no commit in common with ${main}.`);
+  const fmt = ['%H', '%h', '%an', '%at', '%s'].join('%x00');
+  const out = await git(root, ['log', `--format=${fmt}`, '-n', '200', `${ref}..${to}`]);
+  const commits = out.split('\n').filter(Boolean).map((line): GitCommit => {
+    const [hash, short, author, at, subject] = line.split('\0');
+    return { hash, short, author, date: Number(at) * 1000, subject: subject ?? '' };
+  });
+  return { from, to, files: await gitRange(root, from, to), commits };
 }
 
 export async function gitSwitch(cwd: string, name: string, remote?: string): Promise<GitResult> {

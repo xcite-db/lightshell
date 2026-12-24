@@ -144,6 +144,8 @@ interface Draft {
   changed: boolean;
 }
 const editing = new Map<string, Draft>();
+/** Whether a file has edits in the editor that were not saved. */
+export const hasEdits = (path: string | undefined): boolean => !!path && !!editing.get(path)?.changed;
 /** Larger files are not opened in the editor. */
 const EDIT_MAX_BYTES = 2 * 1024 * 1024;
 
