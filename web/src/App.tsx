@@ -1694,6 +1694,19 @@ export function App() {
       <button className="ghost new-tab" title="Go to a tab, file, branch or issue (Ctrl+K)" aria-label="Go to a tab, file, branch or issue" onClick={() => setPalette(true)}>
         ⌕
       </button>
+      {(() => {
+        // The tab on screen works in another checkout than the project's folder: said beside the folder's own state, so the two are not taken for one.
+        const at = tab && tab.type !== 'work' && tab.type !== 'issues' ? treeOf(tab.tree ?? tab.cwd, trees, windows) : undefined;
+        const main = c.repo.get(project.id);
+        if (!at) return null;
+        return (
+          <span className="git-chip elsewhere" title={`This tab works in the worktree ${at.path}, on ${at.branch ? `the branch ${at.branch}` : `commit ${at.head ?? ''}`}.\nThe project's folder is another checkout${main?.branch ? `, on ${main.branch}` : ''}: switching branches there does not change what this tab works on.`}>
+            <span className="muted">this tab:</span>
+            <span className="branch">⑂ {at.branch || at.head}</span>
+            <span className="muted">in {at.path.split(/[\\/]/).pop()}</span>
+          </span>
+        );
+      })()}
       <GitChip key={`chip-${project.id}`} proj={project.id} onOpen={() => openChanges()} />
       <Worktrees key={project.id} project={project} windows={windows} short={(p) => shortPath(p, home)} onNewTab={newTab} />
     </>
@@ -1837,7 +1850,7 @@ export function App() {
               <div className="tabs-open" role="tablist">
               {groups.map((g) => (
                 <div key={g.tree?.path ?? ''} className={`tab-group${g.tree ? ' tree' : ''}`} role="presentation">
-                {g.tree && groups.length > 1 && (
+                {g.tree && (
                   <span className="tab-group-name" title={`Tabs in the worktree ${g.tree.path}`}>
                     ⑂ {treeName(g.tree)}
                   </span>

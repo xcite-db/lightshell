@@ -1249,6 +1249,7 @@ export class Manager {
     const base = this.turnBase.get(k);
     this.turnBase.delete(k);
     if (!base || e.k !== 'result') return;
+    const since = this.watches.get(k)?.view()?.since;
     void base
       .then(async (was) => {
         const t = this.tabCache.get(k) ?? this.store.getTab(proj, tab);
@@ -1256,7 +1257,9 @@ export class Manager {
         const now = await gitSnapshot(t.tree ?? t.cwd);
         // Claude moved to another checkout meanwhile: the two cannot be compared.
         if (!now || now.root !== was.root || now.tree === was.tree) return;
-        const files = (await gitRange(was.root, was.tree, now.tree)).length;
+        const range = await gitRange(was.root, was.tree, now.tree);
+        this.sawChanged(proj, tab, since, was.root, range, true);
+        const files = range.length;
         if (!files) return;
         const next: ClaudeEvent = { ...e, changed: { root: was.root, from: was.tree, to: now.tree, files } };
         this.store.putEvent(proj, tab, next);
@@ -1679,8 +1682,39 @@ export class Manager {
     const path = resolve(t?.tree ?? t?.cwd ?? root, file);
     const inside = (dir: string | undefined) => !!dir && (path === dir || path.startsWith(dir + sep));
     // The queue's own files, and files outside the project (a plan being drafted), are not the project's work.
-    if (!t || path.includes(`${sep}.lightshell${sep}`) || !(inside(root) || inside(t.tree) || inside(t.cwd))) return void this.watches.get(k)?.notWork();
-    void this.itemFromAsked(proj, tab);
+    if (!t || path.includes(`${sep}.lightshell${sep}`)) return void this.watches.get(k)?.notWork();
+    const known = inside(root) || inside(t.tree) || inside(t.cwd);
+    if (known) void this.itemFromAsked(proj, tab);
+    // Where the file is says which checkout the agent works in, whatever folder its tab was opened in:
+    // one that went to another worktree by itself (a cd, a full path) is shown as being there.
+    void this.seenIn(proj, tab, path).then((there) => {
+      if (known) return;
+      if (there) void this.itemFromAsked(proj, tab);
+      else this.watches.get(k)?.notWork();
+    });
+  }
+
+  /** Notes the checkout an agent tab was seen writing in. True when the file is in a checkout of the project's repository. */
+  private async seenIn(proj: string, tab: string, path: string): Promise<boolean> {
+    try {
+      const trees = await listWorktrees(this.project(proj).root);
+      const of = (p: string | undefined) => (p ? trees.filter((w) => gitRel(w.path, p) !== undefined || canon(w.path) === canon(p)).sort((a, b) => b.path.length - a.path.length)[0] : undefined);
+      const at = of(path);
+      if (!at) return false;
+      const cur = this.tabCache.get(key(proj, tab)) ?? this.tab(proj, tab);
+      const was = of(cur.tree ?? cur.cwd);
+      if (was?.path === at.path) return true;
+      // Back in the folder the tab was opened in: it is in no other checkout any more.
+      const tree = of(cur.cwd)?.path === at.path ? undefined : at.path;
+      if (cur.tree !== tree) {
+        await this.saveTab({ ...cur, tree });
+        this.announce();
+        this.worktreesChanged(proj);
+      }
+      return true;
+    } catch {
+      return false; // not a repository
+    }
   }
 
   /** Makes an item of what the user asked for in a tab that has none being done, and gives it to that tab. */
@@ -1939,6 +1973,53 @@ export class Manager {
     if (!this.watches.get(key(proj, tab))?.changing) return undefined;
     const due = await this.owed(proj, tab);
     return due ? holdAsk(due.item) : undefined;
+  }
+
+  /**
+   * Looks at what git shows changed in a tab's checkout since its turn began. The calls an agent
+   * is seen making say which files it edits, but not which ones its shell commands change, and
+   * some agents change files in no other way. Looked at every so often, and only once the turn
+   * has run a command.
+   */
+  private seeChanged(proj: string, tab: string): void {
+    const k = key(proj, tab);
+    const w = this.watches.get(k);
+    const base = this.turnBase.get(k);
+    const since = w?.view()?.since;
+    if (!w?.shell || !base || this.seeing.has(k) || Date.now() - (this.sawAt.get(k) ?? 0) < 15_000) return;
+    this.seeing.add(k);
+    void base
+      .then(async (was) => {
+        const t = this.tabCache.get(k) ?? this.store.getTab(proj, tab);
+        if (!was || !t) return;
+        const now = await gitSnapshot(t.tree ?? t.cwd);
+        if (!now || now.root !== was.root || now.tree === was.tree) return;
+        this.sawChanged(proj, tab, since, was.root, await gitRange(was.root, was.tree, now.tree), false);
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        this.seeing.delete(k);
+        this.sawAt.set(k, Date.now());
+      });
+  }
+  private seeing = new Set<string>();
+  private sawAt = new Map<string, number>();
+
+  /** Adds the files git shows changed to what is seen of the turn; `over`: the turn has ended. */
+  private sawChanged(proj: string, tab: string, since: number | undefined, root: string, files: { path: string }[], over: boolean): void {
+    const k = key(proj, tab);
+    const w = this.watches.get(k);
+    const t = this.tabCache.get(k) ?? this.store.getTab(proj, tab);
+    const seen = w?.view();
+    if (!w || !t || !seen || since === undefined) return;
+    const dir = t.tree ?? t.cwd;
+    const have = new Set(seen.files.map((f) => canon(resolve(dir, f))));
+    // The queue's own files are bookkeeping, not what the turn was for.
+    const paths = files.map((f) => resolve(root, f.path)).filter((p) => !p.includes(`${sep}.lightshell${sep}`) && !have.has(canon(p)));
+    if (!paths.length) return;
+    const first = w.found(since, paths);
+    if (first && !over) this.wroteFirst(proj, tab, first);
+    this.activityTick(proj);
   }
 
   /**
@@ -2698,6 +2779,7 @@ export class Manager {
           // Long at something without changing a file (looking for a bug, say) is work too: it gets its item.
           else if (this.watches.get(k)?.view()?.tools === LONG_TURN_CALLS) void this.itemFromAsked(proj, tab);
           this.activityTick(proj);
+          this.seeChanged(proj, tab);
           if (tools.has(body.id)) return; // already created from its approval request
           const e = this.addEvent(proj, tab, body);
           if (e) tools.set(body.id, e);
@@ -2708,6 +2790,7 @@ export class Manager {
           this.lastSaid.set(k, body.text);
           this.watchOf(k).say(body.text);
           this.activityTick(proj);
+          this.seeChanged(proj, tab);
         }
         const e = this.addEvent(proj, tab, body);
         if (e && body.k === 'result') {

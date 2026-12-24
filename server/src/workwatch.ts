@@ -83,6 +83,7 @@ export class TurnWatch {
       if (n >= 3 && n >= (c.again?.what === c.last ? 0 : (c.again?.times ?? 0))) c.again = { what: c.last, times: n, failed: this.fails.get(c.last) ?? 0 };
     } else this.lastRun = '';
     if (CHANGES.test(name)) this.changing++;
+    if (RUNS.test(name)) this.shell = true;
     const i = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
     const file = str(i.file_path) || str(i.path) || str(i.notebook_path);
     if (file && WRITES_FILE.test(name)) c.wroteAt = now;
@@ -90,6 +91,22 @@ export class TurnWatch {
     c.files.push(file);
     return this.wrote++ ? undefined : file;
   }
+  /**
+   * Files git shows changed since the turn that began at `since`, which no call was seen writing:
+   * a shell command changes files as well as an edit does. Answers the first, when it is the first
+   * file the turn under way is known to have changed.
+   */
+  found(since: number, files: string[]): string | undefined {
+    const c = this.cur?.since === since ? this.cur : this.last?.since === since ? this.last : undefined;
+    const add = c ? files.filter((f) => !c.files.includes(f)).slice(0, Math.max(0, 50 - c.files.length)) : [];
+    if (!c || !add.length) return undefined;
+    c.files.push(...add);
+    if (c !== this.cur) return undefined;
+    c.wroteAt = Date.now();
+    return this.wrote++ ? undefined : add[0];
+  }
+  /** The turn ran a shell command, which may have changed any file. */
+  shell = false;
   /** Files of the project written in this turn that are not the queue's own. */
   private wrote = 0;
   /** A file that does not count as the turn's work: the next one is the first. */
@@ -136,6 +153,7 @@ export class TurnWatch {
     const n = this.changing;
     this.changing = 0;
     this.wrote = 0;
+    this.shell = false;
     this.runs.clear();
     this.fails.clear();
     this.lastRun = '';

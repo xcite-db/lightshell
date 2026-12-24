@@ -1745,8 +1745,12 @@ async function main(): Promise<void> {
     await over;
     check('the setting is kept in the project', (await work({ q: 'settings', report: false })).settings?.report === false && /"report": false/.test(readFileSync(join(dir, '.lightshell', 'settings.json'), 'utf8')));
     check('and how long to wait', (await work({ q: 'settings', report: true, reportAfter: 30 })).settings?.reportAfter === 30);
-    // (Once the turn before has said what it left.)
+    // (Once the turn before has said what it left, which takes git a while on a slow machine: said later, it would end what is begun here.)
+    const settled = async () => {
+      for (let i = 0; i < 40 && one(await work({ q: 'list' }))?.status === 'doing'; i++) await new Promise((r) => setTimeout(r, 250));
+    };
     await new Promise((r) => setTimeout(r, 800));
+    await settled();
     await work({ q: 'update', item: 1, status: 'doing' });
     over = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === tab && m.event.k === 'result');
     c.send({ type: 'claudeSend', proj, tab, text: 'write made.txt' });
@@ -1754,7 +1758,19 @@ async function main(): Promise<void> {
     await new Promise((r) => setTimeout(r, 1200));
     after = await work({ q: 'list' });
     check('a turn that changed nothing, or a short one with every step recorded as done, is not asked', one(after)?.progress?.steps.map((x) => x.text).join() === 'All of it' && !shown.some((l) => /PROGRESS REPORT|STANDING/.test(l)), [one(after), shown]);
+    // A file changed by a command the agent ran is counted too, though no call said which file.
+    over = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === tab && m.event.k === 'result');
+    c.send({ type: 'claudeSend', proj, tab, text: 'shell bycommand.txt' });
+    await over;
+    for (let i = 0; i < 20 && !one(after)?.activity?.files.some((f) => f.endsWith('bycommand.txt')); i++) {
+      await new Promise((r) => setTimeout(r, 250));
+      after = await work({ q: 'list' });
+    }
+    check('a file changed by a shell command is counted among the files of the turn', one(after)?.activity?.files.filter((f) => f.endsWith('bycommand.txt')).length === 1 && !one(after)?.activity?.files.some((f) => f.includes('.lightshell')), one(after)?.activity);
+    rmSync(join(dir, 'bycommand.txt'), { force: true });
+    await new Promise((r) => setTimeout(r, 800));
     // Work that has begun with nothing recorded of it is asked about without waiting for the clock.
+    await settled();
     await work({ q: 'update', item: 1, progress: null, status: 'doing' });
     over = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === tab && m.event.k === 'result');
     c.send({ type: 'claudeSend', proj, tab, text: 'write made.txt' });
@@ -1792,6 +1808,28 @@ async function main(): Promise<void> {
       const told = await heard;
       await over;
       check('an item sent back is being done again, and its session is told what is wanted', back.item?.status === 'doing' && told.event.k === 'user' && /It should say hello\./.test(told.event.text) && !!back.item.log.some((l) => /sent back: It should say hello/.test(l)), [back, told]);
+      // An agent that goes to work in another checkout by itself is shown as being there.
+      const added = c.wait<Extract<ServerMsg, { type: 'worktrees' }>>((m) => m.type === 'worktrees' && m.proj === proj && !!m.op);
+      c.send({ type: 'worktreeAdd', proj, name: 'aside' });
+      const aside = (await added).op?.added ?? '';
+      const treeNow = () => mine().tabs.find((t) => t.id === tab)?.tree;
+      const went = async (text: string, ok: () => boolean) => {
+        const done = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === tab && m.event.k === 'result');
+        c.send({ type: 'claudeSend', proj, tab, text });
+        await done;
+        for (let i = 0; i < 20 && !ok(); i++) await new Promise((r) => setTimeout(r, 150));
+      };
+      await went(`write ${join(aside, 'elsewhere.txt')}`, () => !!treeNow());
+      check('a tab whose agent writes in another worktree is shown as working there', !!aside && real(treeNow() ?? '') === real(aside), [aside, treeNow()]);
+      await went(`write ${join(dir, 'back.txt')}`, () => !treeNow());
+      check('and as back in its own folder when it writes there again', treeNow() === undefined, treeNow());
+      // (Not by `git worktree remove`, which on Windows gives up at once when a program still stands in the folder.)
+      clear(aside);
+      selfGit(dir, 'worktree', 'prune');
+      rmSync(join(dir, 'back.txt'), { force: true });
+      // (What those two messages asked for became items of their own; they are not what is looked at here.)
+      await new Promise((r) => setTimeout(r, 600));
+      for (const w of (await work({ q: 'list' })).items ?? []) if (!wanted.items?.some((x) => x.id === w.id)) await work({ q: 'remove', item: w.id });
       check('sending back without saying why is refused', !(await work({ q: 'back', item: fresh.id, note: ' ' })).ok);
     }
     check('an agent that is not working cannot be asked how it is going', !(await work({ q: 'ask', tab })).ok);
@@ -1887,7 +1925,8 @@ async function main(): Promise<void> {
     writeFileSync(join(dir, 'later.txt'), 'changed since');
     now = await work({ q: 'list' });
     check('and is said to be old once the checkout changes', now.tests?.[0]?.last?.stale === true, now.tests);
-    await work({ q: 'settings', test: 'echo broken; exit 3' });
+    // (By node: what puts two commands on a line differs between sh and Windows' own shell.)
+    await work({ q: 'settings', test: `node -e "console.log('broken');process.exit(3)"` });
     await work({ q: 'test' });
     now = await until((a) => a.tests?.[0]?.last?.ok === false);
     check('a failing run says so', now.tests?.[0]?.last?.exit === 3 && /broken/.test(now.tests[0].last.tail), now.tests);

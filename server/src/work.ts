@@ -27,8 +27,9 @@ import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promise
 import { join } from 'node:path';
 import type { WorkFilter, WorkItem, WorkPriority, WorkPlan, WorkProgress, WorkSettings, WorkStatus } from './protocol.js';
 
-export const WORK_DIR = join('.lightshell', 'work');
-export const PLAN_DIR = join('.lightshell', 'plans');
+// (With / on Windows too: git and the texts for agents are given them as they are.)
+export const WORK_DIR = '.lightshell/work';
+export const PLAN_DIR = '.lightshell/plans';
 const SETTINGS_FILE = join('.lightshell', 'settings.json');
 const STATUSES: WorkStatus[] = ['todo', 'doing', 'review', 'done'];
 const TITLE_CHARS = 200;

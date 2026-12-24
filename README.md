@@ -347,6 +347,15 @@ branch, so separate pieces of work do not get in each other's way.
   commits. Tabs open in it go back to the project folder. A worktree with
   uncommitted changes is removed only after a second confirmation.
 
+A tab says where it works. When the tab on screen is in another checkout than
+the project's folder, the tab bar shows *this tab: ⑂ branch in folder* beside
+the folder's own branch, and its group of tabs is named after the worktree:
+switching branches in the project's folder does not change what that tab works
+on. A tab also follows its agent: one that goes to work in another worktree by
+itself (a `cd`, or files named by their full path) is shown as being there from
+the first file it writes in it, and as back when it writes in its own folder
+again.
+
 ## Shell tabs
 
 Each command is a block with its output, exit status and duration; the tab

@@ -9,7 +9,7 @@
 
 import type { AgentCallbacks, AgentKind, AgentSession, AgentStart } from '../src/agents.js';
 import { writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 class EchoSession implements AgentSession {
   busy = false;
@@ -39,7 +39,8 @@ class EchoSession implements AgentSession {
         : `${this.opts.resume ? 'again' : 'echo'} (${this.opts.mode}): ${text}`;
     this.cb.delta(reply.slice(0, 4));
     // "slow …" leaves time to be interrupted.
-    this.timer = setTimeout(() => this.work(text, reply, began), text.startsWith('slow') ? 60_000 : 300);
+    // "shell …" leaves git, slow on some machines, time to note how the folder was before the turn.
+    this.timer = setTimeout(() => this.work(text, reply, began), text.startsWith('slow') ? 60_000 : text.startsWith('shell') ? 2000 : 300);
   }
 
   // "steer …" is read during the turn; anything else waits for the turn to end.
@@ -58,8 +59,16 @@ class EchoSession implements AgentSession {
     if (file) {
       const id = `call-${++this.turns}`;
       this.cb.event({ k: 'tool', id, name: 'Write', input: { file_path: file } });
-      writeFileSync(join(this.opts.cwd, file), `written by echo: ${text}\n`);
+      writeFileSync(resolve(this.opts.cwd, file), `written by echo: ${text}\n`);
       this.cb.toolResult(id, 'written', false);
+    }
+    // "shell NAME" changes a file as a command run in a shell would: no call says which file.
+    const made = /^shell (\S+)/.exec(text)?.[1];
+    if (made) {
+      const id = `call-${++this.turns}`;
+      this.cb.event({ k: 'tool', id, name: 'Bash', input: { command: `echo made > ${made}` } });
+      writeFileSync(resolve(this.opts.cwd, made), `made by echo: ${text}\n`);
+      this.cb.toolResult(id, '', false);
     }
     this.finish(reply, began, true);
   }
