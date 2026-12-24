@@ -485,7 +485,7 @@ export function ChangesPane({ proj, tab, onNewTab }: { proj: string; tab: TabVie
   /** The left column lists the uncommitted changes, or the commits made so far. */
   const [view, setView] = useState<'changes' | 'history' | 'turn'>('changes');
   /** What a Claude turn changed, when its "Review" was clicked: the files, and the one being read. */
-  const [turn, setTurn] = useState<{ from: string; to: string; files?: GitFile[]; error?: string } | null>(null);
+  const [turn, setTurn] = useState<{ from: string; to: string; what?: string; files?: GitFile[]; error?: string } | null>(null);
   const [turnFile, setTurnFile] = useState<{ path: string; diff?: string; clipped?: boolean; error?: string } | null>(null);
   /** The history shows only the commits that changed this file. */
   const [histPath, setHistPath] = useState<string | null>(null);
@@ -972,15 +972,15 @@ export function ChangesPane({ proj, tab, onNewTab }: { proj: string; tab: TabVie
               History
             </button>
             {turn && (
-              <button aria-pressed={view === 'turn'} onClick={() => setView('turn')} title="What Claude changed in the turn you asked to review">
-                Claude's turn
+              <button aria-pressed={view === 'turn'} onClick={() => setView('turn')} title={turn.what ? `What changed for ${turn.what}` : 'What Claude changed in the turn you asked to review'}>
+                {turn.what ? 'The work' : "Claude's turn"}
               </button>
             )}
           </div>
           {view === 'turn' && turn ? (
             <>
               <div className="list-note">
-                <span>What Claude changed in that turn{turn.files ? `: ${turn.files.length} ${turn.files.length === 1 ? 'file' : 'files'}` : ''}. Click a line to comment on it.</span>
+                <span>{turn.what ? `What changed for ${turn.what}` : 'What Claude changed in that turn'}{turn.files ? `: ${turn.files.length} ${turn.files.length === 1 ? 'file' : 'files'}` : ''}. Click a line to comment on it.</span>
                 <button
                   className="link"
                   onClick={() => {
@@ -1193,7 +1193,7 @@ export function ChangesPane({ proj, tab, onNewTab }: { proj: string; tab: TabVie
               <>
                 <div className="changes-head">
                   <span className="path">{turnFile.path}</span>
-                  <span className="muted">in Claude's turn</span>
+                  <span className="muted">{turn?.what ? `for ${turn.what}` : "in Claude's turn"}</span>
                   <span className="grow" />
                   <button className="ghost" onClick={() => conn.send({ type: 'fsReveal', proj, path: turnFile.path, base: sum.root, from: tab.id })}>
                     Open in Files

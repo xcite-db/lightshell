@@ -48,6 +48,8 @@ import {
   gitIsMerged,
   gitLastCommitTime,
   gitRange,
+  gitRel,
+  gitTreeWithout,
   gitRangeDiff,
   gitSnapshot,
   gitHead,
@@ -1450,6 +1452,36 @@ export class Manager {
         }
         case 'give':
           return await changed(await this.giveItem(proj, Number(ask.item), String(ask.tab)));
+        case 'review': {
+          const w = (await listWork(root)).find((x) => x.id === Number(ask.item));
+          if (!w) throw new Error(`There is no item ${ask.item} in the work queue.`);
+          const t = w.tab ? this.store.getTab(proj, w.tab) : undefined;
+          const dir = t ? (t.tree ?? t.cwd) : root;
+          const now = await gitSnapshot(dir);
+          const head = await gitHead(dir);
+          if (!now || !head?.sha) throw new Error('The work is not in a git repository, so there is nothing to compare. Look at the files themselves.');
+          const whole = !!w.base && /^[0-9a-f]{40,64}$/.test(w.base);
+          // The queue's own files are not what is looked at.
+          const from = await gitTreeWithout(now.root, whole ? w.base! : head.sha, '.lightshell');
+          const to = await gitTreeWithout(now.root, now.tree, '.lightshell');
+          return answer({ review: { root: now.root, from, to, files: await gitRange(now.root, from, to), whole } });
+        }
+        case 'back': {
+          const w = (await listWork(root)).find((x) => x.id === Number(ask.item));
+          if (!w) throw new Error(`There is no item ${ask.item} in the work queue.`);
+          const note = String(ask.note ?? '').trim();
+          if (!note) throw new Error('Say what is still wanted.');
+          const t = w.tab ? this.store.getTab(proj, w.tab) : undefined;
+          if (!t || t.type !== 'claude') {
+            // Nobody to tell: it waits in the queue, and whoever takes it reads the note in its log.
+            const item = await updateWork(root, w.id, { status: 'todo', tab: null, branch: null, base: null, note: `Looked at and not finished: ${note}` });
+            this.workChanged(proj);
+            return answer({ item, text: 'Its session is closed, so it is back in the queue with your note.' });
+          }
+          const item = await updateWork(root, w.id, { status: 'doing', note: `Looked at and sent back: ${note}` });
+          await this.claudeSend(proj, t.id, `About item ${w.id} of the work queue ("${w.title}"), which you worked on: I looked at it and it is not finished.\n\n${note}\n\nThe item is yours again. Carry on with it, and record its progress when it is done.`);
+          return await changed(item);
+        }
         case 'ask': {
           const k = key(proj, String(ask.tab));
           if (!this.agents.get(k)?.busy) throw new Error('That session is not working now. Ask it in its tab.');
@@ -2119,8 +2151,8 @@ export class Manager {
     const status = new Map(sum.files.map((f) => [f.path, f.status]));
     const changed = [...status.keys()];
     for (const e of list.entries) {
-      const rel = relative(sum.root, e.path).split(sep).join('/');
-      if (!rel || rel.startsWith('..')) continue;
+      const rel = gitRel(sum.root, e.path);
+      if (!rel) continue;
       if (e.dir) {
         if (changed.some((p) => p.startsWith(`${rel}/`))) e.git = 'M';
       } else if (status.has(rel)) e.git = status.get(rel);

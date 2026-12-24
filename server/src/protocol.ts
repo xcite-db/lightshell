@@ -705,6 +705,16 @@ export interface WorkEvidence {
  */
 export type WorkPriority = 'high' | 'normal' | 'low';
 
+/** What an item's work changed, for looking at it: two snapshots that the Changes tab can compare. */
+export interface WorkReview {
+  root: string;
+  from: string;
+  to: string;
+  files: GitFile[];
+  /** From where the item's work started; false when that is not known and only what is not committed is shown. */
+  whole: boolean;
+}
+
 /** Which items of the queue are meant: every one that is to do, or only those with this tag, plan or priority. */
 export interface WorkFilter {
   tag?: string;
@@ -925,6 +935,10 @@ export type WorkAsk =
   | { q: 'scanBrief' }
   /** Gives the item to an agent tab: it is being done from now on, on the branch that tab's checkout is on. */
   | { q: 'give'; item: number; tab: string }
+  /** What there is to look at for an item: the files that differ between where its work started and its checkout now. */
+  | { q: 'review'; item: number }
+  /** The user looked at an item and it is not finished: it is being done again, and its session is told what is wanted. */
+  | { q: 'back'; item: number; note: string }
   /** Has the agent of a tab that is working record now where its item stands, without waiting for the clock. */
   | { q: 'ask'; tab: string }
   /** Gives an item to an agent tab and sends it there: the one named, or the next to do that the filter lets through. */
@@ -1134,6 +1148,7 @@ export type ServerMsg =
       mirror?: { at: number; error?: string };
       text?: string;
       folder?: string;
+      review?: WorkReview;
       /** The queue being worked through by an agent, or how that last went. */
       run?: WorkRun;
       /** What each agent tab of the project is seen doing in its turn, or was in its last, by tab; also of tabs with no item. */

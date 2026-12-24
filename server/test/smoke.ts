@@ -23,6 +23,19 @@ import type { ClientMsg, CommandRec, ProjectView, ServerMsg } from '../src/proto
 const here = dirname(fileURLToPath(import.meta.url));
 const dataDir = mkdtempSync(join(tmpdir(), 'lightshell-test-'));
 const port = 17433 + Math.floor(Math.random() * 500);
+/**
+ * Removes a folder the checks are done with. On Windows a folder that a process which is just
+ * ending still has open cannot be removed at once: it is tried again for a while, and a folder
+ * that still will not go is left behind rather than failing the checks over it.
+ */
+function clear(dir: string): void {
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
+  } catch (err) {
+    console.log(`     (left behind: ${dir}: ${err instanceof Error ? err.message : String(err)})`);
+  }
+}
+const windows = process.platform === 'win32';
 const isPowerShell = /powershell|pwsh/i.test(process.env.LIGHTSHELL_SHELL ?? '');
 
 let failures = 0;
@@ -496,7 +509,7 @@ async function main(): Promise<void> {
     const again = selfSigned(join(certDir, 'own'), 'bash');
     check('lightshell makes its own certificate once and reuses it', own.made && !again.made && /^([0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(own.fingerprint) && again.fingerprint === own.fingerprint, own.fingerprint);
   }
-  rmSync(certDir, { recursive: true, force: true });
+  clear(certDir);
   const signIn = async (m: ClientMsg) => {
     const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
     await new Promise((res) => ws.once('open', res));
@@ -559,7 +572,8 @@ async function main(): Promise<void> {
   check('paging returns older commands', older.commands.map((x) => x.seq).join() === '1,2', older.commands.map((x) => x.seq));
 
   // A command that prints more than is kept loses its beginning, not its end.
-  if (!isPowerShell) {
+  // (Not on Windows: its console sends a screen as it would look, not the twelve million letters, so nothing passes the limit.)
+  if (!isPowerShell && !windows) {
     const big = await c.run(proj, tab1, "head -c 12000000 /dev/zero | tr '\\0' x; echo; echo the-very-end");
     const after = c.wait<Extract<ServerMsg, { type: 'history' }>>((m) => m.type === 'history' && m.tab === tab1 && m.before === undefined);
     c.send({ type: 'openTab', proj, tab: tab1 });
@@ -1229,8 +1243,8 @@ async function main(): Promise<void> {
 
     c.send({ type: 'deleteProject', proj: repo });
     await c.wait((m) => m.type === 'projects' && m.projects.length === before);
-    rmSync(join(filesDir, '.claude'), { recursive: true, force: true });
-    rmSync(join(filesDir, '.git'), { recursive: true, force: true });
+    clear(join(filesDir, '.claude'));
+    clear(join(filesDir, '.git'));
     writeFileSync(join(filesDir, 'a.md'), '# title');
   }
 
@@ -1241,7 +1255,7 @@ async function main(): Promise<void> {
   check('a Files tab is made when there is none', made?.type === 'files' && made.id === shown.tab, c.projects[0].tabs);
   c.send({ type: 'closeTab', proj, tab: shown.tab });
   await c.wait((m) => m.type === 'projects' && m.projects[0].tabs.length === 2);
-  rmSync(filesDir, { recursive: true, force: true });
+  clear(filesDir);
 
   // ---- a command clicked in another tab lands in a shell tab's command line ----
   {
@@ -1273,13 +1287,14 @@ async function main(): Promise<void> {
     writeFileSync(join(bin, 'google-chrome'), '#!/bin/bash\nexec -a "$0" /opt/google/chrome/chrome "$@"\n');
     const data = join(bin, '.lightshell', 'data', 'browser-profile');
     const snapped = profileFor(join(bin, 'chromium-browser'), data, '/home/someone');
-    check(
+    // Snaps are of Linux, and so is the way the folder is written here.
+    if (!windows) check(
       'a browser from a snap keeps its profile where the snap may write',
       snapOf(join(bin, 'chromium-browser')) === 'chromium' && /^\/home\/someone\/snap\/chromium\/common\/lightshell\/[0-9a-f]{12}$/.test(snapped) && snapped !== profileFor(join(bin, 'chromium-browser'), data + '2', '/home/someone'),
       snapped,
     );
     check('any other browser keeps it in the data folder', snapOf(join(bin, 'google-chrome')) === undefined && profileFor(join(bin, 'google-chrome'), data) === data && profileFor(join(bin, 'missing'), data) === data);
-    rmSync(bin, { recursive: true, force: true });
+    clear(bin);
   }
   if (!findBrowser()) console.log('skip the Browser tab checks: no Chrome, Chromium or Edge on this machine');
   else {
@@ -1429,7 +1444,7 @@ async function main(): Promise<void> {
     check('it is not shown another agent\'s models or limits', eh.models.length === 0 && eh.quota === undefined, eh.models);
     c.send({ type: 'closeTab', proj, tab: et.id });
     await c.wait((m) => m.type === 'projects' && m.projects[0].tabs.length === 3);
-    rmSync(agentDir, { recursive: true, force: true });
+    clear(agentDir);
   }
 
   // ---- Codex, through its command line tool ----
@@ -1495,7 +1510,7 @@ async function main(): Promise<void> {
     check('and the conversation goes on after', /resumed .*said: still there/.test(textOf(fine.events)), textOf(fine.events));
     c.send({ type: 'closeTab', proj, tab: xt.id });
     await c.wait((m) => m.type === 'projects' && m.projects[0].tabs.length === 3);
-    rmSync(codexDir, { recursive: true, force: true });
+    clear(codexDir);
   }
 
   // ---- Tabs can be put in another order ----
@@ -1563,7 +1578,7 @@ async function main(): Promise<void> {
     check('a folder that is not there is refused', /not a directory/.test((await move(join(base, 'nowhere'), false)).error ?? ''));
     c.send({ type: 'deleteProject', proj: mp });
     await c.wait((m) => m.type === 'projects' && m.projects.length === 0);
-    rmSync(base, { recursive: true, force: true });
+    clear(base);
 
     // A Claude conversation is kept under its folder's path, and is put where it will be looked for.
     const cfg = mkdtempSync(join(tmpdir(), 'lightshell-claude-'));
@@ -1578,7 +1593,7 @@ async function main(): Promise<void> {
     );
     if (before === undefined) delete process.env.CLAUDE_CONFIG_DIR;
     else process.env.CLAUDE_CONFIG_DIR = before;
-    rmSync(cfg, { recursive: true, force: true });
+    clear(cfg);
   }
 
   // ---- updating lightshell itself ----
@@ -1747,6 +1762,18 @@ async function main(): Promise<void> {
     over = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === tab && m.event.k === 'result');
     c.send({ type: 'claudeSend', proj, tab, text: 'just talk some more' });
     await over;
+    // Looking at work that waits: what it changed, and sending it back.
+    if (fresh) {
+      const look = await work({ q: 'review', item: fresh.id });
+      check('what an item changed since it was started can be looked at', look.ok && look.review?.whole === true && look.review.files.map((f) => `${f.status} ${f.path}`).join() === 'A other.txt' && /^[0-9a-f]{40}$/.test(look.review.to), look);
+      over = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === tab && m.event.k === 'result');
+      const heard = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === tab && m.event.k === 'user');
+      const back = await work({ q: 'back', item: fresh.id, note: 'It should say hello.' });
+      const told = await heard;
+      await over;
+      check('an item sent back is being done again, and its session is told what is wanted', back.item?.status === 'doing' && told.event.k === 'user' && /It should say hello\./.test(told.event.text) && !!back.item.log.some((l) => /sent back: It should say hello/.test(l)), [back, told]);
+      check('sending back without saying why is refused', !(await work({ q: 'back', item: fresh.id, note: ' ' })).ok);
+    }
     check('an agent that is not working cannot be asked how it is going', !(await work({ q: 'ask', tab })).ok);
     check('a message that changes nothing makes no item', (await work({ q: 'list' })).items?.length === wanted.items?.length);
     if (fresh) await work({ q: 'remove', item: fresh.id });
@@ -1915,7 +1942,7 @@ async function main(): Promise<void> {
     tied = await work({ q: 'planRemove', plan: 'portability' });
     now = await work({ q: 'list' });
     check('a plan that is removed lets go of its items and sessions', tied.ok && !existsSync(planFile) && !it(now)?.plan && !mine().tabs.find((t) => t.id === tab)?.plan && !!it(now), [it(now), mine().tabs]);
-    rmSync(dir, { recursive: true, force: true });
+    clear(dir);
   }
 
   // What is idle is let go, and a tab's content goes only to the browsers that opened it.
@@ -2070,7 +2097,7 @@ main()
   .finally(() => {
     for (const proc of started) proc.kill();
     try {
-      rmSync(dataDir, { recursive: true, force: true });
+      clear(dataDir);
     } catch {
       /* the database files may still be mapped on Windows */
     }

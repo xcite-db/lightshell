@@ -498,8 +498,17 @@ in an agent the server can reach, because there is nobody to type it.
 ## Work tabs
 
 A Work tab shows what is being done in the project, what comes next and the
-plans it belongs to, for you and for the agents. It has three views: **Now**,
-**Queue** and **Plans**.
+plans it belongs to, for you and for the agents. It has three views:
+**Overview**, **Board** and **Plans**. An item opens in a panel beside the view
+it was picked in (Escape closes it), and so do the **Settings**. The box at the
+top adds an item from anywhere, to the plan that is open if one is.
+
+- **One language for the graphics.** A status has one colour and one shape
+  everywhere: a ring for *to do*, a dot in a ring for *doing*, a diamond for
+  *to review*, a tick for *done*. A large ring is one thing cut into its parts:
+  an item into its steps, a plan into its items. A line is a plan, with its
+  items as the stations: how far it is, what it is at and what is left. Point
+  at any part to read what it is.
 
 - **Everything is a file.** An item is
   `.lightshell/work/012-fix-the-login-redirect.md` in the project's folder: a
@@ -508,14 +517,16 @@ plans it belongs to, for you and for the agents. It has three views: **Now**,
   is kept anywhere else. Edit them in any editor, keep them in git, read them
   without lightshell. Lines of the heading that lightshell does not know are
   left as they are.
-- **Now: how is it going?** *Being done* is what an agent is working on at
-  this moment, whatever the statuses say: each item whose session is in a turn
+- **Overview: how is it going?** A sentence and a bar say it for the whole
+  queue. Below them are the cards of what an agent is working on at this
+  moment, whatever the statuses say: each item whose session is in a turn
   (how many of its steps are done, the step it is on, where things stand in a
   sentence, any problem it ran into), and each agent tab that is working
   without having been given an item. Items marked as being done whose session
   is idle or closed are listed apart, as *started, nobody on it now*. Then
-  what waits for you to review, what comes next in each active plan, how the
-  tests stand, and the GitHub mirror.
+  what waits for you to review, every active plan as a line, what comes next,
+  how the tests stand, what happened last, and, once the queue is three days
+  old, how many items were added and finished over time.
 - **Progress is written in the item.** Under `## Progress`: a task list
   (`- [x] done`, `- [ ] not yet`) for the steps, lines that start with
   `- Problem:` for trouble, and plain text for where things stand. Whoever does
@@ -545,14 +556,16 @@ plans it belongs to, for you and for the agents. It has three views: **Now**,
   the end of one, by hooks of its SDK. Any other agent gets one more message
   when its turn is over; neither that message nor the answer is in the
   conversation, and the answer is written to the item. Turn it off, or change
-  the minutes, on the Now page (`"report": false`, `"reportAfter": 10` in
+  the minutes, under Settings (`"report": false`, `"reportAfter": 10` in
   `.lightshell/settings.json`).
-- **Queue.** Type what is to be done and press Enter; words that start with
-  `#` become tags, and `!high` or `!low` sets its priority. Grouped by status,
-  tag or plan, and narrowed to one tag or priority. Items of high priority come
+- **Board.** Every item is a card. Type what is to be done and press Enter; words that start with
+  `#` become tags, and `!high` or `!low` sets its priority. The
+  columns are the statuses, the plans or the tags, narrowed to one tag or
+  priority if you like. Drag a card to another column to give it that status or
+  plan, and up or down in *To do* to change its place in the queue. Items of high priority come
   first and those of low priority last (`priority: high` in the file); the
   arrows move an item among those of its status and priority.
-- **Send next, run all.** Under the filters, the queue names the next item to
+- **Send next, run all.** At its foot, the board names the next item to
   do of what is shown and sends work to the session you pick, an open one or a
   new one. *Send next* gives it that item and sends it at once. *Run all* has
   it work through every item that matches, one after the other, without anyone
@@ -580,6 +593,15 @@ plans it belongs to, for you and for the agents. It has three views: **Now**,
 - **Giving an item to an agent.** In a new worktree on a branch of its own
   (`work-12-fix-the-login-redirect`), or in the project's folder. Nothing is
   sent until you send it. The words are the same for every agent.
+- **Reviewing.** An item that waits *to review* opens with a review block:
+  the files that differ between where its work started and its checkout now
+  (committed or not; the queue's own files left out), *See the changes*,
+  which opens exactly that difference in a Changes tab, and the session to
+  read what the agent said. Then *Accept: done*, or *Send back* with what is
+  still wanted: the item is being done again and its session gets your words
+  as a message; with the session closed, the item goes back in the queue with
+  your note in its log. In a checkout shared by several items the difference
+  holds what all of them changed since this one started.
 - **Status follows what happened, not what an agent says.** Giving an item
   makes it *doing*. When the agent's turn ends, the item gets a line saying
   what the turn left (commits, changed files) and, if it left anything, waits
@@ -588,12 +610,13 @@ plans it belongs to, for you and for the agents. It has three views: **Now**,
   nothing merged), the item says so.
 - **Tests.** Say once which command runs the project's tests (it is found for
   npm, cargo, go, make and pytest projects); it is kept in
-  `.lightshell/settings.json`. Run it from the Now page or from an item, in the
+  `.lightshell/settings.json`. Run it from the Overview or from an item, in the
   project's folder or in the worktree where the work is. The last result is
   kept per checkout: passed or failed, when, at which commit, what it printed,
   and whether the checkout has changed since. Items being worked on in that
   checkout get a line about each run.
-- **A project that was not built this way.** *Scan*, on the Now page, looks
+- **A project that was not built this way.** *Look for task lists*, under
+  Settings (and on the Overview while the queue is empty), looks
   through the repository for documents that hold task lists or call themselves
   a plan, roadmap or to-do list, and counts the TODO and FIXME comments.
   Looking changes nothing. Each document can be brought in as a plan, with an
@@ -624,13 +647,13 @@ plans it belongs to, for you and for the agents. It has three views: **Now**,
   about) it fixes as part of the item too, as a step in the item's progress;
   when that would be large or is yours to decide, it adds an item of high
   priority and says its own item waits for it. For what has nothing to do
-  with the item, the Now page says what happens (`"found": "fix"` in
+  with the item, Settings say what happens (`"found": "fix"` in
   `.lightshell/settings.json`): *add it to the queue and carry on* (the
   default), or *fix it right away when it is small*, in which case the fix is
-  an item of its own that the agent adds and takes, so it shows under *Being
-  done* while it is at it. An item an agent adds says which session added it
+  an item of its own that the agent adds and takes, so it shows as being
+  done while it is at it. An item an agent adds says which session added it
   and while at what, and what agents added in the last day is listed on the
-  Now page as *Found along the way*.
+  Overview as *Found along the way*.
 - **For the agents.** Claude tabs in a project that has a queue get tools for
   it: list the queue and the plans, read the briefing of a plan or item, write
   down progress, add a note, add an item (for work found along the way that
@@ -645,7 +668,7 @@ project's own folder, also for work that goes on in a worktree.
 
 ### Keeping the queue on GitHub too
 
-For a project on GitHub, the Now page can turn on *Keep the items and plans as
+For a project on GitHub, Settings can turn on *Keep the items and plans as
 GitHub issues too* (`"github": { "mirror": true }` in
 `.lightshell/settings.json`). It is off unless you turn it on, and turning it
 on says how many issues it will open.
@@ -947,7 +970,7 @@ npm run test:claude -w server   # live Claude tab test; uses the signed-in accou
 - `server/src/selfsign.ts`: the certificate made for `--https`
 - `server/src/manager.ts`: projects, tabs, running commands and conversations
 - `server/src/index.ts`: HTTP, WebSocket and authentication
-- `web/src`: React client; `ansi.ts` renders terminal output as text, `Term.tsx` is the terminal for full-screen programs, `Worktrees.tsx` is the Worktrees menu, `Changes.tsx`, `Issues.tsx`, `Pulls.tsx` and `Runs.tsx` are the git and GitHub tabs, `hub.ts` is how one tab asks something of another, `Palette.tsx` is the Ctrl+K box
+- `web/src`: React client; `ansi.ts` renders terminal output as text, `Term.tsx` is the terminal for full-screen programs, `Worktrees.tsx` is the Worktrees menu, `Changes.tsx`, `Issues.tsx`, `Pulls.tsx` and `Runs.tsx` are the git and GitHub tabs, `hub.ts` is how one tab asks something of another, `Palette.tsx` is the Ctrl+K box, `Work.tsx` is the Work tab, with its graphics in `WorkViz.tsx`, its side panel in `WorkPanel.tsx` and its styles in `work.css`
 - `contrib/lightshell.service`: systemd unit
 - `.github/workflows/test.yml`: runs the smoke test on Linux and Windows
 

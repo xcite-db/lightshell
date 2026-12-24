@@ -2,11 +2,11 @@
 // commit, push, pull, switch and make branches, merge.
 
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { copyFile, mkdir, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 import type { GitBranch, GitCommit, GitFile, RepoStatus, Worktree } from './protocol.js';
 
@@ -478,8 +478,9 @@ export async function gitDiscard(cwd: string, paths: string[]): Promise<GitResul
   const files = sum.files.filter((f) => paths.includes(f.path));
   if (!files.length) throw new Error('Those files have no changes to discard.');
   for (const f of files) {
+    // (git names the folder with forward slashes, also on Windows.)
     const full = resolve(sum.root, f.path);
-    if (!full.startsWith(sum.root + sep)) throw new Error('That is not a file of this repository.');
+    if (!full.startsWith(resolve(sum.root) + sep)) throw new Error('That is not a file of this repository.');
     if (f.status === '?') await rm(full, { force: true });
     else if (f.status === 'A') await git(sum.root, ['rm', '-f', '--quiet', '--', f.path], { full: true, literal: true });
     else if (f.status === 'R' && f.from) {
@@ -569,12 +570,34 @@ export async function gitLog(cwd: string, skip = 0, path?: string): Promise<{ co
   return { commits: commits.slice(0, LOG_PAGE), more: commits.length > LOG_PAGE };
 }
 
+/**
+ * A path in the one form a folder has. On Windows the same folder has several: git says
+ * C:/Users/someone/x where the system's temporary folder is C:\Users\SOMEON~1\x, and comparing
+ * the two as text says they differ. A file that is gone is named through the folder that is left.
+ */
+export function canon(path: string): string {
+  if (process.platform !== 'win32') return path;
+  const full = resolve(path);
+  try {
+    return realpathSync.native(full);
+  } catch {
+    const up = dirname(full);
+    return up === full ? full : join(canon(up), basename(full));
+  }
+}
+
+/** Where a file is inside a repository's folder, with forward slashes; undefined when it is not in it. */
+export function gitRel(root: string, path: string): string | undefined {
+  const rel = relative(canon(root), canon(path));
+  return !rel || rel.startsWith('..') || isAbsolute(rel) ? undefined : rel.split(sep).join('/');
+}
+
 /** A path as git names it: relative to the repository's folder, with forward slashes. */
 function repoPath(root: string, path: string): string {
   if (!path || path.includes('\0')) throw new Error('no file given');
-  const rel = isAbsolute(path) ? relative(root, path) : path;
+  const rel = isAbsolute(path) ? gitRel(root, path) : path.split(sep).join('/');
   if (!rel || rel.startsWith('..') || isAbsolute(rel)) throw new Error('That file is not in this repository.');
-  return rel.split(sep).join('/');
+  return rel;
 }
 
 // ---------- snapshots: what a Claude turn changed ----------
@@ -609,6 +632,21 @@ export async function gitSnapshot(cwd: string): Promise<{ root: string; tree: st
 }
 
 /** The files that differ between two snapshots. */
+/** A commit or tree as a tree without one folder, so two of them can be compared leaving that folder out. */
+export async function gitTreeWithout(root: string, treeish: string, folder: string): Promise<string> {
+  if (!TREE.test(treeish)) throw new Error('That is not a snapshot.');
+  const index = join(tmpdir(), `lightshell-index-${randomBytes(8).toString('hex')}`);
+  try {
+    const env = { GIT_INDEX_FILE: index };
+    await git(root, ['read-tree', treeish], { env });
+    await git(root, ['rm', '-r', '-q', '--cached', '--ignore-unmatch', '--', folder], { env });
+    return (await git(root, ['write-tree'], { env })).trim();
+  } finally {
+    await rm(index, { force: true });
+    await rm(`${index}.lock`, { force: true });
+  }
+}
+
 export async function gitRange(cwd: string, from: string, to: string): Promise<GitFile[]> {
   if (!TREE.test(from) || !TREE.test(to)) throw new Error('That is not a snapshot.');
   const parts = (await git(cwd, ['diff', '--name-status', '-M', '-z', from, to])).split('\0');

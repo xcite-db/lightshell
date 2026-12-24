@@ -21,7 +21,8 @@ export interface NewTabOptions {
 /** What a Changes tab is asked to show. */
 export interface ChangesWant {
   /** What a Claude turn changed, between two snapshots. */
-  turn?: { from: string; to: string };
+  /** `what` names it when it is not a turn: "item 12". */
+  turn?: { from: string; to: string; what?: string };
   /** The commits that changed this file. */
   history?: string;
 }
