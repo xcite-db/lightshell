@@ -123,7 +123,7 @@ export async function scanBrief(root: string): Promise<string> {
   const plans = await listPlans(root);
   const items = await listWork(root);
   return [
-    "Please look through this project and bring its work queue up to date with what you find. The queue is what the user sees in lightshell's Work tab; it is plain files in the project's main folder.",
+    "Please look through this project and bring its work queue up to date with what you find. The queue is what the user sees in lightshell's Tasks tab; it is plain files in the project's main folder.",
     '',
     'What to read: the README and the documents that describe plans, roadmaps or things to do; the recent history (git log) and the branches that are not merged, for work that is under way or half done; TODO and FIXME comments that mark real work rather than passing remarks; open issues if the project has them at hand.',
     '',

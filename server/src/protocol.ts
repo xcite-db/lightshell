@@ -616,8 +616,11 @@ export type ClaudeEventBody =
 export type ClaudeEvent = ClaudeEventBody & { seq: number; ts: number };
 
 export interface ProjectView extends ProjectMeta {
-  /** `bg`: Claude tabs, the number of background tasks still running. */
-  tabs: (TabMeta & { busy: boolean; bg?: number })[];
+  /**
+   * `bg`: Claude tabs, the number of background tasks still running. `asks`: agent tabs, what the
+   * agent waits for the user to allow or answer, in a few words.
+   */
+  tabs: (TabMeta & { busy: boolean; bg?: number; asks?: string })[];
 }
 
 export interface ServerInfo {

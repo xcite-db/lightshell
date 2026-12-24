@@ -370,7 +370,7 @@ function IssuesView({
               <button
                 className="ghost bordered small"
                 disabled={!!busy || queued === issue.number}
-                title="Adds it to the project's work queue, to be done later; see the Work tab"
+                title="Adds it to the project's work queue, to be done later; see the Tasks tab"
                 onClick={() =>
                   void conn.work(proj, { q: 'add', title: issue.title, issue: issue.number, tags: issue.labels.map((l) => l.name), body: `GitHub issue #${issue.number}: ${issue.url}` }).then((r) => (r.ok ? setQueued(issue.number) : setIssueProblem(r.error ?? 'It was not added.')))
                 }

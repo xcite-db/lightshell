@@ -189,12 +189,12 @@ export function tellAsk(w: WorkItem, minutes: number, now = false): string {
   const why = now
     ? `the user is looking at item ${w.id} ("${w.title}") of the work queue and wants to know how it is going`
     : `you have been at item ${w.id} ("${w.title}") of the work queue for ${minutes} minute${minutes === 1 ? '' : 's'} since its progress was last recorded, and the user may be wondering how it goes`;
-  return `A note from the development environment, not from the user: ${why}. ${now ? 'Now' : 'At a point that suits you'}, call the progress tool of the work queue once for item ${w.id}, then carry on. ${WHAT_TO_SAY} Do not mention this in your answer.`;
+  return `A note from the development environment, not from the user: ${why}. ${now ? 'Now' : 'At a point that suits you'}, call the progress tool of the work queue once for item ${w.id}, then carry on. ${WHAT_TO_SAY} ${recorded(w)}\nDo not mention this in your answer.`;
 }
 
 /** What a record of progress is to answer: what someone asking "how are you doing?" wants to know. */
 export const WHAT_TO_SAY =
-  'Give the steps as the parts and milestones the work really has, each with whether it is done, breaking a long one into its parts so that the one you are on shows. As a problem, give anything that is holding the work up, such as a bug you have been chasing: what it is, what you tried, and what you will try next. In where things stand, say what you are doing right now and, if it is taking long, why.';
+  'Give the steps as the parts and milestones the work really has, each with whether it is done, breaking a long one into its parts so that the one you are on shows. Keep the words of the steps that are recorded already, and add to them instead of writing the list anew: the user follows it. As a problem, give anything that is holding the work up, such as a bug you have been chasing: what it is, what you tried, and what you will try next. In where things stand, say what you are doing right now and, if it is taking long, why.';
 
 /** How long into the work on an item with nothing recorded its agent is told to record the steps. */
 export const START_AFTER = 30_000;

@@ -1,4 +1,4 @@
-// The graphics of the Work tab. One language throughout: a status has one colour and one shape,
+// The graphics of the Tasks tab. One language throughout: a status has one colour and one shape,
 // a ring is one thing cut into its parts, and a line is a plan with its items as stations.
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FocusEvent, type MouseEvent, type ReactNode } from 'react';

@@ -53,7 +53,22 @@ class EchoSession implements AgentSession {
     return true;
   }
 
+  // "ask …" wants to be allowed before it goes on.
+  private asking: { id: string; done: () => void } | undefined;
+  decide(id: string, decision: 'allow' | 'always' | 'deny'): boolean {
+    if (this.asking?.id !== id) return false;
+    const { done } = this.asking;
+    this.asking = undefined;
+    this.cb.permissionDone(id, decision);
+    done();
+    return true;
+  }
+
   private work(text: string, reply: string, began: number): void {
+    if (text.startsWith('ask ') && !this.asking) {
+      this.asking = { id: `call-${++this.turns}`, done: () => this.finish(reply, began, true) };
+      return this.cb.permission({ id: this.asking.id, tool: 'Bash', input: { command: text.slice(4) }, always: false });
+    }
     // "write NAME" changes a file, as an agent's tool would.
     const file = /^write (\S+)/.exec(text)?.[1];
     if (file) {

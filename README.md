@@ -6,7 +6,8 @@ real shell whose commands are shown as blocks. A Claude tab is a conversation
 with a Claude agent working in the project directory. A Files tab browses the
 server's files and previews them. A Changes tab shows what git says has
 changed and commits, pushes, pulls and merges it. An Issues tab works with the
-repository's GitHub issues. A Browser tab shows a page running in a
+repository's GitHub issues. A Tasks tab, the first one of a new project, shows what
+is being done, what comes next and the plans. A Browser tab shows a page running in a
 browser on the server, which you and Claude can both drive. A Display tab shows
 a screen on the server for programs that open windows. Everything (tabs, history,
 output, conversations, working directory) is stored in LMDB, so it is still there
@@ -504,13 +505,14 @@ in an agent the server can reach, because there is nobody to type it.
   console errors. `gh` cannot attach pictures, so the screenshot is copied to
   your clipboard to paste into the issue on GitHub.
 
-## Work tabs
+## Tasks tabs
 
-A Work tab shows what is being done in the project, what comes next and the
-plans it belongs to, for you and for the agents. It has three views:
-**Overview**, **Board** and **Plans**. An item opens in a panel beside the view
-it was picked in (Escape closes it), and so do the **Settings**. The box at the
-top adds an item from anywhere, to the plan that is open if one is.
+A new project opens with its Tasks tab. It shows what is being done in the
+project, what comes next and the plans it belongs to, for you and for the
+agents. It has three views: **Overview**, **Board** and **Plans**. An item
+opens in a panel beside the view it was picked in (Escape closes it), and so do
+the **Settings**. The box at the top adds an item from anywhere, to the plan
+that is open if one is.
 
 - **One language for the graphics.** A status has one colour and one shape
   everywhere: a ring for *to do*, a dot in a ring for *doing*, a diamond for
@@ -526,21 +528,37 @@ top adds an item from anywhere, to the plan that is open if one is.
   is kept anywhere else. Edit them in any editor, keep them in git, read them
   without lightshell. Lines of the heading that lightshell does not know are
   left as they are.
-- **Overview: how is it going?** A sentence and a bar say it for the whole
-  queue. Below them are the cards of what an agent is working on at this
-  moment, whatever the statuses say: each item whose session is in a turn
-  (how many of its steps are done, the step it is on, where things stand in a
-  sentence, any problem it ran into), and each agent tab that is working
+- **Overview: the project's front page.** At the top, in one place: a sentence
+  on how it is going; tiles for the code (branch, what is to commit, push and
+  pull), the checks on GitHub, the tests and the tasks, each opening the tab
+  that deals with it; and a box for what you want done. **Start now** (Enter)
+  opens a new session and sends it what you typed; **Add to the queue** keeps
+  it for later (`#tag` and `!high` in the first line work as on the board, the
+  lines below it are the details). While another session is changing files in
+  the project's folder, the box offers the new one a worktree of its own.
+- **Waiting for you** lists everything that goes no further without you, the
+  most urgent first: a session that stopped for an approval or a question, a
+  merge to finish, failing checks on GitHub, tests that failed here, and work
+  to review. Each has the button that deals with it.
+- **What is going on.** Below that are the cards of what an agent is working on
+  at this moment, whatever the statuses say: each item whose session is in a
+  turn (how many of its steps are done, the step it is on, where things stand
+  in a sentence, any problem it ran into), and each agent tab that is working
   without having been given an item. Items marked as being done whose session
   is idle or closed are listed apart, as *started, nobody on it now*. Then
-  what waits for you to review, every active plan as a line, what comes next,
-  how the tests stand, what happened last, and, once the queue is three days
-  old, how many items were added and finished over time.
+  every active plan as a line, the idle sessions with what each said last, the
+  latest commits, what comes next, the tests, what happened last, and, once the
+  queue is three days old, how many items were added and finished over time.
+  A new project has ways to open a shell, the files or the git changes, and to
+  fill the queue from what the project holds.
 - **Progress is written in the item.** Under `## Progress`: a task list
   (`- [x] done`, `- [ ] not yet`) for the steps, lines that start with
   `- Problem:` for trouble, and plain text for where things stand. Whoever does
   the work keeps it up to date; the page reads it. An agent tab shows the same
   in a strip at its top: the plan, the item, the bar and the current step.
+  A step once recorded as finished stays in the list, in its place and its
+  words, even when a later report of the agent leaves it out or sums it up;
+  the steps still to do are the agent's plan and can change.
 - **Seen, not only said.** Every agent reports its tool calls to lightshell,
   so an item being worked on also shows what its session is seen doing in the
   turn: what it was asked, what it last said in the conversation, its last few
@@ -979,7 +997,7 @@ npm run test:claude -w server   # live Claude tab test; uses the signed-in accou
 - `server/src/selfsign.ts`: the certificate made for `--https`
 - `server/src/manager.ts`: projects, tabs, running commands and conversations
 - `server/src/index.ts`: HTTP, WebSocket and authentication
-- `web/src`: React client; `ansi.ts` renders terminal output as text, `Term.tsx` is the terminal for full-screen programs, `Worktrees.tsx` is the Worktrees menu, `Changes.tsx`, `Issues.tsx`, `Pulls.tsx` and `Runs.tsx` are the git and GitHub tabs, `hub.ts` is how one tab asks something of another, `Palette.tsx` is the Ctrl+K box, `Work.tsx` is the Work tab, with its graphics in `WorkViz.tsx`, its side panel in `WorkPanel.tsx` and its styles in `work.css`
+- `web/src`: React client; `ansi.ts` renders terminal output as text, `Term.tsx` is the terminal for full-screen programs, `Worktrees.tsx` is the Worktrees menu, `Changes.tsx`, `Issues.tsx`, `Pulls.tsx` and `Runs.tsx` are the git and GitHub tabs, `hub.ts` is how one tab asks something of another, `Palette.tsx` is the Ctrl+K box, `Work.tsx` is the Tasks tab, with its graphics in `WorkViz.tsx`, its side panel in `WorkPanel.tsx` and its styles in `work.css`
 - `contrib/lightshell.service`: systemd unit
 - `.github/workflows/test.yml`: runs the smoke test on Linux and Windows
 

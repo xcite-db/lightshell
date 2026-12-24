@@ -38,7 +38,7 @@ export interface IssuesWant {
   draft?: { title: string; body: string; shot?: boolean };
 }
 
-/** What a Work tab is asked to show. */
+/** What a Tasks tab is asked to show. */
 export interface WorkWant {
   item?: number;
   plan?: string;
@@ -80,7 +80,7 @@ export const hub = {
   openChanges: (_cwd?: string, _w?: ChangesWant): void => undefined,
   /** Shows the project's Issues tab. */
   openIssues: (_w: IssuesWant): void => undefined,
-  /** Shows the project's Work tab, at an item or a plan. */
+  /** Shows the project's Tasks tab, at an item or a plan. */
   openWork: (_w: WorkWant): void => undefined,
   showTab: (_tab: string): void => undefined,
   /** A Claude tab that is in the middle of a turn in the checkout `cwd` is in. */

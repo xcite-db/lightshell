@@ -606,6 +606,14 @@ class Conn {
     this.notify();
   }
 
+  /** Looks at the runs of a project someone is looking at, unless that was done a moment ago. */
+  async lookAtRuns(proj: string): Promise<void> {
+    if (this.status !== 'online' || !this.repo.get(proj)?.github || Date.now() - (this.runsAsked.get(proj) ?? 0) < 60_000) return;
+    this.runsAsked.set(proj, Date.now());
+    const r = await this.gh(proj, undefined, { q: 'runs' });
+    if (r.ok && r.runs) this.sawRuns(proj, r.runs);
+  }
+
   /**
    * How the latest runs for the commit last run on the project's current branch stand: failing when one
    * of them failed, running while one still runs.
@@ -644,7 +652,7 @@ class Conn {
   }
 
   /** Asks GitHub something through the server's gh. */
-  /** How many times each project's work queue is known to have changed; a Work tab reads it again when this moves. */
+  /** How many times each project's work queue is known to have changed; a Tasks tab reads it again when this moves. */
   workVersion = new Map<string, number>();
 
   /** Reads or changes a project's work queue. */

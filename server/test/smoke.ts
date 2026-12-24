@@ -9,6 +9,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { mergeProgress } from '../src/work.js';
 import { WebSocket } from 'ws';
 import { findBrowser, profileFor, snapOf } from '../src/browser.js';
 import { gitSnapshot } from '../src/git.js';
@@ -220,8 +221,18 @@ async function main(): Promise<void> {
   c.send({ type: 'createProject', name: 'demo', root: dataDir });
   await c.wait((m) => m.type === 'projects' && m.projects.length === 1 && m.projects[0].tabs.length === 1);
   const proj = c.projects[0].id;
-  const tab1 = c.projects[0].tabs[0].id;
-  check('project created with one tab', c.projects[0].name === 'demo');
+  check('project created with one tab, its tasks', c.projects[0].name === 'demo' && c.projects[0].tabs[0].type === 'work' && c.projects[0].tabs[0].title === 'tasks', c.projects[0].tabs);
+  /** Puts a shell tab in the place of the Tasks tab a new project has. */
+  const shellFirst = async (id: string): Promise<string> => {
+    const tabs = () => c.projects.find((p) => p.id === id)!.tabs;
+    const first = tabs()[0].id;
+    c.send({ type: 'createTab', proj: id });
+    await c.wait((m) => m.type === 'projects' && m.projects.some((p) => p.id === id && p.tabs.length === 2));
+    c.send({ type: 'closeTab', proj: id, tab: first });
+    await c.wait((m) => m.type === 'projects' && m.projects.some((p) => p.id === id && p.tabs.length === 1));
+    return tabs()[0].id;
+  };
+  const tab1 = await shellFirst(proj);
 
   c.send({ type: 'openTab', proj, tab: tab1 });
   await c.wait((m) => m.type === 'history');
@@ -1553,7 +1564,7 @@ async function main(): Promise<void> {
     c.send({ type: 'createProject', name: 'movable', root: was, id: 9001 });
     const mp = (await made).proj!;
     const tabsOf = () => c.projects.find((p) => p.id === mp)!.tabs;
-    const sh = tabsOf()[0].id;
+    const sh = await shellFirst(mp);
     await c.run(mp, sh, 'cd sub');
     const treeMade = c.wait<Extract<ServerMsg, { type: 'worktrees' }>>((m) => m.type === 'worktrees' && m.proj === mp && !!m.op);
     c.send({ type: 'worktreeAdd', proj: mp, name: 'side' });
@@ -1769,6 +1780,16 @@ async function main(): Promise<void> {
     check('a file changed by a shell command is counted among the files of the turn', one(after)?.activity?.files.filter((f) => f.endsWith('bycommand.txt')).length === 1 && !one(after)?.activity?.files.some((f) => f.includes('.lightshell')), one(after)?.activity);
     rmSync(join(dir, 'bycommand.txt'), { force: true });
     await new Promise((r) => setTimeout(r, 800));
+    // An agent writes its steps anew each time; what was finished stays, whatever it leaves out.
+    {
+      const p = (...steps: string[]) => ({ steps: steps.map((s) => ({ text: s.slice(1), done: s[0] === 'x' })), problems: [], standing: '' });
+      const after = (had: ReturnType<typeof p>, now: ReturnType<typeof p>) => mergeProgress(had, now)!.steps.map((s) => (s.done ? 'x' : ' ') + s.text).join('|');
+      const had = p('xRead the parser', 'xFix the crash in captureStream', ' Write the tests', ' Update the readme');
+      check('finished steps a report leaves out stay in their place', after(had, p('xWrite the tests', ' Publish it')) === 'xRead the parser|xFix the crash in captureStream|xWrite the tests|Publish it'.replace('|Publish', '| Publish'), after(had, p('xWrite the tests', ' Publish it')));
+      check('a finished step told in other words is not there twice', after(had, p('xRead the parser', 'xFix the crash in captureStream (it was a null frame)', ' Write the tests')) === 'xRead the parser|xFix the crash in captureStream| Write the tests');
+      check('steps that differ in a number are two', after(p('xPort phase 1'), p('xPort phase 2')) === 'xPort phase 1|xPort phase 2');
+      check('a finished step is opened again by its own words only', after(had, p(' Read the parser')) === ' Read the parser|xFix the crash in captureStream' && after(p('xWrite the parser tests'), p(' Write the parser tests for phones')) === 'xWrite the parser tests| Write the parser tests for phones');
+    }
     // Work that has begun with nothing recorded of it is asked about without waiting for the clock.
     await settled();
     await work({ q: 'update', item: 1, progress: null, status: 'doing' });
@@ -2007,12 +2028,20 @@ async function main(): Promise<void> {
   // What is idle is let go, and a tab's content goes only to the browsers that opened it.
   {
     type Ev = Extract<ServerMsg, { type: 'claudeEvent' }>;
+    // A Tasks tab with the name it was given when it was called Work, as an older version left it.
+    const older = c.projects.flatMap((p) => p.tabs.filter((t) => t.type === 'work').map((t) => ({ proj: p.id, tab: t.id })))[0];
+    if (older) {
+      c.send({ type: 'renameTab', ...older, title: 'work 1' });
+      await c.wait((m) => m.type === 'projects' && m.projects.some((p) => p.tabs.some((t) => t.id === older.tab && t.title === 'work 1')));
+    }
     c.close();
     await stopServer(server);
     process.env.LIGHTSHELL_AGENT_IDLE = '0.03';
     server = await startServer();
     delete process.env.LIGHTSHELL_AGENT_IDLE;
     await c.connect(server.token);
+    const newer = c.projects.flatMap((p) => p.tabs).find((t) => t.id === older?.tab);
+    check('a tab still called "work 1" is called "tasks" after an update', newer?.title === 'tasks', newer);
     c.send({ type: 'createProject', name: 'idle', root: dataDir });
     await c.wait((m) => m.type === 'projects' && m.projects.some((p) => p.name === 'idle'));
     const mine = () => c.projects.find((p) => p.name === 'idle')!;
@@ -2065,6 +2094,18 @@ async function main(): Promise<void> {
     await c.wait((m) => m.type === 'projects' && !!m.projects.find((p) => p.id === lp)?.tabs.some((t) => t.type === 'claude'));
     const lt = mine().tabs.find((t) => t.type === 'claude')!.id;
     c.send({ type: 'openTab', proj: lp, tab: lt });
+    // An agent that waits for the user says so in the list of tabs, for the project's overview.
+    const asks = () => mine().tabs.find((t) => t.id === lt)?.asks;
+    const wants = c.wait<Extract<ServerMsg, { type: 'claudeEvent' }>>((m) => m.type === 'claudeEvent' && m.tab === lt && m.event.k === 'tool' && m.event.perm === 'pending');
+    const shownAsking = c.wait((m) => m.type === 'projects' && !!m.projects.find((p) => p.id === lp)?.tabs.find((t) => t.id === lt)?.asks);
+    c.send({ type: 'claudeSend', proj: lp, tab: lt, text: 'ask npm install' });
+    const wanted = (await wants).event;
+    await shownAsking;
+    check('a tab whose agent waits for an answer says for what', asks() === 'It asks to use Bash npm install', asks());
+    const calm = c.wait((m) => m.type === 'projects' && m.projects.some((p) => p.id === lp && p.tabs.some((t) => t.id === lt && !t.asks && !t.busy)));
+    if (wanted.k === 'tool') c.send({ type: 'claudePermission', proj: lp, tab: lt, id: wanted.id, decision: 'allow' });
+    await calm;
+    check('and no longer once it has it', !asks());
     c.send({ type: 'claudeSend', proj: lp, tab: lt, text: 'slow work' });
     await c.wait((m) => m.type === 'projects' && !!m.projects.find((p) => p.id === lp)?.tabs.find((t) => t.id === lt)?.busy);
     const queued = c.wait((m) => m.type === 'claudeQueue' && m.tab === lt && m.queued.length === 1);
@@ -2127,6 +2168,8 @@ async function main(): Promise<void> {
     check('a screen starts at the size asked', on.state?.width === 640 && on.state.height === 480 && /^:\d+$/.test(on.state.display), on);
     const first = await whole;
     check('whoever looks gets the whole picture', first.rects.join() === '0,0,640,480' && inflateRawSync(Buffer.from(first.data, 'base64')).length === 640 * 480 * 4, first.rects);
+    c.send({ type: 'createTab', proj: sp });
+    await c.wait((m) => m.type === 'projects' && !!m.projects.find((p) => p.id === sp)?.tabs.some((t) => t.type === 'shell'));
     const shell = mine().tabs.find((t) => t.type === 'shell')!.id;
     const said = await c.run(sp, shell, 'echo "d=$DISPLAY"');
     check('a shell opened after it has its windows go there', said.out === `d=${on.state?.display}`, said.out);

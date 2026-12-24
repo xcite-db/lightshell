@@ -60,6 +60,8 @@ export interface WorkPatch {
   mirrored?: string | null;
   /** Where the work stands; null takes it away. */
   progress?: WorkProgress | null;
+  /** Progress as an agent reported it: put together with what was recorded before, see mergeProgress. */
+  report?: WorkProgress;
   /** A line for the item's log. */
   note?: string;
 }
@@ -225,10 +227,67 @@ export function formatProgress(p: WorkProgress): string[] {
 }
 
 function cleanProgress(p: WorkProgress): WorkProgress | undefined {
-  const steps = (Array.isArray(p.steps) ? p.steps : []).map((x) => ({ text: oneLine(x?.text).slice(0, 300), done: !!x?.done })).filter((x) => x.text).slice(0, 60);
+  const steps = (Array.isArray(p.steps) ? p.steps : []).map((x) => ({ text: oneLine(x?.text).slice(0, 300), done: !!x?.done })).filter((x) => x.text).slice(0, 200);
   const problems = (Array.isArray(p.problems) ? p.problems : []).map((x) => oneLine(x).slice(0, 600)).filter(Boolean).slice(0, 20);
   const standing = String(p.standing ?? '').trim().slice(0, 2000);
   return steps.length || problems.length || standing ? { steps, problems, standing } : undefined;
+}
+
+const SMALL = new Set(['a', 'an', 'the', 'and', 'or', 'of', 'in', 'on', 'to', 'for', 'with', 'is', 'are', 'it', 'its', 'by', 'at', 'as', 'all']);
+const wordsOf = (text: string): string[] => [...new Set(text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])].filter((w) => !SMALL.has(w));
+
+/** How sure it is that two wordings mean the same step: 0 when they are taken for two. */
+function sameStep(a: string, b: string): number {
+  const [x, y] = [wordsOf(a), wordsOf(b)];
+  if (x.join(' ') === y.join(' ')) return x.length || a === b ? 2 : 0;
+  const plain = (w: string[]) => w.filter((t) => !/^\d+$/.test(t)).join(' ');
+  // "Phase 1" and "Phase 2" are two steps, however much alike.
+  if (plain(x) === plain(y)) return 0;
+  const both = x.filter((w) => y.includes(w)).length;
+  const alike = (2 * both) / (x.length + y.length);
+  // One is the other with something said after it.
+  const within = Math.min(x.length, y.length) >= 3 && both === Math.min(x.length, y.length);
+  return within ? Math.max(alike, 0.7) : alike >= 0.7 ? alike : 0;
+}
+
+/**
+ * What an agent reports, put together with what was recorded before. An agent writes its steps
+ * anew each time, and leaves out, sums up or rewords what is behind it, more so once its context
+ * was compacted. A finished step is a fact: it stays, in its place and its words, whether or not
+ * the report has it. What is still to be done is the agent's plan, and is as the report says.
+ */
+export function mergeProgress(had: WorkProgress | undefined, now: WorkProgress | undefined): WorkProgress | undefined {
+  if (!had || !now) return now ?? had;
+  const steps = now.steps.map((s) => ({ ...s }));
+  /** For each step there was, the one of the report that is the same. */
+  const became = new Map<number, (typeof steps)[number]>();
+  const taken = new Set<(typeof steps)[number]>();
+  const pairs = had.steps
+    .flatMap((o, i) => steps.map((s) => ({ i, s, sure: o.text === s.text ? 3 : o.done && !s.done ? 0 : sameStep(o.text, s.text) })))
+    // (A finished step is only opened again by its own words: anything less is more likely another step.)
+    .filter((p) => p.sure > 0)
+    .sort((a, b) => b.sure - a.sure);
+  for (const { i, s } of pairs) {
+    if (became.has(i) || taken.has(s)) continue;
+    became.set(i, s);
+    taken.add(s);
+    if (had.steps[i].done && s.done) s.text = had.steps[i].text;
+  }
+  had.steps.forEach((o, i) => {
+    if (became.has(i) || !o.done) return;
+    // After the step it came after.
+    let at = 0;
+    for (let j = i - 1; j >= 0; j--) {
+      const before = became.get(j);
+      if (!before) continue;
+      at = steps.indexOf(before) + 1;
+      break;
+    }
+    const kept = { ...o };
+    steps.splice(at, 0, kept);
+    became.set(i, kept);
+  });
+  return { ...now, steps };
 }
 
 export function formatWork(w: Stored): string {
@@ -353,6 +412,7 @@ export function updateWork(root: string, id: number, patch: WorkPatch): Promise<
     if (patch.rank !== undefined && Number.isFinite(Number(patch.rank))) item.rank = Number(patch.rank);
     if (patch.priority !== undefined) item.priority = cleanPriority(patch.priority);
     if (patch.issue !== undefined) item.issue = patch.issue && Number.isInteger(patch.issue) && patch.issue > 0 ? patch.issue : undefined;
+    if (patch.report) item.progress = mergeProgress(item.progress, cleanProgress(patch.report));
     if (patch.progress !== undefined) item.progress = patch.progress ? cleanProgress(patch.progress) : undefined;
     for (const k of ['plan', 'tab', 'branch', 'base', 'mirrored'] as const) {
       if (patch[k] !== undefined) item[k] = oneLine(patch[k]) || undefined;
@@ -608,7 +668,7 @@ function itemBrief(w: WorkItem, full: boolean): string[] {
 /** How an agent is asked to keep the lasting record, in the same words for every agent. */
 export const KEEPING = (file: string, found: 'queue' | 'fix' = 'queue'): string =>
   [
-    `Keep the record of this work up to date as you go, so that it can be carried on in a new session that remembers nothing of this one. It is the file ${file} in the project's main folder: under "## Progress", a task list of the steps ("- [x] done", "- [ ] still to do") and a line "- Problem: ..." for anything unexpected that stands in the way.`,
+    `Keep the record of this work up to date as you go, so that it can be carried on in a new session that remembers nothing of this one. It is the file ${file} in the project's main folder: under "## Progress", a task list of the steps ("- [x] done", "- [ ] still to do"; what is done stays in the list, in its words) and a line "- Problem: ..." for anything unexpected that stands in the way.`,
     'Write the steps once you know them. After that, update the record only when something that matters changes (a problem turns up or is solved, the steps themselves change, a large part is finished) and before you end a long stretch of work: not after every small step. If you have tools for the work queue, use its progress tool for this instead of editing the file.',
     `Keep to what the item asks. When you come across other work that needs doing, do not do it now: add it to the work queue as a new item. ${foundWords(found)} Leave the plan and the other items as they are unless you are asked to plan.`,
   ].join('\n');

@@ -84,7 +84,7 @@ import { mirrorWork } from './mirror.js';
 import { guessTest, TestRuns } from './worktest.js';
 import { scanBrief, scanWork, takeDoc } from './workscan.js';
 import { plannedWords } from './worktools.js';
-import { holdAsk, parseReport, progressSum, reportAsk, runNote, START_AFTER, startAsk, tellAsk, TurnWatch } from './workwatch.js';
+import { holdAsk, parseReport, progressSum, reportAsk, runNote, START_AFTER, startAsk, tellAsk, toolLabel, TurnWatch } from './workwatch.js';
 import {
   ghAccount,
   ghClone,
@@ -237,6 +237,9 @@ const CARRY_ON =
   'A command, background task or subagent that was running at that moment was stopped and may have to be started again. Carry on from where you were.';
 const key = (proj: string, tab: string) => `${proj}#${tab}`;
 
+/** The name a Tasks tab starts with; a project mostly has one, which needs no number. */
+const tasksTitle = (n: number): string => (n > 1 ? `tasks ${n}` : 'tasks');
+
 export class Manager {
   private sessions = new Map<string, ShellSession>();
   private running = new Map<string, Running>();
@@ -290,6 +293,7 @@ export class Manager {
       if (quota) this.quota.set(id, quota);
     }
     this.recover();
+    this.renameWorkTabs();
     // After the browsers have had a moment to connect: they are told what happens as it does.
     setTimeout(() => this.carryOn(), 1500).unref();
     const shortest = Math.min(AGENT_IDLE_MS || Infinity, BROWSER_IDLE_MS || Infinity);
@@ -297,6 +301,15 @@ export class Manager {
       this.sweeper = setInterval(() => this.sweep(), Math.max(1000, Math.min(LOW_MEMORY ? PRESSED_IDLE_MS / 2 : 60_000, shortest / 2)));
       this.sweeper.unref();
     }
+  }
+
+  /** Tasks tabs were called Work before: one that still has the name it was given then gets the new one. */
+  private renameWorkTabs(): void {
+    for (const p of this.store.listProjects())
+      for (const t of this.store.listTabs(p.id)) {
+        const n = t.type === 'work' && /^work (\d+)$/.exec(t.title)?.[1];
+        if (n) void this.saveTab({ ...t, title: tasksTitle(Number(n)) });
+      }
   }
 
   /** Commands left open by a crash or reboot are closed as interrupted. */
@@ -388,6 +401,19 @@ export class Manager {
     then();
   }
 
+  /** What an agent waits for the user to allow or answer, in a few words. */
+  private asksOf(k: string): string | undefined {
+    if (!this.agents.get(k)?.alive) return undefined;
+    for (const e of this.tools.get(k)?.values() ?? []) {
+      if (e.k !== 'tool' || e.perm !== 'pending') continue;
+      const input = (e.input && typeof e.input === 'object' ? e.input : {}) as { questions?: { question?: unknown }[] };
+      const question = Array.isArray(input.questions) ? input.questions[0]?.question : undefined;
+      const text = typeof question === 'string' ? question : e.name === 'ExitPlanMode' ? 'It has a plan for you to approve' : (e.permTitle ?? `It asks to use ${toolLabel(e.name, e.input)}`);
+      return text.replace(/\s+/g, ' ').trim().slice(0, 200);
+    }
+    return undefined;
+  }
+
   projectsView(): ProjectView[] {
     return this.store
       .listProjects()
@@ -410,7 +436,8 @@ export class Manager {
           tabs: ordered.map((t) => {
             const k = key(p.id, t.id);
             const bg = t.type === 'claude' ? this.agents.get(k)?.taskList?.filter((x) => x.status === 'running' && x.background).length : 0;
-            return { ...t, busy: this.isBusy(k), ...(bg ? { bg } : {}) };
+            const asks = t.type === 'claude' ? this.asksOf(k) : undefined;
+            return { ...t, busy: this.isBusy(k), ...(bg ? { bg } : {}), ...(asks ? { asks } : {}) };
           }),
         };
       });
@@ -459,7 +486,8 @@ export class Manager {
     }
     const p: ProjectMeta = { id: newId(), name, root: dir, tabOrder: [], created: Date.now() };
     await this.store.putProject(p);
-    await this.createTab(p.id);
+    // What there is to do comes first; a shell or an agent is opened from there.
+    await this.createTab(p.id, undefined, 'work');
     return { proj: p.id, warning };
   }
 
@@ -586,7 +614,7 @@ export class Manager {
       id: newId(),
       proj,
       type: kind,
-      title: title?.trim() || `${ai ? ai.name.toLowerCase() : kind} ${count + 1}`,
+      title: title?.trim() || (kind === 'work' ? tasksTitle(count + 1) : `${ai ? ai.name.toLowerCase() : kind} ${count + 1}`),
       cwd: cwd ?? p.root,
       ...(ai && ai.id !== DEFAULT_AGENT ? { agent: ai.id } : {}),
       nextSeq: 1,
@@ -1891,7 +1919,7 @@ export class Manager {
     return w;
   }
 
-  /** The Work tabs hear that an agent is at something, but not of every single call: at once, then every few seconds, the last call included. */
+  /** The Tasks tabs hear that an agent is at something, but not of every single call: at once, then every few seconds, the last call included. */
   private activityTick(proj: string): void {
     const wait = 5000 - (Date.now() - (this.activityTold.get(proj) ?? 0));
     if (wait > 0) {
@@ -2036,7 +2064,7 @@ export class Manager {
         this.watches.get(k)?.end();
         const progress = parseReport(aside.text);
         if (progress) {
-          await updateWork(root, aside.item, { progress });
+          await updateWork(root, aside.item, { report: progress });
           this.watches.get(k)?.recorded();
         }
         else await updateWork(root, aside.item, { note: 'Asked where the work stands, the agent gave no answer that could be recorded.' });
@@ -2097,12 +2125,12 @@ export class Manager {
       },
       note: (n, text) => updateWork(root, n, { note: text }).then(told),
       progress: async (n, progress) => {
-        // Recording how an item goes is working on it: an item nobody has becomes this session's, so the Work tab shows it as being done.
+        // Recording how an item goes is working on it: an item nobody has becomes this session's, so the Tasks tab shows it as being done.
         if (tab) {
           const had = (await listWork(root)).find((w) => w.id === n);
           if (had && had.status !== 'done' && had.tab !== tab && (had.status === 'todo' || !had.tab || !this.store.getTab(proj, had.tab))) await this.giveItem(proj, n, tab);
         }
-        return updateWork(root, n, { progress }).then((w) => {
+        return updateWork(root, n, { report: progress }).then((w) => {
           if (tab) {
             this.watches.get(key(proj, tab))?.recorded();
             this.progressSeen.set(`${proj}#${n}`, progressSum(w.progress));
@@ -2755,6 +2783,8 @@ export class Manager {
       tools.set(id, next);
       this.store.putEvent(proj, tab, next);
       this.broadcast({ type: 'claudeEvent', proj, tab, event: next });
+      // Whether it waits for the user is shown wherever its tab is.
+      if (patch.perm) this.announce();
       this.agentUsed.set(k, Date.now());
       // A call that has its result is not changed again; a long session would otherwise hold every result it ever got.
       if (next.result === undefined || tools.size <= KEEP_TOOLS * 2) return;

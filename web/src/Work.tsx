@@ -1,4 +1,4 @@
-// A Work tab: what is being done in the project, what comes next, and the plans it belongs to.
+// A Tasks tab (of the type `work`): what is being done in the project, what comes next, and the plans it belongs to.
 //
 // Everything shown is read from files in the project's folder (.lightshell/work/ for the items,
 // .lightshell/plans/ for the plans), through the server, so it can be kept in git and read by any
@@ -14,12 +14,13 @@
 // A plan is the lasting memory of a line of work; a session is the passing one. A session can be
 // started on a plan or an item at any time and is told where things stand from the files.
 
-import { useEffect, useMemo, useState, type DragEvent, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from 'react';
 import type { WorkFilter, WorkItem, WorkPlan, WorkPriority, WorkStatus } from '../../server/src/protocol.ts';
 import { ago } from './Changes.tsx';
 import { conn, useConn, type WorkAnswer } from './conn.ts';
 import { hub, useWant, type WorkWant } from './hub.ts';
-import { AskNow, Console, evidenceOf, fits, OpenSession, Pace, Runner, RunStrip, Scan, Tests, typed, useAgent, useStart, useWork, Vitals, type Act, type OnNewTab, type TabView } from './WorkShared.tsx';
+import { Commits, Composer, headline, Idle, OpenFirst, Tiles, Waiting } from './Dash.tsx';
+import { AskNow, Card, Console, evidenceOf, fits, OpenSession, Pace, Runner, RunStrip, Scan, Tests, typed, useAgent, useStart, useWork, Vitals, type Act, type OnNewTab, type TabView } from './WorkShared.tsx';
 import { Doc, ItemPanel, Problems, SetupPanel, StepList, TitleField } from './WorkPanel.tsx';
 import { BurnUp, Dial, finishedAt, FlowBar, logLine, PlanLine, Segments, STATUSES, statusLabel, StatusMark, stepParts, type Part } from './WorkViz.tsx';
 import './work.css';
@@ -31,7 +32,7 @@ interface Shown {
   plan: string | null;
   setup: boolean;
 }
-/** What each Work tab was showing, so it is there again when the tab is come back to. */
+/** What each Tasks tab was showing, so it is there again when the tab is come back to. */
 const lastShown = new Map<string, Shown>();
 
 const VIEWS: { id: View; label: string }[] = [
@@ -54,6 +55,8 @@ interface Ctx {
   act: Act;
   open: (w: WorkWant) => void;
   onNewTab: OnNewTab;
+  setProblem: (p: string | null) => void;
+  onAdded: (w: WorkItem) => void;
   current: number | null;
   /** An agent is at work on it at this moment, whatever its status says of it. */
   live: (w: WorkItem) => boolean;
@@ -121,7 +124,7 @@ export function WorkPane({ proj, tab, tabs, onNewTab }: { proj: string; tab: Tab
     await act('move', { q: 'update', item: w.id, rank: a });
   };
 
-  const ctx: Ctx | undefined = data && { proj, data, items, plans, tab, tabs, busy, act, open, onNewTab, current: item?.id ?? null, live, tabOf, planOf };
+  const ctx: Ctx | undefined = data && { proj, data, items, plans, tab, tabs, busy, act, open, onNewTab, setProblem, onAdded: setAdded, current: item?.id ?? null, live, tabOf, planOf };
   const close = () => set({ item: null, setup: false });
 
   return (
@@ -143,16 +146,19 @@ export function WorkPane({ proj, tab, tabs, onNewTab }: { proj: string; tab: Tab
             </button>
           ))}
         </nav>
-        <form
-          className="wk-add"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void add();
-          }}
-        >
-          <span aria-hidden="true">+</span>
-          <input value={adding} onChange={(e) => setAdding(e.target.value)} placeholder={plan ? `Add to ${plan.title}  #tag  !high` : 'Add something to do  #tag  !high'} title="Type what is to be done and press Enter. Words that start with # become its tags; !high or !low sets its priority." aria-label={plan ? `Add an item to the plan ${plan.title}` : 'Add an item to the work queue'} disabled={busy === 'add'} />
-        </form>
+        {/* The Overview has a box of its own, which also starts sessions. */}
+        {shown.view !== 'overview' && (
+          <form
+            className="wk-add"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void add();
+            }}
+          >
+            <span aria-hidden="true">+</span>
+            <input value={adding} onChange={(e) => setAdding(e.target.value)} placeholder={plan ? `Add to ${plan.title}  #tag  !high` : 'Add something to do  #tag  !high'} title="Type what is to be done and press Enter. Words that start with # become its tags; !high or !low sets its priority." aria-label={plan ? `Add an item to the plan ${plan.title}` : 'Add an item to the work queue'} disabled={busy === 'add'} />
+          </form>
+        )}
         <button className="ghost small wk-gear" aria-pressed={shown.setup} onClick={() => set({ setup: !shown.setup, item: null })}>
           Settings
         </button>
@@ -224,32 +230,12 @@ function PlanChip({ p, open }: { p: WorkPlan | undefined; open: (w: WorkWant) =>
   );
 }
 
-function Card({ title, note, count, children, className }: { title: string; note?: ReactNode; count?: number; children: ReactNode; className?: string }) {
-  return (
-    <section className={`wk-card ${className ?? ''}`} aria-label={title}>
-      <h3>
-        {title}
-        {count !== undefined && <span className="num">{count}</span>}
-        {note && <span className="note">{note}</span>}
-      </h3>
-      {children}
-    </section>
-  );
-}
-
-/** How it is going in one sentence. */
-function headline(working: number, review: number, stalled: number, todo: number): string {
-  if (working && review) return `${working === 1 ? 'One piece' : `${working} pieces`} of work under way, ${review} waiting for you`;
-  if (working) return `${working === 1 ? 'One piece' : `${working} pieces`} of work under way`;
-  if (review) return `${review} waiting for you, no agent at work`;
-  if (stalled) return `${stalled} started, no agent at work`;
-  if (todo) return `No agent at work, ${todo} to do`;
-  return 'Everything is done';
-}
-
 /** How things are going, without asking anyone. */
 function Overview(ctx: Ctx & { onBoard: () => void; onSetup: () => void }) {
-  const { proj, data, items, plans, tab, tabs, busy, act, open, onNewTab, current, live, tabOf, planOf, onBoard, onSetup } = ctx;
+  const { proj, data, items, plans, tab, tabs, busy, act, open, onNewTab, setProblem, onAdded, current, live, tabOf, planOf, onBoard, onSetup } = ctx;
+  const c = useConn();
+  const root = c.projects.find((p) => p.id === proj)?.root ?? tab.cwd;
+  const tests = useRef<HTMLDivElement>(null);
   // A session may have several; what it is seen doing is shown once, with the one it was at last.
   const doing = items.filter(live).sort((a, b) => b.updated - a.updated);
   const stalled = items.filter((w) => w.status === 'doing' && !live(w));
@@ -257,7 +243,7 @@ function Overview(ctx: Ctx & { onBoard: () => void; onSetup: () => void }) {
   const todo = items.filter((w) => w.status === 'todo');
   const found = todo.filter((w) => /— Added by /.test(w.log[0] ?? '') && Date.now() - w.created < 24 * 3600_000);
   const taken = new Set(doing.map((w) => w.tab));
-  const other = tabs.filter((t) => t.type === 'claude' && t.busy && !taken.has(t.id));
+  const other = tabs.filter((t) => t.type === 'claude' && t.busy && !t.asks && !taken.has(t.id)); // one that waits for an answer is listed as that
   /** The item a session had last that waits to be looked at: what it is most likely back at, though nothing says so. */
   const lastOf = (t: TabView) => review.filter((w) => w.tab === t.id).sort((a, b) => b.updated - a.updated)[0];
   const troubles = [...doing, ...stalled].reduce((n, w) => n + (w.progress?.problems.length ?? 0), 0);
@@ -275,29 +261,25 @@ function Overview(ctx: Ctx & { onBoard: () => void; onSetup: () => void }) {
     [items],
   );
 
-  if (!items.length && !plans.length)
-    return (
-      <div className="wk-page wk-empty">
-        <h2>Nothing planned yet</h2>
-        <p>Write the first thing to do in the box above, or start from what the project already holds. Each item is a small text file in the project that you can commit and any agent can read.</p>
-        <Scan proj={proj} tab={tab} busy={busy} act={act} open={open} onNewTab={onNewTab} />
-        {other.map((t) => (
-          <Live key={t.id} ctx={ctx} t={t} />
-        ))}
-      </div>
-    );
+  const asking = tabs.filter((t) => t.asks).length;
+  const working = [...doing.map((w) => tabOf(w)), ...other].filter((t) => !t?.asks).length;
+  const empty = !items.length && !plans.length;
 
   return (
     <div className="wk-page">
       <section className="wk-hero" aria-label="In all">
-        <h2>{headline(doing.length + other.length, review.length, stalled.length, todo.length)}</h2>
+        <h2>{headline(working, asking, review.length, stalled.length, todo.length, items.length)}</h2>
+        <Tiles proj={proj} root={root} data={data} onBoard={onBoard} onTests={() => tests.current?.scrollIntoView({ block: 'center', behavior: 'smooth' })} />
+        <Composer proj={proj} root={root} tabs={tabs} busy={busy} act={act} onAdded={onAdded} onNewTab={onNewTab} setProblem={setProblem} />
+        {tabs.every((t) => t.type === 'work') && <OpenFirst onNewTab={onNewTab} />}
         {troubles > 0 && (
           <p className="wk-trouble">
             <span aria-hidden="true">⚠</span> {plural(troubles, 'open problem')} written down by the agents
           </p>
         )}
-        {items.length > 0 && <FlowBar items={items} onPick={onBoard} />}
       </section>
+
+      <Waiting proj={proj} root={root} data={data} tabs={tabs} review={review} current={current} open={open} />
 
       {doing.map((w, i) => (
         <Live key={w.file} ctx={ctx} t={tabOf(w)!} w={w} again={doing.slice(0, i).some((x) => x.tab === w.tab)} />
@@ -308,33 +290,6 @@ function Overview(ctx: Ctx & { onBoard: () => void; onSetup: () => void }) {
 
       <div className="wk-cols">
         <div>
-          {review.length > 0 && (
-            <Card title="Waiting for you" count={review.length}>
-              <ul className="wk-list">
-                {review.map((w) => {
-                  const ev = evidenceOf(w);
-                  const steps = w.progress?.steps ?? [];
-                  const left = steps.filter((s) => !s.done).length;
-                  return (
-                    <li key={w.file} className={w.id === current ? 'current' : ''}>
-                      <Dial parts={stepParts(w)} size={36} label={steps.length ? `${steps.length - left} of ${steps.length} steps done` : 'No steps written down'} />
-                      <div>
-                        <button className="wk-open" onClick={() => open({ item: w.id })}>
-                          <span className="wk-id">{w.id}</span> {w.title}
-                        </button>
-                        <span className="muted">{[steps.length ? (left ? `${plural(left, 'step')} not done` : 'every step done') : '', ev?.text, ago(w.updated)].filter(Boolean).join(' · ')}</span>
-                        <Problems list={w.progress?.problems} />
-                      </div>
-                      <button className="primary small" title="See what it changed, then accept it or send it back" onClick={() => open({ item: w.id })}>
-                        Review
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            </Card>
-          )}
-
           {stalled.length > 0 && (
             <Card title="Started, nobody on it now" count={stalled.length}>
               <ul className="wk-list">
@@ -366,7 +321,14 @@ function Overview(ctx: Ctx & { onBoard: () => void; onSetup: () => void }) {
             </Card>
           )}
 
-          <Card title="Lines of work" note={<Legend />}>
+          {empty && (
+            <Card title="Fill the queue from what is there" note={<span className="muted">to follow a larger piece of work here</span>}>
+              <Scan proj={proj} tab={tab} busy={busy} act={act} open={open} onNewTab={onNewTab} />
+            </Card>
+          )}
+
+          {!empty && <Card title="Lines of work" note={<Legend />}>
+            {items.length > 0 && <FlowBar items={items} onPick={onBoard} />}
             <div className="wk-map">
               {lines.map((p) => (
                 <Line key={p.id} ctx={ctx} title={p.title} items={items.filter((w) => w.plan === p.id)} onTitle={() => open({ plan: p.id })} />
@@ -374,13 +336,17 @@ function Overview(ctx: Ctx & { onBoard: () => void; onSetup: () => void }) {
               {loose.length > 0 && <Line ctx={ctx} title={lines.length ? 'In no plan' : 'The queue'} items={loose} onTitle={onBoard} />}
               {!lines.length && !loose.length && <p className="muted">No active plan has items yet.</p>}
             </div>
-          </Card>
+          </Card>}
+
+          <Idle proj={proj} data={data} tabs={tabs} />
+
+          <Commits proj={proj} />
 
           <Growth items={items} />
         </div>
 
         <div>
-          <Card title="Next" count={todo.length}>
+          {!empty && <Card title="Next" count={todo.length}>
             {todo.length > 0 ? (
               <ol className="wk-next">
                 {todo.slice(0, 5).map((w) => (
@@ -404,11 +370,14 @@ function Overview(ctx: Ctx & { onBoard: () => void; onSetup: () => void }) {
               </button>
             )}
             {todo.length > 0 && <Runner tab={tab} tabs={tabs} data={data} filter={{}} words="" busy={busy} act={act} open={open} onNewTab={onNewTab} />}
-          </Card>
+          </Card>}
 
-          <Card title="Tests">
-            <Tests proj={proj} data={data} busy={busy} act={act} onSetup={onSetup} />
-          </Card>
+          <div ref={tests}>
+            <Card title="Tests">
+              <Tests proj={proj} data={data} busy={busy} act={act} onSetup={onSetup} />
+            </Card>
+          </div>
+
 
           {found.length > 0 && (
             <Card title="Found along the way" count={found.length}>
@@ -427,7 +396,7 @@ function Overview(ctx: Ctx & { onBoard: () => void; onSetup: () => void }) {
             </Card>
           )}
 
-          <Card title="What happened">
+          {story.length > 0 && <Card title="What happened">
             <ol className="wk-story">
               {story.map((l, i) => (
                 <li key={i}>
@@ -441,7 +410,7 @@ function Overview(ctx: Ctx & { onBoard: () => void; onSetup: () => void }) {
                 </li>
               ))}
             </ol>
-          </Card>
+          </Card>}
         </div>
       </div>
     </div>
@@ -549,6 +518,11 @@ function Live({ ctx, t, w, last, again }: { ctx: Ctx; t: TabView; w?: WorkItem; 
         ) : (
           <p className="muted" title="A question that is only answered needs no item. Once the session changes a file of the project, what was asked of it becomes an item.">
             No item yet: it has changed nothing so far.
+          </p>
+        )}
+        {t.asks && (
+          <p className="wk-trouble">
+            <span aria-hidden="true">?</span> It has stopped until you answer.
           </p>
         )}
         <Problems list={w?.progress?.problems} />
@@ -1034,7 +1008,7 @@ export function WorkStrip({ proj, tab }: { proj: string; tab: TabView }) {
         const now = parts.find((p) => p.s === 'doing');
         const problems = w.progress?.problems ?? [];
         return (
-          <button key={w.file} className="strip-item" onClick={() => hub.openWork({ item: w.id })} title="Show this item in the Work tab">
+          <button key={w.file} className="strip-item" onClick={() => hub.openWork({ item: w.id })} title="Show this item in the Tasks tab">
             <StatusMark s={w.status} live={w.status === 'doing' && tab.busy} /> <span className="strip-title">{w.title}</span>
             <Segments parts={parts} />
             {now && <span className="muted strip-now">{now.text}</span>}

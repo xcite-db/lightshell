@@ -21,7 +21,7 @@ const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
 const failed = (err: unknown) => ({ content: [{ type: 'text' as const, text: err instanceof Error ? err.message : String(err) }], isError: true });
 
 const instructions = (work: WorkApi): string => [
-  "These tools read and add to the project's work queue, which the user sees in a Work tab: the things to do, each with a status (todo, doing, review, done) and tags.",
+  "These tools read and add to the project's work queue, which the user sees in a Tasks tab: the things to do, each with a status (todo, doing, review, done) and tags.",
   'When you come across work that is outside what you were asked to do, add it as an item instead of doing it.',
   'Statuses are set by the user and by what git shows, not by you; use note to record what you did or found on an item. The one exception is take: whenever you start on work that is an item of the queue (the user names it, asks for whatever is next, or describes the same work), call take first, so the item is marked as being done by this session and you are told where it stands; when you go through several items, take each as you come to it. The queue and the plans are not only what was formally declared: asking you in the conversation to do something is queueing it, and talking a piece of work through with you is planning it. So work the user asks for in the conversation is in the queue too: when a request means changing the project (a feature, a fix, a refactoring) and is not an item yet, call take with a title for it before you start, then record its progress like any item; when it carries on with an item you had before (more on it, a correction to it), take that item again by its number instead. A question you only answer, or something you only look up, needs no item.',
   'While you work on an item, record its progress with the progress tool: the steps as soon as you know them, at the start of the work, so the user sees it has begun; after that only when something that matters changes (a problem turns up or is solved, the steps change, a large part is finished) or when you are told it is due; and once more when the work is finished, with every step marked done. Do not call it after every small step: each call costs the user time and money. The user watches it to see how the work is going, and a later session carries on from it.',
@@ -92,17 +92,20 @@ export function workTools(work: WorkApi) {
       ),
       tool(
         'progress',
-        'Record where the work on an item stands, replacing what was recorded before: every step with whether it is done, and what unexpectedly stands in the way. Call it once the steps are known, when a problem turns up or is solved, when a large part is finished, and when you are told it is due; not after every small step.',
+        'Record where the work on an item stands: the steps with whether each is done, and what unexpectedly stands in the way. The user follows this list, so keep it steady: use the same words for a step from one record to the next, and add steps instead of rewriting the list. Finished steps recorded before stay in it by themselves; the steps still to do are replaced by the ones you give. Call it once the steps are known, when a problem turns up or is solved, when a large part is finished, and when you are told it is due; not after every small step.',
         {
           item: z.number().int().describe("The item's number."),
-          steps: z.array(z.object({ text: z.string().describe('The step, in a few words.'), done: z.boolean() })).describe('All the steps in order, done and not done: the parts and milestones the work really has. A long step is broken into its parts, so that the one being worked on shows.'),
+          steps: z.array(z.object({ text: z.string().describe('The step, in a few words.'), done: z.boolean() })).describe('The steps in order: the parts and milestones the work really has. All that are still to do, and those finished since the last record; ones recorded as finished before may be left out. A long step is broken into its parts, so that the one being worked on shows.'),
           problems: z.array(z.string()).optional().describe('What is holding the work up now, such as a bug being chased: what it is, what was tried, what is tried next. Leave out the solved ones.'),
           standing: z.string().optional().describe('One or two sentences: what is being done right now and, if it is taking long, why.'),
         },
         async ({ item, steps, problems, standing }) => {
           try {
-            await work.progress(item, { steps, problems: problems ?? [], standing: standing ?? '' });
-            return text('Recorded.');
+            const w = await work.progress(item, { steps, problems: problems ?? [], standing: standing ?? '' });
+            // What is in the record in other words than were given, so that the next report can use them.
+            const given = new Set(steps.map((s) => s.text.trim()));
+            const kept = (w.progress?.steps ?? []).filter((s) => s.done && !given.has(s.text));
+            return text(kept.length ? `Recorded. These steps were recorded as finished before and stay as they are:\n${kept.map((s) => `- ${s.text}`).join('\n')}` : 'Recorded.');
           } catch (err) {
             return failed(err);
           }

@@ -1,4 +1,4 @@
-// What the views and panels of the Work tab share: reading the work, words for it, and the
+// What the views and panels of the Tasks tab share: reading the work, words for it, and the
 // controls that hand it to agents.
 
 import { useEffect, useRef, useState, type ReactNode } from 'react';
@@ -13,14 +13,18 @@ export type Ask = Parameters<typeof conn.work>[1];
 export type Act = (what: string, ask: Ask) => Promise<WorkAnswer>;
 export type OnNewTab = (kind: TabType, cwd?: string, options?: NewTabOptions) => void;
 
-/** A branch name for the work on an item: work-12-fix-the-login-page. */
-export function workBranch(w: WorkItem): string {
-  const words = w.title
+/** The words of a title as they can stand in a branch name. */
+export const branchWords = (title: string): string =>
+  title
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 40)
     .replace(/-+$/, '');
+
+/** A branch name for the work on an item: work-12-fix-the-login-page. */
+export function workBranch(w: WorkItem): string {
+  const words = branchWords(w.title);
   return `work-${w.id}${words ? `-${words}` : ''}`;
 }
 
@@ -55,6 +59,19 @@ export function evidenceOf(w: WorkItem): { text: string; odd?: string } | undefi
   if (w.status === 'done' && !e.merged) return { text, odd: 'It is marked done, but its commits are not in the default branch yet.' };
   if (w.status === 'doing' && e.merged) return { text, odd: 'Its commits are already in the default branch.' };
   return { text };
+}
+
+export function Card({ title, note, count, children, className }: { title: string; note?: ReactNode; count?: number; children: ReactNode; className?: string }) {
+  return (
+    <section className={`wk-card ${className ?? ''}`} aria-label={title}>
+      <h3>
+        {title}
+        {count !== undefined && <span className="num">{count}</span>}
+        {note && <span className="note">{note}</span>}
+      </h3>
+      {children}
+    </section>
+  );
 }
 
 export const span = (since: number): string => ago(since).replace(' ago', '');
@@ -120,15 +137,18 @@ export function useWork(proj: string): WorkAnswer | undefined {
   return c.workData.get(proj);
 }
 
+const AGENT_KEY = 'lightshell.workAgent';
+
 /** The agents that can be given work, and the one picked. */
-export function useAgent(): { pick: ReactNode; agent: string | undefined; name: string } {
+export function useAgent(): { pick: ReactNode; agent: string | undefined; name: string; none?: string } {
   const c = useConn();
   const agents = (c.info?.agents ?? []).filter((a) => !a.unavailable);
-  const [agent, setAgent] = useState('');
+  // The one used last is most likely the one wanted next.
+  const [agent, setAgent] = useState(() => localStorage.getItem(AGENT_KEY) ?? '');
   const chosen = agents.find((a) => a.id === agent) ?? agents[0];
   const pick =
     agents.length > 1 ? (
-      <select value={chosen?.id ?? ''} onChange={(e) => setAgent(e.target.value)} aria-label="Which agent">
+      <select value={chosen?.id ?? ''} onChange={(e) => (setAgent(e.target.value), localStorage.setItem(AGENT_KEY, e.target.value))} aria-label="Which agent">
         {agents.map((a) => (
           <option key={a.id} value={a.id}>
             {a.name}
@@ -138,7 +158,9 @@ export function useAgent(): { pick: ReactNode; agent: string | undefined; name: 
     ) : (
       <span>{chosen?.name ?? 'an agent'}</span>
     );
-  return { pick, agent: chosen?.id, name: chosen?.name ?? 'an agent' };
+  // None can be used: why the first one cannot.
+  const none = chosen || !c.info ? undefined : (c.info.agents[0]?.unavailable ?? 'This server has no agent.');
+  return { pick, agent: chosen?.id, name: chosen?.name ?? 'an agent', none };
 }
 
 /** Hands something to a session that is open already: it knows what it has been doing, so it is told nothing. */
@@ -458,18 +480,7 @@ export function Mirror({ proj, data, busy, act }: { proj: string; data: WorkAnsw
 
 /** Opens a session of an agent on an item or a plan: a tab with what it needs to know written out. */
 export function useStart(proj: string, onNewTab: OnNewTab, setProblem: (p: string | null) => void) {
-  const pending = useRef<((dir: string) => void) | null>(null);
-  useEffect(
-    () =>
-      conn.tap((m) => {
-        if (m.type !== 'worktrees' || m.proj !== proj || !m.op || !pending.current) return;
-        const go = pending.current;
-        pending.current = null;
-        if (m.op.ok && m.op.added) go(m.op.added);
-        else setProblem(m.op.error ?? 'The worktree was not made.');
-      }),
-    [proj, setProblem],
-  );
+  const inWorktree = useWorktree(proj, setProblem);
   return async (what: { item?: WorkItem; plan?: WorkPlan }, agent: string | undefined, where: { cwd?: string; branch?: string }) => {
     const brief = await conn.work(proj, what.item ? { q: 'brief', item: what.item.id } : { q: 'brief', plan: what.plan?.id });
     if (!brief.ok || !brief.text) return setProblem(brief.error ?? 'The session could not be told where things stand.');
@@ -486,8 +497,27 @@ export function useStart(proj: string, onNewTab: OnNewTab, setProblem: (p: strin
       });
     setProblem(null);
     if (!where.branch) return start(where.cwd);
-    pending.current = start;
-    conn.send({ type: 'worktreeAdd', proj, name: where.branch });
+    inWorktree(where.branch, start);
+  };
+}
+
+/** Makes a worktree and goes on in it: a checkout of its own for a session, so it does not work in another's files. */
+export function useWorktree(proj: string, setProblem: (p: string | null) => void): (name: string, go: (dir: string) => void) => void {
+  const pending = useRef<((dir: string) => void) | null>(null);
+  useEffect(
+    () =>
+      conn.tap((m) => {
+        if (m.type !== 'worktrees' || m.proj !== proj || !m.op || !pending.current) return;
+        const go = pending.current;
+        pending.current = null;
+        if (m.op.ok && m.op.added) go(m.op.added);
+        else setProblem(m.op.error ?? 'The worktree was not made.');
+      }),
+    [proj, setProblem],
+  );
+  return (name, go) => {
+    pending.current = go;
+    conn.send({ type: 'worktreeAdd', proj, name });
   };
 }
 

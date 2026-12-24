@@ -1,4 +1,4 @@
-// What opens beside the views of a Work tab: one item with all there is to it, or the settings.
+// What opens beside the views of a Tasks tab: one item with all there is to it, or the settings.
 
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { WorkItem, WorkPlan, WorkPriority, WorkReview, WorkStatus } from '../../server/src/protocol.ts';
@@ -119,10 +119,17 @@ export function StepList({ w, few }: { w: WorkItem; few?: boolean }) {
   const parts = stepParts(w);
   if (!parts.length) return null;
   const now = parts.findIndex((p) => p.s !== 'done');
+  // The few: the one finished last, the one it is on and what follows. The rest is counted, so nothing seems to be gone.
   const from = few && !all ? Math.max(0, (now < 0 ? parts.length : now) - 1) : 0;
   const shown = few && !all ? parts.slice(from, from + 4) : parts;
+  const after = parts.length - from - shown.length;
   return (
     <div className="wk-steps">
+      {from > 0 && (
+        <button className="link wk-steps-more" onClick={() => setAll(true)} title="Show every step">
+          <StatusMark s="done" size={16} /> {from} more done before
+        </button>
+      )}
       <ol start={from + 1}>
         {shown.map((p, i) => (
           <li key={from + i} className={`s-${p.s}`} aria-current={p.s === 'doing' ? 'step' : undefined}>
@@ -131,9 +138,9 @@ export function StepList({ w, few }: { w: WorkItem; few?: boolean }) {
           </li>
         ))}
       </ol>
-      {few && parts.length > 4 && (
+      {few && (all ? parts.length > 4 : after > 0) && (
         <button className="link" onClick={() => setAll(!all)}>
-          {all ? 'Fewer steps' : `All ${parts.length} steps`}
+          {all ? 'Fewer steps' : `${after} more after these`}
         </button>
       )}
     </div>
