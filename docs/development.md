@@ -26,6 +26,7 @@ npm run test:claude -w server   # live Claude tab test; uses the signed-in accou
 - `server/src/files.ts`: folder listings, file contents, file changes and uploads for Files tabs
 - `server/src/git.ts`: what Changes tabs show and do (status, differences, commit, branches, push, pull, merge), and worktrees
 - `server/src/github.ts`: GitHub through `gh`: repositories, issues, pull requests, workflow runs
+- `server/src/xcitedb.ts`: connecting a project to XCiteDB, for those who ask for it; `web/src/Xcite.tsx` is its box, and `server/test/fake-xcitedb.ts` a pretend server to try it with
 - `server/src/suggest.ts`: commit messages written by Claude
 - `server/src/update.ts` and `server/updater.mjs`: looking for a newer lightshell, and the program that brings it in and starts the server again
 - `server/src/browser.ts`: the server-side browser behind Browser tabs

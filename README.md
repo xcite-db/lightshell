@@ -210,6 +210,7 @@ use Claude tabs.
 | [Tasks](docs/tasks.md) | The dashboard, the board, plans, and how agents report |
 | [Claude, Codex and other agents](docs/agents.md) | Permissions, models, sign-in, adding an agent of your own |
 | [GitHub](docs/github.md) | Issues, pull requests and Actions |
+| [XCiteDB](docs/xcitedb.md) | An optional database for your project |
 | [Working on lightshell itself](docs/development.md) | Development commands, how the code is laid out, what is missing |
 
 ## License

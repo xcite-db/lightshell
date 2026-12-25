@@ -13,7 +13,8 @@ something would be lost with it: a history, a running program, or text that was
 not saved or sent. Tabs that are in a worktree stand
 together, after the project's own. **New project** takes a folder that
 exists, makes a new one (with a git repository, and one on GitHub, if you
-like), or clones a repository; see [GitHub](github.md).
+like), or clones a repository; see [GitHub](github.md). It can also connect
+the project to [XCiteDB](xcitedb.md), if you want a database for it.
 
 In the project list, a project shows ● when it has changes to commit, and
 ↑ and ↓ with the number of commits to push and pull.

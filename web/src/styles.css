@@ -1121,6 +1121,15 @@ button.danger-text { color: var(--bad); }
 .issue-work .where { display: flex; align-items: center; gap: 6px; }
 .issue-work .badge { color: var(--muted); background: var(--raised); font-weight: 500; font-size: 11px; }
 .browser-bar button { white-space: nowrap; flex: none; }
+/* Connecting a project to XCiteDB. */
+.xcite-offer .muted { padding-left: 20px; }
+.xcite-offer a, .xcite-offer .link { color: inherit; text-decoration: underline; }
+.xcite-offer .link, .xcite-box .link { padding: 0; font-size: inherit; }
+.xcite-box { max-height: 76vh; overflow-y: auto; box-shadow: 0 16px 48px rgb(0 0 0 / 0.35); }
+.xcite-box .actions { display: flex; justify-content: flex-end; gap: 6px; }
+.xcite-box select { font: inherit; font-size: 12.5px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); }
+.xcite-box a { color: var(--accent); }
+.xcite-made { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; overflow-wrap: anywhere; }
 /* The quick switcher. */
 .palette-back { position: fixed; inset: 0; z-index: 50; display: flex; justify-content: center; align-items: flex-start; padding-top: 12vh; background: color-mix(in srgb, var(--bg) 55%, transparent); }
 .palette { display: flex; flex-direction: column; width: min(640px, calc(100vw - 32px)); max-height: 60vh; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); box-shadow: 0 16px 48px rgb(0 0 0 / 0.35); overflow: hidden; }

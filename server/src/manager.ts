@@ -37,7 +37,9 @@ import type {
   TabMeta,
   TabType,
   Worktree,
+  XciteAsk,
 } from './protocol.js';
+import { xciteCode, xciteConnect, xciteResend, xciteSignIn, xciteSignOut, xciteSignUp, xciteState } from './xcitedb.js';
 import { complete, type Completion } from './complete.js';
 import {
   addWorktree,
@@ -2359,6 +2361,41 @@ export class Manager {
         return told(p);
       },
     };
+  }
+
+  /** The user's XCiteDB account, and connecting a project to it. */
+  async xcite(proj: string, id: number, ask: XciteAsk): Promise<ServerMsg> {
+    try {
+      const { root } = this.project(proj);
+      let more: Partial<Extract<ServerMsg, { type: 'xciteAnswer' }>> = {};
+      switch (ask.q) {
+        case 'state':
+          break;
+        case 'signIn':
+          more.need = await xciteSignIn(String(ask.email ?? ''), String(ask.password ?? ''));
+          break;
+        case 'code':
+          await xciteCode(String(ask.code ?? ''));
+          break;
+        case 'signUp':
+          more = await xciteSignUp(String(ask.email ?? ''), String(ask.password ?? ''), String(ask.org ?? ''));
+          break;
+        case 'resend':
+          await xciteResend(String(ask.email ?? ''));
+          return { type: 'xciteAnswer', id, ok: true };
+        case 'signOut':
+          await xciteSignOut();
+          break;
+        case 'connect':
+          more.made = await xciteConnect(root, String(ask.name ?? ''), ask.org === undefined ? undefined : String(ask.org), ask.newOrg === undefined ? undefined : String(ask.newOrg));
+          return { type: 'xciteAnswer', id, ok: true, ...more };
+        default:
+          throw new Error('unknown question');
+      }
+      return { type: 'xciteAnswer', id, ok: true, ...more, state: more.need ? undefined : await xciteState(root) };
+    } catch (err) {
+      return { type: 'xciteAnswer', id, ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
   }
 
   async gh(proj: string | undefined, tab: string | undefined, id: number, ask: GhAsk): Promise<ServerMsg> {

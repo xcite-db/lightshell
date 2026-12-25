@@ -5,9 +5,9 @@
 
 import { execFileSync, fork, type ChildProcess } from 'node:child_process';
 import { get as httpsGet } from 'node:https';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join, relative, resolve } from 'node:path';
+import { delimiter, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { mergeProgress } from '../src/work.js';
 import { WebSocket } from 'ws';
@@ -19,6 +19,7 @@ import { commitPrompt, turnsOf, withIssue } from '../src/suggest.js';
 import { Lan, normalMac, parseProcArp, parseProcRoutes, subnetOf, type Found } from '../src/lan.js';
 import { isLoopback, isNearby, parseTrusted } from '../src/net.js';
 import type { Store } from '../src/store.js';
+import { FakeXcite } from './fake-xcitedb.js';
 import { selfSigned } from '../src/selfsign.js';
 import type { ClientMsg, CommandRec, ArchivedProject, ProjectView, ServerMsg } from '../src/protocol.js';
 
@@ -186,6 +187,16 @@ async function main(): Promise<void> {
     process.env.FAKE_GH_DIR = join(dataDir, 'github');
   }
   process.env.LIGHTSHELL_NO_FETCH = '1';
+  // So is XCiteDB, by a small server here; and bun, which would fetch its client, by a script that notes what it was asked.
+  const xcitedb = await new FakeXcite().start();
+  process.env.LIGHTSHELL_XCITEDB_URL = xcitedb.url;
+  if (!windows) {
+    const bin = join(dataDir, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'bun'), '#!/bin/sh\n[ -f fail ] && { echo "error: no network" >&2; exit 1; }\necho "$@" > bun-asked\n');
+    chmodSync(join(bin, 'bun'), 0o755);
+    process.env.PATH = `${bin}${delimiter}${process.env.PATH}`;
+  }
   // lightshell's own folder is played by a small checkout, so updating it changes nothing real.
   const selfUp = join(dataDir, 'self-upstream');
   const selfDir = join(dataDir, 'self');
@@ -1161,6 +1172,91 @@ async function main(): Promise<void> {
     check('a folder with files in it is not taken for a new one', !made.ok && /not empty/.test(made.error ?? ''), made);
     made = await make({ name: 'gone', root: join(dataDir, 'no-such-folder') });
     check('a project in a folder that does not exist is refused', !made.ok && /not a directory/.test(made.error ?? ''), made);
+    // ---- XCiteDB, for a project whose owner wants it ----
+    {
+      type Xcite = Extract<ServerMsg, { type: 'xciteAnswer' }>;
+      const newProject = async (name: string, files: Record<string, string>, git = true) => {
+        const root = join(dataDir, 'made', name);
+        const p = await make({ name, root, make: 'folder', git });
+        for (const [f, body] of Object.entries(files)) writeFileSync(join(root, f), body);
+        return { proj: p.proj!, root, env: join(root, '.env.local') };
+      };
+      const xcite = async (proj: string, ask: Extract<ClientMsg, { type: 'xcite' }>['ask']) => {
+        const id = ++asks;
+        const got = c.wait<Xcite>((m) => m.type === 'xciteAnswer' && m.id === id, 60_000);
+        c.send({ type: 'xcite', proj, id, ask });
+        return got;
+      };
+      const app = await newProject('app', { 'bun.lock': '', 'CLAUDE.md': 'Be kind.' });
+      check('a project that is not connected is left alone', !existsSync(app.env) && !existsSync(join(app.root, '.gitignore')) && readFileSync(join(app.root, 'CLAUDE.md'), 'utf8') === 'Be kind.');
+      let x = await xcite(app.proj, { q: 'state' });
+      check('nobody is signed in to XCiteDB at first', x.ok && !x.state?.email && x.state?.connected === false && x.state.server === xcitedb.url, x);
+      x = await xcite(app.proj, { q: 'connect', name: 'app', newOrg: 'Acme' });
+      check('connecting takes signing in', !x.ok && /Sign in/.test(x.error ?? '') && !xcitedb.projects.length, x);
+      const who = { email: 'ann@example.com', password: 'long enough' };
+      x = await xcite(app.proj, { q: 'signUp', ...who, org: 'Acme' });
+      check('an account is made, solving the check again when it got harder', x.ok && x.need === 'verify' && xcitedb.users.get(who.email)?.org === 'Acme', x);
+      x = await xcite(app.proj, { q: 'signIn', ...who });
+      check('which has to confirm its address first', x.ok && x.need === 'verify' && !x.state, x);
+      x = await xcite(app.proj, { q: 'resend', email: who.email });
+      check('the confirmation is sent again on request', x.ok && xcitedb.resent === 1, x);
+      x = await xcite(app.proj, { q: 'signUp', ...who, org: 'Acme' });
+      check('an address that has an account is told to sign in', !x.ok && /Sign in with it/.test(x.error ?? ''), x);
+      xcitedb.verify(who.email);
+      x = await xcite(app.proj, { q: 'signIn', email: who.email, password: 'wrong' });
+      check('a wrong password is refused', !x.ok && /not right/.test(x.error ?? ''), x);
+      x = await xcite(app.proj, { q: 'signIn', ...who });
+      const org = x.state?.orgs?.[0];
+      check('signing in shows the organizations', x.ok && x.state?.email === who.email && org?.name === 'Acme', x);
+
+      xcitedb.expire();
+      xcitedb.failKeys = 1;
+      x = await xcite(app.proj, { q: 'connect', name: 'app', org: org!.id });
+      check('keys that fail leave no half-written file', !x.ok && /Try again/.test(x.error ?? '') && !existsSync(app.env), x);
+      x = await xcite(app.proj, { q: 'connect', name: 'app', org: org!.id });
+      check('and the next try goes on with the same project', x.ok && xcitedb.projects.length === 1 && x.made?.id === xcitedb.projects[0].project_id && (windows || !x.made.warning), x);
+      const env = readFileSync(app.env, 'utf8');
+      check('the three keys are in .env.local, each named for what it is', /^XCITEDB_TEST_KEY=sk_test_/m.test(env) && !/^XCITEDB_API_KEY=/m.test(env) && /^XCITEDB_DEPLOY_KEY=sk_live_/m.test(env) && /^VITE_XCITEDB_PUBLIC_KEY=pk_live_/m.test(env) && env.includes(`XCITEDB_URL=${xcitedb.url}`), env);
+      check('with the password that is shown only once', env.includes(`XCITEDB_ADMIN_PASSWORD="s3cret'#x"`), env);
+      const status = execFileSync('git', ['status', '--porcelain', '-uall'], { cwd: app.root }).toString();
+      check('git does not see the keys', !status.includes('.env.local') && status.includes('.gitignore'), status);
+      if (!windows) check('nobody else on the computer can read them', (statSync(app.env).mode & 0o077) === 0);
+      const told = readFileSync(join(app.root, 'CLAUDE.md'), 'utf8');
+      check('Claude is told, below what the file said', told.startsWith('Be kind.\n\n') && told.includes('@xcitedbs/client/llms.txt') && !/[sp]k_(test|live)_\d/.test(told), told);
+      if (!windows) check('the client is added with the package manager in use', x.made?.client === true && readFileSync(join(app.root, 'bun-asked'), 'utf8').trim() === 'add @xcitedbs/client', x);
+      x = await xcite(app.proj, { q: 'connect', name: 'app', org: org!.id });
+      check('a connected project is not connected over', !x.ok && /not written over/.test(x.error ?? '') && readFileSync(app.env, 'utf8') === env && xcitedb.projects.length === 1, x);
+
+      const py = await newProject('py', { 'pyproject.toml': '', '.env.local': 'MINE=1', 'AGENTS.md': 'Hello.\n', 'CLAUDE.md': '@AGENTS.md\n' }, false);
+      x = await xcite(py.proj, { q: 'connect', name: 'py', newOrg: 'Second' });
+      check('a project that is not JavaScript gets no package', x.ok && x.made?.client === false && !x.made.warning && !existsSync(join(py.root, 'package.json')), x);
+      check('an organization can be made on the way', xcitedb.orgs.at(-1)?.name === 'Second' && xcitedb.projects.at(-1)?.org_id === xcitedb.orgs.at(-1)?.org_id, xcitedb.orgs);
+      check('what was in .env.local stays', readFileSync(py.env, 'utf8').startsWith('MINE=1\n\n# XCiteDB'), readFileSync(py.env, 'utf8'));
+      check('agents that share AGENTS.md are told there, once', x.made?.told.join() === 'AGENTS.md' && readFileSync(join(py.root, 'CLAUDE.md'), 'utf8') === '@AGENTS.md\n', x);
+
+      const leaky = await newProject('leaky', { '.env.local': 'A=1\n' });
+      execFileSync('git', ['add', '.env.local'], { cwd: leaky.root });
+      const before = xcitedb.projects.length;
+      x = await xcite(leaky.proj, { q: 'connect', name: 'leaky', org: org!.id });
+      check('no keys are made for a .env.local that git has', !x.ok && /git rm --cached/.test(x.error ?? '') && xcitedb.projects.length === before, x);
+
+      if (!windows) {
+        const off = await newProject('off', { 'bun.lock': '', fail: '' });
+        x = await xcite(off.proj, { q: 'connect', name: 'off', org: org!.id });
+        check('a client that cannot be installed is said, and the project is connected', x.ok && x.made?.client === false && /bun add/.test(x.made.warning ?? '') && existsSync(off.env), x);
+      }
+
+      x = await xcite(app.proj, { q: 'signOut' });
+      check('signing out ends the session', x.ok && !x.state?.email && x.state?.connected === true, x);
+      xcitedb.users.set('two@example.com', { password: 'password', verified: true, totp: true });
+      x = await xcite(app.proj, { q: 'signIn', email: 'two@example.com', password: 'password' });
+      check('an account with an authenticator app is asked for its code', x.ok && x.need === 'code' && !x.state, x);
+      x = await xcite(app.proj, { q: 'code', code: '000000' });
+      check('a wrong code is refused', !x.ok && /not right/.test(x.error ?? ''), x);
+      x = await xcite(app.proj, { q: 'code', code: '123 456' });
+      check('the right one signs in', x.ok && x.state?.email === 'two@example.com', x);
+      xcitedb.stop();
+    }
     if (fakeGh) {
       type Gh = Extract<ServerMsg, { type: 'ghAnswer' }>;
       const gh = async (ask: Extract<ClientMsg, { type: 'gh' }>['ask'], inProj?: string) => {

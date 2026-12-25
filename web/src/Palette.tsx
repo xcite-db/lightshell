@@ -38,12 +38,15 @@ export function Palette({
   project,
   newTabs,
   onPickTab,
+  onXcite,
   onClose,
 }: {
   projects: ProjectView[];
   project: ProjectView | undefined;
   newTabs: { kind: TabType; label: string; agent?: string }[];
   onPickTab: (proj: string, tab: string) => void;
+  /** Opens the box that connects a project to XCiteDB. */
+  onXcite: (proj: string) => void;
   onClose: () => void;
 }) {
   const update = useConn().update;
@@ -99,6 +102,7 @@ export function Palette({
         out.push({ kind: 'File', label: f.slice(slash + 1), sub: f.slice(0, Math.max(0, slash)), also: f, run: () => conn.send({ type: 'fsReveal', proj, path: f, base: files!.root }) });
       }
     }
+    if (proj) out.push({ kind: 'Project', label: 'Connect to XCiteDB…', sub: project?.name, also: 'database backend', run: () => onXcite(proj) });
     const can = !!update && update.available > 0 && !update.blocked && !update.error;
     out.push({ kind: 'Server', label: can ? 'Update lightshell and restart…' : update?.stale ? 'Build lightshell and restart…' : 'Restart lightshell…', sub: 'opens the server box', also: 'restart update upgrade build server version', run: () => conn.showUpdate(true) });
     return out;

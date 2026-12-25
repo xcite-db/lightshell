@@ -538,6 +538,47 @@ export interface ProjectMeta {
   archived?: number;
 }
 
+/** An organization on XCiteDB that the signed-in user belongs to. */
+export interface XciteOrg {
+  id: string;
+  name: string;
+}
+
+export interface XciteState {
+  /** The XCiteDB server's address. */
+  server: string;
+  /** Who is signed in; left out when nobody is. */
+  email?: string;
+  orgs?: XciteOrg[];
+  /** Whether the project asked about has XCiteDB keys. */
+  connected?: boolean;
+}
+
+/** What connecting a project to XCiteDB made. */
+export interface XciteMade {
+  /** The project's id and name on XCiteDB. */
+  id: string;
+  name: string;
+  /** The files in which the coding agent was told. */
+  told: string[];
+  /** Whether the npm client was installed. */
+  client: boolean;
+  /** What could not be done. */
+  warning?: string;
+}
+
+/** Connecting a project to XCiteDB, which is up to the user. All but `state` and `connect` are about the account. */
+export type XciteAsk =
+  | { q: 'state' }
+  | { q: 'signIn'; email: string; password: string }
+  /** The code of the authenticator app, when the sign-in was answered with `need: 'code'`. */
+  | { q: 'code'; code: string }
+  | { q: 'signUp'; email: string; password: string; org: string }
+  | { q: 'resend'; email: string }
+  | { q: 'signOut' }
+  /** Makes a project in `org`, or in an organization made for it, and sets the folder up. */
+  | { q: 'connect'; name: string; org?: string; newOrg?: string };
+
 /** A project that was put away, as shown in the list of them. */
 export interface ArchivedProject {
   id: string;
@@ -1149,6 +1190,8 @@ export type ClientMsg =
   | { type: 'gitOp'; proj: string; tab?: string; id: number; ask: GitAsk }
   /** Answered by ghAnswer. The account question needs no project. */
   | { type: 'gh'; proj?: string; tab?: string; id: number; ask: GhAsk }
+  /** Answered by xciteAnswer. */
+  | { type: 'xcite'; proj: string; id: number; ask: XciteAsk }
   /** Reads or changes the project's work queue. Answered by workAnswer. */
   | { type: 'work'; proj: string; id: number; ask: WorkAsk }
   /** Asks whether a newer lightshell is there; `fresh` looks now instead of taking what was found lately. Answered by update. */
@@ -1255,6 +1298,8 @@ export type ServerMsg =
   | { type: 'browserShot'; id: number; ok: boolean; image?: ImageData; console?: string; url?: string; title?: string; error?: string }
   /** `sig` marks the changes the message is for; `from` says what besides the changes it was written from. */
   | { type: 'gitMessage'; id: number; ok: boolean; text?: string; error?: string; sig?: string; same?: boolean; from?: { issue?: number; turns: number } }
+  /** `need`: what is missing before the user is signed in. `note`: something to tell them about it. */
+  | { type: 'xciteAnswer'; id: number; ok: boolean; error?: string; state?: XciteState; need?: 'code' | 'verify' | 'approval'; note?: string; made?: XciteMade }
   /** Answer to a createProject that had an id. `warning`: the project was made, but not all that was asked. */
   | { type: 'projectMade'; id: number; ok: boolean; proj?: string; error?: string; warning?: string }
   /** Answer to moveProject. `warning`: the project has its new folder, but not everything came along. */
