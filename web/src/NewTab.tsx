@@ -19,6 +19,7 @@ export const TAB_KINDS: TabKind[] = [
   { kind: 'browser', label: 'Browser', glyph: '◎', about: 'Open a web page, or an app running here' },
   { kind: 'changes', label: 'Changes', glyph: '±', about: 'What changed in git: commit, push, pull, branches' },
   { kind: 'issues', label: 'Issues', glyph: '◉', about: "The repository's issues on GitHub" },
+  { kind: 'backend', label: 'Backend', glyph: '⛁', about: 'Data, people, functions and access rules' },
   { kind: 'work', label: 'Tasks', glyph: '☰', about: 'What is being done, what comes next, and the plans' },
   { kind: 'display', label: 'Display', glyph: '▣', about: 'A screen for programs that open windows' },
 ];

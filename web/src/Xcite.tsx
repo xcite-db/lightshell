@@ -139,7 +139,7 @@ export function XciteBox({ proj, name, root, onClose }: { proj: string; name: st
                 </a>
               </li>
               <li>
-                Development, deployment and browser keys in <code>.env.local</code>, which git ignores
+                {made.box ? 'A sandbox to work in, with two made-up people to try the app as; its keys are' : 'Keys are'} in <code>.env.local</code>, which git ignores
               </li>
               {made.client && (
                 <li>
@@ -148,7 +148,7 @@ export function XciteBox({ proj, name, root, onClose }: { proj: string; name: st
               )}
               {made.told.length > 0 && <li>Your agent is told how to use it, in {made.told.join(' and ')}</li>}
             </ul>
-            <p>The deployment key can change live data. Copy it to where you deploy from; you may then delete it here.</p>
+            <p>The key that can change live data is kept by lightshell, out of the project's files. Publish is what uses it.</p>
             {made.warning && (
               <div className="msg error" role="alert">
                 {made.warning}
@@ -215,7 +215,7 @@ export function XciteBox({ proj, name, root, onClose }: { proj: string; name: st
                   <input value={title} onChange={(e) => setTitle(e.target.value)} />
                 </label>
                 <div className="muted">
-                  This makes the project and its keys, writes them to <code>.env.local</code>, installs the client, and adds a section to CLAUDE.md. Nothing is committed.
+                  This makes the project and a sandbox to work in, writes the sandbox's keys to <code>.env.local</code>, installs the client, and adds a section to CLAUDE.md. Nothing is committed.
                 </div>
               </>
             )}

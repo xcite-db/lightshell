@@ -7,6 +7,7 @@
 
 import { useEffect, useState, type ReactNode } from 'react';
 import type { GitCommit, TabType, WorkItem } from '../../server/src/protocol.ts';
+import { useBackend, useHealth } from './backendData.ts';
 import { ago } from './Changes.tsx';
 import { conn, useConn, type WorkAnswer } from './conn.ts';
 import { hub, type WorkWant } from './hub.ts';
@@ -146,6 +147,8 @@ export function Tiles({ proj, root, data, onBoard, onTests }: { proj: string; ro
     return () => clearInterval(timer);
   }, [proj, github]);
 
+  const backend = useBackend(proj, root);
+  const health = useHealth(proj, !!backend?.published);
   const n = st?.files.length ?? 0;
   const sync = st ? [st.ahead ? `${st.ahead} to push` : '', st.behind ? `${st.behind} to pull` : ''].filter(Boolean).join(', ') : '';
   const test = data.tests?.find((t) => t.dir === root);
@@ -191,6 +194,16 @@ export function Tiles({ proj, root, data, onBoard, onTests }: { proj: string; ro
           onClick={onTests}
         />
       )}
+      {backend?.site && (
+        <Tile
+          name="App"
+          value={!backend.published ? 'Not published' : !health ? 'Live' : health.up ? 'Live' : 'Needs a look'}
+          detail={!backend.published ? 'Put it on the web' : health && (!health.up || health.errors.length) ? health.note : `published ${ago(backend.published.at)}`}
+          tone={!health ? undefined : !health.up ? 'bad' : health.errors.length ? 'warn' : 'ok'}
+          title={backend.published ? `${backend.published.url}\nShows what would be published now` : 'Shows what publishing does'}
+          onClick={() => hub.publish()}
+        />
+      )}
       {items.length > 0 && <Tile name="Tasks" value={todo ? `${todo} to do` : 'None left to do'} detail={`${done} of ${items.length} done`} title="Shows the board" onClick={onBoard} />}
     </section>
   );
@@ -208,7 +221,11 @@ export function Waiting({ proj, root, data, tabs, review, current, open }: { pro
   const test = data.tests?.find((t) => t.dir === root);
   const broken = !!test?.last && !test.last.ok && !test.last.stale && !test.running;
   const merging = !!c.repo.get(proj)?.merging;
-  const count = asks.length + (failing ? 1 : 0) + (broken ? 1 : 0) + (merging ? 1 : 0) + review.length;
+  const backend = useBackend(proj, root);
+  const health = useHealth(proj, !!backend?.published);
+  const down = !!health && !health.up;
+  const errors = health?.errors ?? [];
+  const count = asks.length + (down ? 1 : 0) + (errors.length ? 1 : 0) + (failing ? 1 : 0) + (broken ? 1 : 0) + (merging ? 1 : 0) + review.length;
   if (!count) return null;
   const mark = (tone: 'warn' | 'bad', glyph: string) => (
     <span className={`wk-wait-mark ${tone}`} aria-hidden="true">
@@ -243,6 +260,38 @@ export function Waiting({ proj, root, data, tabs, review, current, open }: { pro
             </div>
             <button className="ghost bordered small" onClick={() => hub.openChanges()}>
               Finish it
+            </button>
+          </li>
+        )}
+        {down && (
+          <li>
+            {mark('bad', '✕')}
+            <div>
+              <b>The published app does not work</b>
+              <span className="muted">{health.note}</span>
+            </div>
+            <button className="ghost bordered small" onClick={() => hub.publish()}>
+              Look
+            </button>
+          </li>
+        )}
+        {errors.length > 0 && (
+          <li>
+            {mark('bad', '✕')}
+            <div>
+              <b>
+                {[...new Set(errors.map((e) => e.fn))].join(', ')} failed on the published app
+              </b>
+              <span className="muted">
+                {errors.length === 1 ? 'once' : `${errors.length} times`} in the last day, latest {ago(errors[0].at)}: {errors[0].text.split('\n')[0]}
+              </span>
+            </div>
+            <button
+              className="ghost bordered small"
+              title="Writes the request in a session's message box; nothing is sent until you send it"
+              onClick={() => hub.askClaude('Find out why this fails on the published app, and fix the cause. Try it in the sandbox first.', { cwd: root, title: 'Fix live errors', notes: [{ title: 'Errors on the published app', text: errors.map((e) => `${new Date(e.at).toISOString()} ${e.fn}: ${e.text}`).join('\n') }] })}
+            >
+              Fix this
             </button>
           </li>
         )}

@@ -2,10 +2,12 @@
 // with the buttons to commit them, push, pull, change branch and merge.
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import type { GhAccount, GhPull, GitAsk, GitBranch, GitCommit, GitFile, ProjectView, RepoStatus, TabType } from '../../server/src/protocol.ts';
+import type { BackendChange, GhAccount, GhPull, GitAsk, GitBranch, GitCommit, GitFile, ProjectView, RepoStatus, TabType } from '../../server/src/protocol.ts';
 
 type TabView = ProjectView['tabs'][number];
 import { Splitter, useStoredWidth } from './Splitter.tsx';
+import { BackendChanges } from './Backend.tsx';
+import { askBackend } from './backendData.ts';
 import { CheckoutRail } from './Checkouts.tsx';
 import { conn, useConn, type GitBranchWorkMsg, type GitDone } from './conn.ts';
 import { treeOf } from './Worktrees.tsx';
@@ -686,6 +688,20 @@ function BranchPane({ proj, tab, name, main, checkedOut, onBack }: { proj: strin
   );
 }
 
+/** What of the backend is among the uncommitted files. */
+function UncommittedBackend({ proj, dir, mark }: { proj: string; dir: string; mark: string }) {
+  const [changes, setChanges] = useState<BackendChange[]>([]);
+  useEffect(() => {
+    if (!mark) return setChanges([]);
+    let off = false;
+    void askBackend(proj, dir, { q: 'changed' }).then((r) => !off && setChanges(r.changes ?? []));
+    return () => {
+      off = true;
+    };
+  }, [proj, dir, mark]);
+  return <BackendChanges changes={changes} dir={dir} />;
+}
+
 function ChangesPane({
   proj,
   tab,
@@ -1305,6 +1321,7 @@ function ChangesPane({
             </>
           ) : (
           <>
+          <UncommittedBackend proj={proj} dir={tab.cwd} mark={sum.files.map((f) => f.status + f.path).filter((f) => f.includes('xcitedb/')).join('|')} />
           <div className="commit-box">
             <textarea
               rows={Math.min(8, Math.max(2, message.split('\n').length))}

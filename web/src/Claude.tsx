@@ -2,7 +2,8 @@ import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffec
 import type { ClaudeEvent, ClaudeTask, ImageData, ProjectView, QuotaWindow } from '../../server/src/protocol.ts';
 import { conn, useConn, type ClaudeTabState } from './conn.ts';
 import { WorkStrip } from './Work.tsx';
-import { hub } from './hub.ts';
+import { partOf } from './backendData.ts';
+import { hub, type DraftNote } from './hub.ts';
 import { Markdown } from './markdown.tsx';
 import { PathContext } from './paths.tsx';
 
@@ -218,6 +219,74 @@ const Questions = memo(function Questions({ e, proj, tab }: { e: ToolEvent; proj
   );
 });
 
+// ---------- what goes along with a message ----------
+
+/** Notes are part of the message's text, at its end, so every agent reads them and none has to know of them. */
+const NOTE = /\n*<attached title="([^"\n]*)">\n([\s\S]*?)\n<\/attached>/g;
+const withNotes = (text: string, notes: DraftNote[]): string =>
+  [text.trimEnd(), ...notes.map((n) => `<attached title="${n.title.replace(/["\n]/g, "'")}">\n${n.text.replace(/<\/attached>/g, '</ attached>')}\n</attached>`)].filter(Boolean).join('\n\n');
+function Said({ text }: { text: string }) {
+  const notes = [...text.matchAll(NOTE)].map((m) => ({ title: m[1], text: m[2] }));
+  const own = notes.length ? text.replace(NOTE, '').trimEnd() : text;
+  return (
+    <>
+      {own && <div className="plain">{own}</div>}
+      {notes.map((n, i) => (
+        <details key={i} className="note-chip">
+          <summary>{n.title}</summary>
+          <pre>{n.text}</pre>
+        </details>
+      ))}
+    </>
+  );
+}
+
+// ---------- the backend, in what an agent does ----------
+
+/** What a tool is asked for, before it was done. */
+function wantsTo(name: string, input: unknown): string {
+  const x = (input ?? {}) as { function?: string; person?: string | null };
+  if (name === 'mcp__backend__try_function') return `call the function ${x.function ?? ''} in the sandbox${x.person ? ` as ${x.person}` : ''}`;
+  if (name === 'mcp__backend__view_as') return x.person ? `show the Browser tab as ${x.person}` : 'show the ordinary Browser tab again';
+  return `use ${toolLabel(name)}`;
+}
+const BACKEND_DID: Record<string, string> = {
+  status: 'Looked at the backend',
+  data: 'Read data',
+  runs: 'Read a function’s log',
+  check_access: 'Checked who can do what',
+  live_errors: 'Looked for live errors',
+  apply: 'Updated the sandbox',
+  try_function: 'Tried a function',
+  view_as: 'Switched who the app is shown to',
+};
+const PART_TAB = { function: 'functions', rule: 'rules', job: 'functions' } as const;
+/** The functions and rules that these calls wrote, or tried, each once. */
+function backendParts(tools: ToolEvent[]): { kind: 'function' | 'rule' | 'job'; name: string }[] {
+  const out = new Map<string, { kind: 'function' | 'rule' | 'job'; name: string }>();
+  for (const e of tools) {
+    if (e.isError || e.perm === 'deny' || e.perm === 'expired') continue;
+    const i = (e.input ?? {}) as Record<string, unknown>;
+    const p = /^(Write|Edit|MultiEdit)$/.test(e.name) ? partOf(str(i.file_path)) : undefined;
+    if (p) out.set(`${p.kind} ${p.name}`, p);
+  }
+  return [...out.values()];
+}
+const PART_WORD = { function: 'Function', rule: 'Rule', job: 'Job' } as const;
+function BackendParts({ tools }: { tools: ToolEvent[] }) {
+  const parts = backendParts(tools);
+  if (!parts.length) return null;
+  return (
+    <div className="bk-parts">
+      {parts.map((p) => (
+        <button key={p.kind + p.name} title={p.kind === 'function' ? 'Open it in the Backend tab, to try it or see how it ran' : 'Show it in the Backend tab'} onClick={() => hub.openBackend({ part: PART_TAB[p.kind], id: p.name })}>
+          <span className="muted">{PART_WORD[p.kind]}</span> {p.name}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 /** The one line that best says what a tool call does. */
 function summary(e: ToolEvent): string {
   const i = (e.input ?? {}) as Record<string, unknown>;
@@ -228,6 +297,9 @@ function summary(e: ToolEvent): string {
     str(i.pattern) ||
     str(i.url) ||
     str(i.query) ||
+    str(i.function) ||
+    str(i.path) ||
+    str(i.person) ||
     str(i.description) ||
     str(i.prompt).slice(0, 120) ||
     ''
@@ -307,7 +379,7 @@ const Tool = memo(function Tool({ e, proj, tab }: { e: ToolEvent; proj: string; 
       )}
       {asking && (
         <div className="ask" role="group" aria-label="Approval needed">
-          <span className="ask-text">{e.permTitle || `${nameOf(proj, tab)} wants to use ${toolLabel(e.name)}`}</span>
+          <span className="ask-text">{e.permTitle || `${nameOf(proj, tab)} wants to ${wantsTo(e.name, e.input)}`}</span>
           <button className="primary" onClick={() => decide('allow')}>
             Allow
           </button>
@@ -330,13 +402,14 @@ function seconds(ms: number): string {
   return `${Math.floor(ms / 60_000)} m ${Math.round((ms % 60_000) / 1000)} s`;
 }
 
-const Entry = memo(function Entry({ e, proj, tab }: { e: ClaudeEvent; proj: string; tab: string }) {
+/** `inRun`: inside a folded run, which says itself what of the backend it touched. */
+const Entry = memo(function Entry({ e, proj, tab, inRun }: { e: ClaudeEvent; proj: string; tab: string; inRun?: boolean }) {
   switch (e.k) {
     case 'user':
       return (
         <div className="msg user">
           <div className="who">You</div>
-          {e.text && <div className="plain">{e.text}</div>}
+          {e.text && <Said text={e.text} />}
           {e.images && (
             <div className="thumbs">
               {e.images.map((_, n) => (
@@ -361,7 +434,12 @@ const Entry = memo(function Entry({ e, proj, tab }: { e: ClaudeEvent; proj: stri
       );
     case 'tool':
       if (e.name === QUESTION_TOOL) return <Questions e={e} proj={proj} tab={tab} />;
-      return <Tool e={e} proj={proj} tab={tab} />;
+      return (
+        <>
+          <Tool e={e} proj={proj} tab={tab} />
+          {!inRun && <BackendParts tools={[e]} />}
+        </>
+      );
     case 'result':
       return (
         <div className={`turn-end${e.ok ? '' : ' bad'}`} title={`Notional API cost $${e.cost.toFixed(4)}`}>
@@ -473,10 +551,11 @@ const Run = memo(
         {shown && (
           <div className="run-body">
             {events.map((e) => (
-              <Entry key={e.seq} e={e} proj={proj} tab={tab} />
+              <Entry key={e.seq} e={e} proj={proj} tab={tab} inRun />
             ))}
           </div>
         )}
+        <BackendParts tools={tools} />
       </div>
     );
   },
@@ -709,12 +788,19 @@ const drafts = new Map<string, string>();
 /** Puts text in a Claude tab's message box before the tab is shown. `key` is proj#tab. */
 export const setClaudeDraft = (key: string, text: string): void => void drafts.set(key, text);
 const draftImages = new Map<string, Attachment[]>();
+const draftNotes = new Map<string, DraftNote[]>();
+/** Panes to tell that something was added to a message box, by the box's key. */
+const boxes = new Map<string, () => void>();
 /** Whether something is written in a tab's message box that was not sent. */
-export const hasClaudeDraft = (key: string): boolean => !!drafts.get(key)?.trim() || !!draftImages.get(key)?.length;
-/** Adds to what is in a Claude tab's message box, with pictures to attach. The tab must not be on screen. */
-export function addClaudeDraft(key: string, text: string, images?: ImageData[]): void {
+export const hasClaudeDraft = (key: string): boolean => !!drafts.get(key)?.trim() || !!draftImages.get(key)?.length || !!draftNotes.get(key)?.length;
+/** Adds to what is in a Claude tab's message box, with pictures and notes to go along. */
+export function addClaudeDraft(key: string, text: string, images?: ImageData[], notes?: DraftNote[]): void {
+  // The pane, when it is on screen, reads what is there now.
+  queueMicrotask(() => boxes.get(key)?.());
+  if (notes?.length) draftNotes.set(key, [...(draftNotes.get(key) ?? []).filter((n) => !notes.some((x) => x.title === n.title)), ...notes]);
   const had = drafts.get(key)?.trimEnd();
-  drafts.set(key, had ? `${had}\n\n${text}` : text);
+  // Asked twice, it need not be said twice.
+  if (!had?.endsWith(text.trimEnd())) drafts.set(key, had ? `${had}\n\n${text}` : text);
   if (!images?.length) return;
   const more = images.map((i, n) => ({ mime: i.mime, data: i.data, url: `data:${i.mime};base64,${i.data}`, name: `screenshot-${n + 1}` }));
   draftImages.set(key, [...(draftImages.get(key) ?? []), ...more].slice(0, MAX_IMAGES));
@@ -724,7 +810,9 @@ export function addClaudeDraft(key: string, text: string, images?: ImageData[]):
 function toolLabel(name: string): string {
   if (name === 'SubagentHandback') return 'Subagent report';
   const m = /^mcp__browser__(.+)$/.exec(name);
-  return m ? `Browser: ${m[1].replace(/_/g, ' ')}` : name;
+  if (m) return `Browser: ${m[1].replace(/_/g, ' ')}`;
+  const b = /^mcp__backend__(.+)$/.exec(name);
+  return b ? (BACKEND_DID[b[1]] ?? `Backend: ${b[1].replace(/_/g, ' ')}`) : name;
 }
 
 export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; state: ClaudeTabState }) {
@@ -742,6 +830,20 @@ export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; s
   const quota = c.quotas.get(agent.id);
 
   const [atts, setAtts] = useState<Attachment[]>(() => draftImages.get(draftKey) ?? []);
+  const [notes, setNotes] = useState<DraftNote[]>(() => draftNotes.get(draftKey) ?? []);
+  const changeNotes = (next: DraftNote[]) => {
+    setNotes(next);
+    draftNotes.set(draftKey, next);
+  };
+  useEffect(() => {
+    boxes.set(draftKey, () => {
+      setText(drafts.get(draftKey) ?? '');
+      setAtts(draftImages.get(draftKey) ?? []);
+      setNotes(draftNotes.get(draftKey) ?? []);
+      input.current?.focus();
+    });
+    return () => void boxes.delete(draftKey);
+  }, [draftKey]);
   const picker = useRef<HTMLInputElement>(null);
 
   const change = (v: string) => {
@@ -798,18 +900,19 @@ export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; s
   }, [text]);
 
   const send = (wait = false) => {
-    if (!text.trim() && !atts.length) return;
+    if (!text.trim() && !atts.length && !notes.length) return;
     if (conn.status !== 'online') return conn.fail('Not connected to the server; your message was kept.');
     conn.send({
       type: 'claudeSend',
       proj,
       tab: tab.id,
-      text,
+      text: withNotes(text, notes),
       images: atts.length ? atts.map(({ mime, data }) => ({ mime, data })) : undefined,
       wait: wait || undefined,
     });
     for (const a of atts) URL.revokeObjectURL(a.url);
     changeAtts([]);
+    changeNotes([]);
     change('');
     stick.current = true;
   };
@@ -972,7 +1075,7 @@ export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; s
                   ×
                 </button>}
               </div>
-              {m.text && <div className="plain">{m.text}</div>}
+              {m.text && <Said text={m.text} />}
               {m.images > 0 && <div className="q-note">{m.images === 1 ? '1 image' : `${m.images} images`}</div>}
             </div>
           ))}
@@ -999,6 +1102,21 @@ export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; s
                     ×
                   </button>
                 </span>
+              ))}
+            </div>
+          )}
+          {notes.length > 0 && (
+            <div className="notes draft">
+              {notes.map((n) => (
+                <details key={n.title} className="note-chip">
+                  <summary>
+                    {n.title}
+                    <button className="x" aria-label={`Remove ${n.title}`} title="Leave it out" onClick={(e) => (e.preventDefault(), changeNotes(notes.filter((x) => x !== n)))}>
+                      ×
+                    </button>
+                  </summary>
+                  <pre>{n.text}</pre>
+                </details>
               ))}
             </div>
           )}
@@ -1069,14 +1187,14 @@ export function ClaudePane({ proj, tab, state }: { proj: string; tab: TabView; s
               </button>
             )}
             {busy && agent.steers && (
-              <button className="send queue" onClick={() => send(true)} disabled={!text.trim() && !atts.length} title={`Sent when ${who} finishes the current turn`}>
+              <button className="send queue" onClick={() => send(true)} disabled={!text.trim() && !atts.length && !notes.length} title={`Sent when ${who} finishes the current turn`}>
                 Queue
               </button>
             )}
             <button
               className="primary send"
               onClick={() => send()}
-              disabled={!text.trim() && !atts.length}
+              disabled={!text.trim() && !atts.length && !notes.length}
               title={busy ? (agent.steers ? `${who} reads it at its next step` : `Sent when ${who} finishes the current turn`) : undefined}
             >
               {busy && !agent.steers ? 'Queue' : 'Send'}

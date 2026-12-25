@@ -1,5 +1,6 @@
 // Stands in for an XCiteDB server in the smoke test: accounts, organizations, projects and keys,
-// refusing what the real one refuses, with its reasons.
+// refusing what the real one refuses, with its reasons. A project and each of its sandboxes hold
+// rules, people, documents and one function, enough to try what lightshell does with them.
 //
 // It can also be run by itself, to try the connect box without making anything real:
 //
@@ -14,11 +15,29 @@ type Json = Record<string, unknown>;
 const N = 0xc3a5c85c97cb3127b492b66fbe98f273n * 0x9ae16a3b2f90404f9ae16a3b2f904051n;
 const X = 0x1234567890abcdefn;
 
+/** What a project, or a sandbox of one, holds. */
+class Place {
+  policies: Json[] = [];
+  people: { user_id: string; email: string; password: string; display_name: string }[] = [];
+  docs = new Map<string, unknown>();
+  runs: Json[] = [];
+  origins: string[] = [];
+  strict: Json = { app_user_default_effect: 'allow', default_effect: 'allow', developer_bypass: true };
+  spaces: Json = { enabled: false };
+}
+type Holder = { place: Place; secret: boolean; project: string };
+
 export class FakeXcite {
   users = new Map<string, { password: string; verified: boolean; totp?: boolean; org?: string }>();
   orgs: { org_id: string; name: string; owner: string }[] = [];
   projects: { project_id: string; org_id: string; name: string }[] = [];
   keys: { project: string; type: string; env: string }[] = [];
+  /** The live projects by id, and the sandboxes by name. */
+  live = new Map<string, Place>();
+  boxes = new Map<string, Place & { project: string }>();
+  /** Has no room for another sandbox. */
+  full = false;
+  private holders = new Map<string, Holder>();
   /** Refuses this many key requests, as a server in trouble would. */
   failKeys = 0;
   /** Forgets the access tokens, as if their time were up. */
@@ -36,7 +55,9 @@ export class FakeXcite {
       req.on('data', (d) => (raw += d));
       req.on('end', () => {
         const [status, body] = this.answer(req.method ?? '', req.url ?? '', raw ? (JSON.parse(raw) as Json) : {}, req.headers as Record<string, string>);
-        res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));
+        const from = req.headers.origin;
+        const known = from && [...this.live.values()].some((p) => p.origins.includes(from));
+        res.writeHead(status, { 'Content-Type': 'application/json', ...(known ? { 'Access-Control-Allow-Origin': from } : {}) }).end(JSON.stringify(body));
       });
     });
     await new Promise<void>((r) => this.server.listen(port, '127.0.0.1', r));
@@ -57,7 +78,11 @@ export class FakeXcite {
   private answer(method: string, url: string, b: Json, h: Record<string, string>): [number, unknown] {
     const no = (status: number, reason: string, more: Json = {}): [number, Json] => [status, { error: 'Error', message: `refused: ${reason}`, reason, ...more }];
     const email = String(b.email ?? '');
+    // It also plays the published site.
+    if (url === '/') return [200, 'the site'];
     const at = `${method} ${url.replace('/api/v1/', '')}`;
+    const key = h['x-api-key'];
+    if (key) return this.inPlace(this.holders.get(key), method, new URL(url, 'http://x'), b, h, no);
     switch (at) {
       case 'GET platform/auth/signup-challenge':
         return [200, this.puzzle()];
@@ -110,7 +135,99 @@ export class FakeXcite {
       const project = h['x-project-id'];
       if (!this.projects.some((p) => p.project_id === project)) return no(403, 'project_access_denied');
       this.keys.push({ project, type: String(b.key_type), env: String(b.key_env) });
-      return [201, { api_key: `${b.key_type === 'public' ? 'pk' : 'sk'}_${b.key_env}_${++this.n}` }];
+      if (!this.live.has(project)) this.live.set(project, Object.assign(new Place(), { strict: { app_user_default_effect: 'deny', default_effect: 'deny', developer_bypass: true }, spaces: { enabled: true, namespace_pattern: '/users/${user.id}' } }));
+      return [201, { api_key: this.key(this.live.get(project)!, b.key_type !== 'public', String(b.key_env), project) }];
+    }
+    return no(404, 'not_found');
+  }
+
+  private key(place: Place, secret: boolean, env: string, project: string): string {
+    const key = `${secret ? 'sk' : 'pk'}_${env}_${String(++this.n).padStart(10, '0')}`;
+    this.holders.set(key, { place, secret, project });
+    return key;
+  }
+
+  /** What is asked with a key of a project or a sandbox. */
+  private inPlace(who: Holder | undefined, method: string, url: URL, b: Json, h: Record<string, string>, no: (status: number, reason: string) => [number, Json]): [number, unknown] {
+    if (!who) return no(401, 'invalid_api_key');
+    const { place, secret } = who;
+    const path = url.pathname.replace('/api/v1', '');
+    const at = `${method} ${path}`;
+    const id = url.searchParams.get('identifier') ?? String(b.identifier ?? '');
+    const person = place.people.find((p) => p.user_id === h['x-app-user-token']);
+    const may = (type: string, action: string, on: string) => place.policies.some((p) => (p.subjects as Json).type === type && (p.actions as string[]).includes(action) && ((p.resources as Json).identifiers as Json[]).some((i) => on.startsWith(String(i.match_start))));
+    // As the real one: in a sandbox the rules are off unless the request asks for them.
+    const allowed = (action: string) => secret || h['x-test-auth'] !== 'required' || may(person ? 'app_user' : 'anonymous_app_client', action, id) || (!!person && id.startsWith(`/users/${person.user_id}/`));
+    if (at === 'POST /app/auth/login') {
+      const p = place.people.find((x) => x.email === b.email && x.password === b.password);
+      return p ? [200, { access_token: p.user_id }] : no(401, 'invalid_credentials');
+    }
+    if (path === '/json-documents') {
+      if (!allowed({ GET: 'read', POST: 'write', DELETE: 'delete' }[method]!)) return no(403, 'policy_denied');
+      if (method === 'POST') return place.docs.set(id, b.data), [201, {}];
+      if (!place.docs.has(id)) return no(404, 'not_found');
+      return method === 'DELETE' ? [200, { deleted: place.docs.delete(id) }] : [200, place.docs.get(id)];
+    }
+    if (at === 'POST /functions/hello/invoke') {
+      const ok = !!b.name;
+      place.runs.unshift({ function_name: 'hello', request_id: h['x-request-id'], ts_ms: Date.now(), http_status: ok ? 200 : 500, status: ok ? 'success' : 'trap', detail: ok ? '' : 'no name', user_id: person?.user_id, logs: [{ ts_ms: Date.now(), level: 1, message: 'called' }], message: 'called', level: 1 });
+      return ok ? [200, { hello: b.name, by: person?.display_name ?? null }] : [500, { error: 'trap', message: 'no name' }];
+    }
+    if (!secret) return no(403, 'public_key_forbidden');
+    const box = /^\/sandboxes\/([\w-]+)(\/api-keys)?$/.exec(path);
+    if (at === 'POST /sandboxes') {
+      if (this.full) return no(429, 'sandbox_quota_exceeded');
+      if (this.boxes.has(String(b.name))) return no(409, 'sandbox_exists');
+      this.boxes.set(String(b.name), Object.assign(new Place(), { project: who.project }));
+      return [201, { name: b.name }];
+    }
+    if (box) {
+      const to = this.boxes.get(box[1]);
+      if (!to) return no(404, 'not_found');
+      if (method === 'DELETE') return [200, { deleted: this.boxes.delete(box[1]) }];
+      return [201, { api_key: this.key(to, b.key_type === 'secret', 'test', who.project) }];
+    }
+    switch (at) {
+      case 'GET /security/config':
+        return [200, place.strict];
+      case 'PUT /security/config':
+        return [200, (place.strict = b)];
+      case 'GET /security/user-isolation':
+        return [200, place.spaces];
+      case 'PUT /security/user-isolation':
+        return [200, (place.spaces = b)];
+      case 'GET /security/policies':
+        return [200, { policies: place.policies }];
+      case 'POST /security/policies':
+        place.policies = [...place.policies.filter((p) => p.policy_id !== b.policy_id), b];
+        return [201, b];
+      case 'POST /security/check': {
+        const uid = String((b.subject as Json).user_id);
+        return [200, { effect: may('app_user', String(b.action), id) || id.startsWith(`/users/${uid}/`) ? 'allow' : 'deny' }];
+      }
+      case 'GET /app/users':
+        return [200, { users: place.people.map(({ password: _, ...p }) => p) }];
+      case 'POST /app/users': {
+        const p = { user_id: `u${++this.n}`, email: String(b.email), password: String(b.password), display_name: String(b.display_name) };
+        place.people.push(p);
+        return [201, { user_id: p.user_id }];
+      }
+      case 'GET /documents/identifier-children': {
+        const parent = url.searchParams.get('parent_path')!.replace(/\/?$/, '/');
+        const names = new Set([...place.docs.keys()].filter((d) => d.startsWith(parent)).map((d) => d.slice(parent.length).split('/')[0]));
+        return [200, { children: [...names].map((n) => ({ segment: n, full_path: parent + n, is_identifier: place.docs.has(parent + n), has_children: [...place.docs.keys()].some((d) => d.startsWith(`${parent}${n}/`)) })) }];
+      }
+      case 'GET /functions':
+        return [200, { functions: [{ name: 'hello', description: 'Says hello', version: 1 }, { name: 'xcite__own', native: true }] }];
+      case 'GET /functions/invocations':
+      case 'GET /functions/hello/invocations':
+      case 'GET /functions/logs':
+        return [200, { events: place.runs }];
+      case 'GET /triggers':
+        return [200, { triggers: [] }];
+      case 'PUT /project/settings/cors':
+        place.origins.push(...(b.add_origins as string[]));
+        return [200, {}];
     }
     return no(404, 'not_found');
   }
@@ -128,6 +245,27 @@ export class FakeXcite {
     if (u.org) this.org(u.org, email);
   }
 }
+
+/** Stands in for the `xcitedb` program that comes with the client: it brings the rules of ./xcitedb where the key leads. */
+export const FAKE_CLI = `
+const { readdirSync, readFileSync } = require('fs');
+const [, , , does, ...rest] = process.argv;
+const ask = async (method, path, body) => {
+  const r = await fetch(process.env.XCITEDB_URL + '/api/v1' + path, { method, headers: { 'X-API-Key': process.env.XCITEDB_API_KEY }, body: body && JSON.stringify(body) });
+  if (!r.ok) throw new Error('refused ' + r.status);
+  return r.json();
+};
+(async () => {
+  const dir = 'xcitedb/control-plane/policies/';
+  const files = readdirSync(dir).map((f) => JSON.parse(readFileSync(dir + f, 'utf8')));
+  const have = (await ask('GET', '/security/policies')).policies.map((p) => JSON.stringify(p));
+  const applied = files.map((p) => ({ domain: 'policy', id: p.policy_id, op: have.includes(JSON.stringify(p)) ? 'noop' : 'install' }));
+  const plan_hash = 'h' + JSON.stringify([have, files]).length;
+  if (does === 'apply' && rest[rest.indexOf('--plan-hash') + 1] !== plan_hash) throw new Error('the plan changed');
+  if (does !== 'plan') for (const p of files) await ask('POST', '/security/policies', p);
+  console.log(JSON.stringify({ applied, plan_hash, surfaced_red: [] }));
+})().catch((e) => { console.log(JSON.stringify({ error: { message: e.message } })); process.exit(1); });
+`;
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const fake = await new FakeXcite().start(Number(process.argv[2]) || 0);

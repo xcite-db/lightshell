@@ -39,8 +39,9 @@ while an agent in it is working; for other running commands you are asked
 first. Files on disk are not touched.
 
 **Ctrl+K** (or ⌕ beside the tabs) opens a box to type a few letters of a tab
-in any project, a file or a branch of this one, or one of its open issues,
-and go there.
+in any project, a file or a branch of this one, one of its open issues, or a
+function, rule or person of its [backend](xcitedb.md#the-backend-tab), and go
+there.
 
 ### Tabs working together
 
@@ -56,8 +57,9 @@ and go there.
   discarding, merging or checking out a pull request in a checkout where a
   Claude tab is in the middle of a turn asks first.
 - **Ask Claude to fix**, on a failed command in a shell tab, on a pull
-  request's failing checks, and **Send to Claude** in a Browser tab (a
-  screenshot and the page's console errors).
+  request's failing checks, **Fix this** on what failed on a page or in the
+  backend, and **Send to Claude** in a Browser tab (a screenshot and the page's
+  console errors). Long details go along as a chip: click it to read them.
 - Whatever is handed to Claude is written into its message box and not sent:
   you read it, add to it, and send it.
 
@@ -263,12 +265,17 @@ your mouse and keyboard passed through. Because it runs there, `localhost` in
 it is the development machine: type `localhost:3000` to open the app you are
 working on, from whichever computer you are sitting at.
 
-Claude tabs in the same project can drive that page. Claude gets tools to open
+When something on the page goes wrong (an error in its code, a request that
+fails), a red pill beside the address says so. Click it to read what happened
+and to hand it to an agent. With [XCiteDB](xcitedb.md), the page can also be
+shown as a test person.
+
+Claude and Codex tabs in the same project can drive that page. They get tools to open
 an address, read the page (text plus a numbered list of what can be clicked),
-click, type, press keys, scroll, run JavaScript, read the console and take a
-screenshot. It uses the project's first Browser tab and makes one if there is
+click, type, press keys, scroll, run JavaScript, read the console and the
+problems, and take a screenshot. An agent uses the project's first Browser tab and makes one if there is
 none, so you can watch what it does and take over at any point. Looking at the
-page needs no approval; actions ask like any other tool.
+page needs no approval; Claude asks before actions like for any other tool.
 
 - The server needs Chrome, Chromium or Edge installed. It is found
   automatically; set `LIGHTSHELL_BROWSER` to its program file otherwise, and

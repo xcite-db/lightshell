@@ -27,17 +27,20 @@ npm run test:claude -w server   # live Claude tab test; uses the signed-in accou
 - `server/src/git.ts`: what Changes tabs show and do (status, differences, commit, branches, push, pull, merge), and worktrees
 - `server/src/github.ts`: GitHub through `gh`: repositories, issues, pull requests, workflow runs
 - `server/src/xcitedb.ts`: connecting a project to XCiteDB, for those who ask for it; `web/src/Xcite.tsx` is its box, and `server/test/fake-xcitedb.ts` a pretend server to try it with
+- `server/src/xcitebox.ts`: the keys kept outside projects, and a sandbox for each checkout; `server/src/backend.ts`: what a backend holds and does, access checks, and bringing files into it; `server/src/xciterules.ts`: rules in plain words; `server/src/backendtools.ts`: the agents' tools for it
+- `server/src/publish.ts`: publishing; what is particular to Vercel is one object, `vercel`, so another host is another such object. `server/test/fake-vercel.mjs` stands in for its program (`LIGHTSHELL_VERCEL`)
+- `server/src/toolset.ts`: tools written once for all agents, and the MCP address for those that run as another program
 - `server/src/suggest.ts`: commit messages written by Claude
 - `server/src/update.ts` and `server/updater.mjs`: looking for a newer lightshell, and the program that brings it in and starts the server again
 - `server/src/browser.ts`: the server-side browser behind Browser tabs
-- `server/src/browsertools.ts`: the browser tools given to Claude tabs
+- `server/src/browserwatch.ts`: what goes wrong on a page; `server/src/browsertools.ts`: the browser tools given to agents
 - `server/src/work.ts`: the work queue, kept as files in the project; `server/src/worktools.ts`: the tools Claude tabs get for it; `server/src/worktest.ts`: runs of the project's tests; `server/src/workscan.ts`: the scan of a project for what belongs in the queue; `server/src/workwatch.ts`: what a session is seen doing, and the report it is asked for; `server/src/mirror.ts`: the queue as GitHub issues
 - `server/src/auth.ts`: access token, password and wrong-guess limits
 - `server/src/net.ts`: which clients may use plain HTTP
 - `server/src/selfsign.ts`: the certificate made for `--https`
 - `server/src/manager.ts`: projects, tabs, running commands and conversations
 - `server/src/index.ts`: HTTP, WebSocket and authentication
-- `web/src`: React client; `ansi.ts` renders terminal output as text, `Term.tsx` is the terminal for full-screen programs, `Worktrees.tsx` is the Worktrees menu, `Changes.tsx`, `Issues.tsx`, `Pulls.tsx` and `Runs.tsx` are the git and GitHub tabs, `hub.ts` is how one tab asks something of another, `Palette.tsx` is the Ctrl+K box, `Work.tsx` is the Tasks tab, with its graphics in `WorkViz.tsx`, its side panel in `WorkPanel.tsx` and its styles in `work.css`
+- `web/src`: React client; `ansi.ts` renders terminal output as text, `Term.tsx` is the terminal for full-screen programs, `Worktrees.tsx` is the Worktrees menu, `Changes.tsx`, `Issues.tsx`, `Pulls.tsx` and `Runs.tsx` are the git and GitHub tabs, `hub.ts` is how one tab asks something of another, `Palette.tsx` is the Ctrl+K box, `Backend.tsx` is the Backend tab, `Publish.tsx` is the Publish panel, `Work.tsx` is the Tasks tab, with its graphics in `WorkViz.tsx`, its side panel in `WorkPanel.tsx` and its styles in `work.css`
 - `contrib/lightshell.service`: systemd unit
 - `.github/workflows/test.yml`: runs the smoke test on Linux and Windows
 
@@ -51,4 +54,6 @@ npm run test:claude -w server   # live Claude tab test; uses the signed-in accou
 - Changes tabs: staging parts of a file, settling conflicts side by side, choosing which stash to bring back
 - GitHub: writing a review with comments on lines, pull requests from forks in **Open pull request**, attaching pictures to issues, logs of checks that are not GitHub Actions runs, the log of a run while it runs or of steps that passed, artifacts, secrets and variables, approving deployments
 - Claude tabs: slash commands that need Claude Code's terminal dialogs, attachments other than images
+- Publishing: hosts other than Vercel, a preview for each branch, undoing the backend
+- XCiteDB: moving the key for live data to another computer, starter apps, restore points for data
 - Dragging tabs on touch screens

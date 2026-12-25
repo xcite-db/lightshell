@@ -2,7 +2,9 @@
 // mouse and keyboard forwarded to it. Claude tabs drive the same page with their tools.
 
 import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
-import type { ProjectView } from '../../server/src/protocol.ts';
+import type { PageProblem, ProjectView } from '../../server/src/protocol.ts';
+import { askBackend, problemNote, useBackend } from './backendData.ts';
+import { useDismiss } from './Changes.tsx';
 import { conn, useConn } from './conn.ts';
 import { hub } from './hub.ts';
 
@@ -12,6 +14,114 @@ const mods = (e: { altKey: boolean; ctrlKey: boolean; metaKey: boolean; shiftKey
   (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
 
 const BUTTONS = ['left', 'middle', 'right'] as const;
+
+/** Whose eyes the page is seen with: the ordinary browser, or one that belongs to a test person. */
+function ViewAs({ proj, tab, dir, person }: { proj: string; tab: string; dir: string; person?: string }) {
+  const people = useBackend(proj, dir)?.box?.people;
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+  const box = useDismiss(open || !!note, () => (setOpen(false), setNote(null)));
+  if (!people?.length && !person) return null;
+  const be = async (name: string | null) => {
+    setOpen(false);
+    setBusy(true);
+    const r = await askBackend(proj, dir, name === person ? { q: 'signIn', tab } : { q: 'person', tab, person: name });
+    setBusy(false);
+    setNote(r.ok ? (name && !/was signed in/.test(r.note ?? '') ? (r.note ?? null) : null) : (r.error ?? 'It could not be shown.'));
+  };
+  return (
+    <div className="view-as" ref={box}>
+      <button type="button" className={`ghost bordered small${person ? ' on' : ''}`} aria-haspopup="menu" aria-expanded={open} disabled={busy} title="See the app as one of the sandbox's people, each in a browser of their own" onClick={() => setOpen(!open)}>
+        {busy ? '…' : person ? `As ${person}` : 'As you'} ▾
+      </button>
+      {open && (
+        <div className="view-menu" role="menu">
+          <button type="button" role="menuitemradio" aria-checked={!person} onClick={() => void be(null)}>
+            You <span className="muted">the ordinary browser</span>
+          </button>
+          {people?.map((p) => (
+            <button key={p.name} type="button" role="menuitemradio" aria-checked={person === p.name} onClick={() => void be(p.name)}>
+              {p.name} <span className="muted">{person === p.name ? 'sign in on this page' : p.email}</span>
+            </button>
+          ))}
+        </div>
+      )}
+      {note && (
+        <div className="view-menu note" role="status">
+          {note}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** What went wrong on the page: nothing at all until something did. */
+function Problems({ proj, tab, dir, count, url }: { proj: string; tab: string; dir: string; count: number; url: string }) {
+  const [open, setOpen] = useState(false);
+  const [list, setList] = useState<PageProblem[] | null>(null);
+  const [busy, setBusy] = useState(false);
+  const box = useDismiss(open, () => setOpen(false));
+  useEffect(() => {
+    if (!count) return setOpen(false);
+    if (!open) return;
+    // What the server found out about them comes a moment after they are counted.
+    const read = () => void askBackend(proj, dir, { q: 'problems', tab }).then((r) => r.problems && setList(r.problems));
+    read();
+    const timer = window.setTimeout(read, 900);
+    return () => clearTimeout(timer);
+  }, [open, count, proj, dir, tab]);
+  if (!count) return null;
+  const fix = async (p: PageProblem) => {
+    setBusy(true);
+    const shot = await conn.browserShot(proj, tab);
+    setBusy(false);
+    setOpen(false);
+    hub.askClaude('Find out why this goes wrong and fix the cause.', {
+      cwd: dir,
+      title: 'Fix a problem on a page',
+      images: shot.image ? [shot.image] : undefined,
+      notes: [{ title: p.kind === 'error' ? 'Error on the page' : p.fn ? `${p.fn} failed` : `Failed request${p.status ? ` (${p.status})` : ''}`, text: `On the page ${url}:\n${problemNote(p)}` }],
+    });
+  };
+  // The same thing gone wrong many times is one problem.
+  const once = [...new Map((list ?? []).map((p) => [`${p.text}|${p.url}`, p])).values()].reverse().slice(0, 8);
+  return (
+    <div className="view-as" ref={box}>
+      <button type="button" className="problem-pill" aria-expanded={open} title="Something went wrong on this page" onClick={() => setOpen(!open)}>
+        {count} {count === 1 ? 'problem' : 'problems'}
+      </button>
+      {open && (
+        <div className="view-menu problems">
+          {!list && <span className="muted">Reading…</span>}
+          {once.map((p, i) => (
+            <div key={i} className="problem">
+              <b>{p.kind === 'error' ? 'The page has an error' : p.fn ? `The function ${p.fn} failed` : p.status === 403 || p.status === 401 ? 'The backend did not allow this' : 'A request failed'}</b>
+              <span>{p.text.split('\n')[0]}</span>
+              {p.fix && <span className="muted">{p.fix.length > 220 ? `${p.fix.slice(0, 219).trimEnd()}…` : p.fix}</span>}
+              {p.url && (
+                <code>
+                  {p.method} {p.url.replace(/^https?:\/\/[^/]+/, '')}
+                </code>
+              )}
+              {!!p.logs?.length && <pre>{p.logs.slice(-6).join('\n')}</pre>}
+              <div className="wk-row">
+                <button type="button" className={`${i ? 'ghost bordered' : 'primary'} small`} disabled={busy} title="Writes a message for an agent with this problem and a screenshot; nothing is sent until you send it" onClick={() => void fix(p)}>
+                  {busy ? '…' : 'Fix this'}
+                </button>
+                {p.fn && (
+                  <button type="button" className="ghost small" onClick={() => hub.openBackend({ part: 'functions', id: p.fn }, dir)}>
+                    Open in Backend
+                  </button>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
 
 export function BrowserPane({ proj, tab }: { proj: string; tab: TabView }) {
   const c = useConn();
@@ -213,6 +323,8 @@ export function BrowserPane({ proj, tab }: { proj: string; tab: TabView }) {
         <button className="primary small" disabled={!typed?.trim()}>
           Go
         </button>
+        <Problems proj={proj} tab={tab.id} dir={tab.tree ?? tab.cwd} count={state?.problems ?? 0} url={address} />
+        <ViewAs proj={proj} tab={tab.id} dir={tab.tree ?? tab.cwd} person={state?.person} />
         <button
           type="button"
           className="ghost bordered small"
