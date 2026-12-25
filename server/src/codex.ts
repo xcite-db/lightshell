@@ -7,7 +7,8 @@
 // megabytes): it uses the `codex` installed on the server, with whatever sign-in that has.
 //
 // Run this way Codex cannot stop and ask before an action, so what it may do is set up front:
-// a sandbox confines it, and each mode below is one setting of that sandbox.
+// a sandbox confines it, and each mode below is one setting of that sandbox. The tools for the
+// Browser tab and the backend are offered to it over MCP for as long as a turn takes.
 
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -15,7 +16,10 @@ import { homedir, tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { AgentCallbacks, AgentKind, AgentSession, AgentStart } from './agents.js';
+import { backendTools, readingOnly } from './backendtools.js';
+import { browserTools } from './browsertools.js';
 import type { ImageData } from './protocol.js';
+import { offer } from './toolset.js';
 
 const RESULT_CHARS = 20_000;
 const INSTALL_HINT = 'Codex is not installed on this server. Install it with "npm install -g @openai/codex", sign in with "codex login" in a shell tab, then reload this page.';
@@ -124,8 +128,39 @@ class CodexSession implements AgentSession {
     for (const p of pictures) args.push('--image', p);
     if (this.thread) args.push('--', this.thread);
 
-    const child = spawn(codex.file, args, { cwd: this.opts.cwd, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...this.opts.env } });
+    void this.tools().then((t) => {
+      if (this.dead) {
+        if (scratch) rmSync(scratch, { recursive: true, force: true });
+        return t.stop();
+      }
+      this.run(codex, [...args.slice(0, codex.args.length + 2), ...t.args, ...args.slice(codex.args.length + 2)], t, text, scratch, began);
+    });
+  }
+
+  /** Offers lightshell's tools for this turn: the arguments and environment that tell Codex of them. */
+  private async tools(): Promise<{ args: string[]; env: Record<string, string>; stop(): void }> {
+    const args: string[] = [];
+    const env: Record<string, string> = {};
+    const stops: (() => void)[] = [];
+    const sets = [browserTools(this.opts.browser), ...(this.opts.backend ? [backendTools(this.opts.backend)] : [])];
+    for (const set of sets) {
+      // Without them it works as well as it ever did.
+      const o = await offer(this.mode === 'read' ? readingOnly(set) : set).catch(() => undefined);
+      if (!o) continue;
+      const key = `LIGHTSHELL_${set.name.toUpperCase()}_TOKEN`;
+      const at = `mcp_servers.${set.name}`;
+      // Nobody can be asked in this mode, so what is not approved beforehand would be refused.
+      args.push('--config', `${at}.url="${o.url}"`, '--config', `${at}.bearer_token_env_var="${key}"`, '--config', `${at}.default_tools_approval_mode="approve"`, '--config', `${at}.tool_timeout_sec=180`);
+      env[key] = o.secret;
+      stops.push(o.stop);
+    }
+    return { args, env, stop: () => stops.forEach((s) => s()) };
+  }
+
+  private run(codex: Launch, args: string[], tools: { env: Record<string, string>; stop(): void }, text: string, scratch: string | undefined, began: number): void {
+    const child = spawn(codex.file, args, { cwd: this.opts.cwd, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...this.opts.env, ...tools.env } });
     this.child = child;
+    if (this.stopped) child.kill(); // stopped before it began
     let stderr = '';
     let failure: string | undefined;
     let finished = false;
@@ -136,6 +171,7 @@ class CodexSession implements AgentSession {
       if (done) return;
       done = true;
       this.child = undefined;
+      tools.stop();
       if (scratch) rmSync(scratch, { recursive: true, force: true });
       this.written.clear();
       if (this.dead) return; // closed meanwhile; that has been said
@@ -270,8 +306,9 @@ class CodexSession implements AgentSession {
   }
 
   async interrupt(): Promise<void> {
-    if (!this.busy || !this.child) return;
+    if (!this.busy) return;
     this.stopped = true;
+    if (!this.child) return;
     this.child.kill();
     const child = this.child;
     setTimeout(() => {

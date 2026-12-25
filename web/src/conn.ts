@@ -23,7 +23,7 @@ import type {
   ArchivedProject,
   QueuedMsg,
   ServerInfo,
-  ServerMsg, AgentInfo, WorkAsk, XciteAsk,
+  ServerMsg, AgentInfo, WorkAsk, XciteAsk, BackendAsk,
 } from '../../server/src/protocol.ts';
 import { AnsiScreen } from './ansi.ts';
 
@@ -86,6 +86,7 @@ export type GitRangeMsg = Extract<ServerMsg, { type: 'gitRange' }>;
 export type GitFilesMsg = Extract<ServerMsg, { type: 'gitFiles' }>;
 export type BrowserShotMsg = Extract<ServerMsg, { type: 'browserShot' }>;
 export type GitMessageMsg = Extract<ServerMsg, { type: 'gitMessage' }>;
+export type BackendAnswer = Extract<ServerMsg, { type: 'backendAnswer' }>;
 export type XciteAnswer = Extract<ServerMsg, { type: 'xciteAnswer' }>;
 export type ProjectMade = Extract<ServerMsg, { type: 'projectMade' }>;
 export type GitOverviewMsg = Extract<ServerMsg, { type: 'gitOverview' }>;
@@ -728,6 +729,16 @@ class Conn {
     return this.ask((id) => ({ type: 'gh', proj, tab, id, ask }));
   }
 
+  /** The backend of a project's checkout: `dir`, or the project's folder without one. */
+  backend(proj: string, dir: string | undefined, ask: BackendAsk): Promise<BackendAnswer> {
+    return this.ask((id) => ({ type: 'backend', proj, id, dir, ask }));
+  }
+
+  /** For what is kept outside of this object and shown through useConn. */
+  redraw(): void {
+    this.notify();
+  }
+
   /** The user's XCiteDB account, and connecting a project to it. */
   xcite(proj: string, ask: XciteAsk): Promise<XciteAnswer> {
     return this.ask((id) => ({ type: 'xcite', proj, id, ask }));
@@ -869,6 +880,7 @@ class Conn {
       case 'gitShow':
       case 'gitMessage':
       case 'xciteAnswer':
+      case 'backendAnswer':
       case 'projectMade':
       case 'projectMoved': {
         const fn = this.asks.get(m.id);

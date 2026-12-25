@@ -95,9 +95,21 @@ What is different:
   without the sandbox is not offered.
 - A reply usually appears when it is complete, not word by word.
 - No model picker (Codex uses the model of its own configuration), no
-  slash commands, no usage meters, no subagents sidebar, and it cannot
-  drive the Browser tab.
+  slash commands, no usage meters and no subagents sidebar.
+- The tools for the Browser tab and the backend are offered to it over MCP,
+  on an address only this computer can use, for as long as a turn takes.
+  As nobody can be asked, they are approved beforehand; in *Read only* it gets
+  those that only look.
 - Commit messages are still written by Claude.
+
+## Tools for the backend
+
+In a project on [XCiteDB](xcitedb.md), Claude and Codex can look at the
+backend of the checkout they work in: its data, functions, rules and logs, and
+who can do what. They can bring the functions and rules of the project's files
+into the sandbox, call a function as a test person, and show the Browser tab as
+one. All of it is in the sandbox. Of the live app they are told only which
+functions failed in the last day. Publishing is yours alone.
 
 ## Other agents
 
@@ -128,6 +140,6 @@ tabs have the type `claude` and their messages are named `claude…` in the
 protocol, whichever agent they run.
 
 Not shared yet: buttons in other tabs still say "Claude" and open a tab of
-the first agent when no agent tab is open in the checkout, and driving the
-Browser tab is wired up for Claude only (an agent is handed the page, and
-has to offer it to its program itself).
+the first agent when no agent tab is open in the checkout. The tools for the
+Browser tab and the backend are handed to every agent, which has to offer them
+to its program itself; `server/src/toolset.ts` serves them over MCP.

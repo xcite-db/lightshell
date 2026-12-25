@@ -1,21 +1,20 @@
-// The tools a Claude tab gets for driving the project's Browser tab.
+// The tools an agent gets for driving the project's Browser tab.
 //
 // They act on the same page the user sees in that tab, so the user can watch and take over.
 // Looking (screenshot, read, console) needs no approval; acting goes through the normal
-// approval flow of the Claude tab.
+// approval flow of the agent's tab.
 
-import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
+import { tool } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import type { BrowserPage } from './browser.js';
+import type { PageProblem } from './protocol.js';
+import { failed, text, type ToolSet } from './toolset.js';
 
 export const BROWSER_SERVER = 'browser';
 const name = (t: string) => `mcp__${BROWSER_SERVER}__${t}`;
 
 /** Tools that only look at the page; they are allowed without asking. */
-export const BROWSER_READ_ONLY = new Set([name('screenshot'), name('read_page'), name('console')]);
-
-const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
-const failed = (err: unknown) => ({ content: [{ type: 'text' as const, text: err instanceof Error ? err.message : String(err) }], isError: true });
+export const BROWSER_READ_ONLY = new Set([name('screenshot'), name('read_page'), name('console'), name('problems')]);
 
 const INSTRUCTIONS = [
   'These tools drive a real browser that runs on the development machine and is shown live to the user in a Browser tab.',
@@ -24,7 +23,17 @@ const INSTRUCTIONS = [
   'Use screenshot when layout or appearance matters. Element numbers are only valid until the page changes; read again after navigating.',
 ].join(' ');
 
-export function browserTools(getPage: () => Promise<BrowserPage>) {
+export const problemText = (p: PageProblem): string =>
+  [
+    p.text,
+    p.url && !p.text.includes(p.url) ? `${p.method} ${p.url} answered ${p.status}` : '',
+    p.fix ? `XCiteDB says: ${p.fix}` : '',
+    p.body && !p.fix ? `The answer: ${p.body}` : '',
+    p.then ? `The page then failed with: ${p.then}` : '',
+    p.logs?.length ? `The function ${p.fn} logged:\n${p.logs.map((l) => `  ${l}`).join('\n')}` : '',
+  ].filter(Boolean).join('\n');
+
+export function browserTools(getPage: () => Promise<BrowserPage>): ToolSet {
   /** Runs an action, waits for the page to settle, and reports where the browser is. */
   const act = async (what: (p: BrowserPage) => Promise<unknown>) => {
     try {
@@ -37,7 +46,7 @@ export function browserTools(getPage: () => Promise<BrowserPage>) {
     }
   };
 
-  return createSdkMcpServer({
+  return {
     name: BROWSER_SERVER,
     version: '1.0.0',
     instructions: INSTRUCTIONS,
@@ -175,6 +184,20 @@ export function browserTools(getPage: () => Promise<BrowserPage>) {
         },
         { annotations: { readOnlyHint: true } },
       ),
+      tool(
+        'problems',
+        'Show what went wrong on the page in the Browser tab since it was loaded: requests that failed, with what the server answered, and uncaught errors.',
+        {},
+        async () => {
+          try {
+            const p = await getPage();
+            return text(p.watch.list.map(problemText).join('\n\n') || 'Nothing went wrong.');
+          } catch (err) {
+            return failed(err);
+          }
+        },
+        { annotations: { readOnlyHint: true } },
+      ),
     ],
-  });
+  };
 }

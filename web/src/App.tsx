@@ -21,6 +21,9 @@ import { ago, ChangesTab, unsentIn, OwnerPick, useOwner } from './Changes.tsx';
 import { addClaudeDraft, ClaudePane, hasClaudeDraft } from './Claude.tsx';
 import { NewTabMenu, tabGlyph, tabKinds } from './NewTab.tsx';
 import { NARROW, TOUCH, useMedia } from './media.ts';
+import { BackendPane } from './Backend.tsx';
+import { useBackend } from './backendData.ts';
+import { PublishPanel } from './Publish.tsx';
 import { hub, want, type ChangesWant, type IssuesWant, type NewTabOptions, writingIssue } from './hub.ts';
 import { IssuesPane } from './Issues.tsx';
 import { Palette } from './Palette.tsx';
@@ -1310,6 +1313,30 @@ function ProjectForm({ home, windows, onDone, onMade, autoFocus }: { home?: stri
 // ---------- git status in the tab bar ----------
 
 /** The state of the checkout in the project's folder, always in view: branch, changes, commits to push and pull. */
+/** What the checkout on screen works against, and the way to publish it. Nothing for a project without either. */
+function BackendChip({ proj, dir, publishing, onPublish }: { proj: string; dir: string; publishing: boolean; onPublish: () => void }) {
+  const st = useBackend(proj, dir);
+  if (!st) return null;
+  return (
+    <>
+      {st.connected && (
+        <button
+          className={`ghost git-chip env${st.box ? '' : ' live'}`}
+          title={st.box ? `This checkout works in the sandbox ${st.box.name}${st.box.shared ? ', which it shares with another' : ''}. Nothing done here reaches live data.\nClick to look at its data, functions and rules` : 'This checkout has no sandbox: its app uses live data.\nClick to make one'}
+          onClick={() => hub.openBackend(undefined, dir)}
+        >
+          {st.box ? 'Sandbox' : 'Live data'}
+        </button>
+      )}
+      {st.site && (
+        <button className={`ghost bordered small publish-btn${publishing ? ' on' : ''}`} aria-expanded={publishing} title={st.published ? `Published at ${st.published.url}` : 'Put this app on the web'} onClick={onPublish}>
+          Publish
+        </button>
+      )}
+    </>
+  );
+}
+
 function GitChip({ proj, onOpen }: { proj: string; onOpen: () => void }) {
   const c = useConn();
   const st = c.repo.get(proj);
@@ -1578,6 +1605,9 @@ export function App() {
     setSel((x) => ({ ...x, proj }));
     if (connect) setXcite(proj);
   };
+  /** The checkout being published: the panel for it is open. */
+  const [publishing, setPublishing] = useState<{ proj: string; dir: string } | null>(null);
+  const closePublish = useCallback(() => setPublishing(null), []);
   const xciteProject = c.projects.find((p) => p.id === xcite);
   const narrow = useMedia(NARROW);
   /** On a narrow screen the project list is out of sight until asked for. */
@@ -1668,7 +1698,7 @@ export function App() {
     const id = want && p?.tabs.find((t) => !want.had.has(t.id))?.id;
     if (!want || !p || !id) return;
     awaitingTab.current = null;
-    if (want.options?.draft) addClaudeDraft(`${p.id}#${id}`, want.options.draft, want.options.images);
+    if (want.options?.draft || want.options?.notes) addClaudeDraft(`${p.id}#${id}`, want.options.draft ?? '', want.options.images, want.options.notes);
     want.options?.then?.(`${p.id}#${id}`);
     setSel((s) => ({ proj: p.id, tabs: { ...s.tabs, [p.id]: id } }));
   }, [c.projects]);
@@ -1761,6 +1791,30 @@ export function App() {
     const at = checkoutOf(cwd);
     return project ? project.tabs.filter((t) => t.type === 'claude' && checkoutOf(t.tree ?? t.cwd) === at) : [];
   };
+  /** The project's folder in the checkout of the tab on screen. */
+  const here = checkoutOf(tab?.tree ?? tab?.cwd) || project?.root || '';
+  hub.checkout = () => here || undefined;
+  hub.openBackend = (w, cwd) => {
+    if (!project) return;
+    const at = checkoutOf(cwd ?? here);
+    const have = project.tabs.find((t) => t.type === 'backend');
+    if (!have) return newTab('backend', at === project.root ? undefined : at, { title: 'backend', then: w ? (key) => want(key, w) : undefined });
+    if (checkoutOf(have.cwd) !== at) conn.send({ type: 'changesDir', proj: project.id, tab: have.id, path: treeOf(at, trees, windows)?.path ?? trees?.find((x) => x.main)?.path ?? project.root });
+    if (w) want(`${project.id}#${have.id}`, w);
+    pickTab(project.id, have.id);
+  };
+  hub.showAs = (person) => {
+    if (!project) return;
+    const show = (key: string) => {
+      const id = key.slice(key.indexOf('#') + 1);
+      void conn.backend(project.id, here, { q: 'person', tab: id, person }).then((r) => !r.ok && conn.fail(r.error ?? 'It could not be shown.'));
+    };
+    const have = project.tabs.find((t) => t.type === 'browser');
+    if (!have) return newTab('browser', undefined, { then: show });
+    show(`${project.id}#${have.id}`);
+    pickTab(project.id, have.id);
+  };
+  hub.publish = () => project && setPublishing({ proj: project.id, dir: here });
   hub.newTab = newTab;
   hub.openChanges = openChanges;
   hub.openIssues = openIssues;
@@ -1781,17 +1835,17 @@ export function App() {
     const there = claudeTabs(o.cwd);
     // The one that is free to listen, and of those the one used last.
     const t = there.findLast((x) => !x.busy) ?? there[there.length - 1];
-    if (!t) return newTab('claude', o.cwd, { title: o.title, draft: text, images: o.images });
+    if (!t) return newTab('claude', o.cwd, { title: o.title, draft: text, images: o.images, notes: o.notes });
     // Pictures go along only to an agent that takes them.
-    addClaudeDraft(`${project.id}#${t.id}`, text, c.agentOf(project.id, t.id).images ? o.images : undefined);
+    addClaudeDraft(`${project.id}#${t.id}`, text, c.agentOf(project.id, t.id).images ? o.images : undefined, o.notes);
     pickTab(project.id, t.id);
   };
 
   // Tabs are shown by checkout: the project's own first, then each worktree's together.
   const groups: { tree?: ReturnType<typeof treeOf>; tabs: TabView[] }[] = [];
   for (const t of project?.tabs ?? []) {
-    // (A Changes tab goes from checkout to checkout; it says itself which one it shows.)
-    const tree = t.type === 'changes' ? undefined : treeOf(t.tree ?? t.cwd, trees, windows);
+    // (A Changes or Backend tab goes from checkout to checkout; it says itself which one it shows.)
+    const tree = t.type === 'changes' || t.type === 'backend' ? undefined : treeOf(t.tree ?? t.cwd, trees, windows);
     const g = groups.find((x) => x.tree?.path === tree?.path);
     if (g) g.tabs.push(t);
     else if (tree) groups.push({ tree, tabs: [t] });
@@ -1831,6 +1885,7 @@ export function App() {
       ) : (
         <GitChip key={`chip-${project.id}`} proj={project.id} onOpen={() => openChanges(project.root)} />
       )}
+      <BackendChip key={`env-${project.id}-${here}`} proj={project.id} dir={here} publishing={publishing?.proj === project.id} onPublish={() => setPublishing(publishing?.proj === project.id ? null : { proj: project.id, dir: here })} />
       <Worktrees key={project.id} project={project} windows={windows} short={(p) => shortPath(p, home)} onNewTab={newTab} />
     </>
   );
@@ -2049,7 +2104,7 @@ export function App() {
                     value={t.title}
                     onSave={(title) => conn.send({ type: 'renameTab', proj: project.id, tab: t.id, title })}
                   />
-                  {t.type === 'changes' && treeOf(t.cwd, trees, windows) ? <span className="tree-badge">{treeName(treeOf(t.cwd, trees, windows)!)}</span> : null}
+                  {(t.type === 'changes' || t.type === 'backend') && treeOf(t.cwd, trees, windows) ? <span className="tree-badge">{treeName(treeOf(t.cwd, trees, windows)!)}</span> : null}
                   {t.bg ? (
                     <span className="bg-badge" title={`${t.bg} background ${t.bg === 1 ? 'task is' : 'tasks are'} running`}>
                       {t.bg}
@@ -2081,6 +2136,8 @@ export function App() {
             <LinksContext.Provider value={linksFor(project.id, tab?.id, tab?.type)}>
             {tab && tab.type === 'changes' ? (
               <ChangesTab key={tab.id} project={project} tab={tab} onNewTab={newTab} />
+            ) : tab && tab.type === 'backend' ? (
+              <BackendPane key={tab.id + tab.cwd} proj={project.id} tab={tab} onConnect={() => setXcite(project.id)} />
             ) : tab && tab.type === 'issues' ? (
               <IssuesPane key={tab.id} proj={project.id} tab={tab} onNewTab={newTab} />
             ) : tab && isBrowser ? (
@@ -2113,6 +2170,7 @@ export function App() {
               </div>
             )}
             </LinksContext.Provider>
+            {publishing?.proj === project.id && <PublishPanel key={publishing.dir} proj={project.id} dir={publishing.dir} name={project.name} onClose={closePublish} />}
           </>
         )}
       </main>

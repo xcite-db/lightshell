@@ -33,8 +33,8 @@ that is open if one is.
   the project's folder, the box offers the new one a worktree of its own.
 - **Waiting for you** lists everything that goes no further without you, the
   most urgent first: a session that stopped for an approval or a question, a
-  merge to finish, failing checks on GitHub, tests that failed here, and work
-  to review. Each has the button that deals with it.
+  merge to finish, failing checks on GitHub, tests that failed here, a published
+  app that is down or whose functions fail, and work to review. Each has the button that deals with it.
 - **What is going on.** Below that are the cards of what an agent is working on
   at this moment, whatever the statuses say: each item whose session is in a
   turn (how many of its steps are done, the step it is on, where things stand
@@ -119,7 +119,8 @@ that is open if one is.
   the files that differ between where its work started and its checkout now
   (committed or not; the queue's own files left out), *See the changes*,
   which opens exactly that difference in a Changes tab, and the session to
-  read what the agent said. Then *Accept: done*, or *Send back* with what is
+  read what the agent said. For a [backend](xcitedb.md) it also says which
+  functions and rules changed, and checks who can do what. Then *Accept: done*, or *Send back* with what is
   still wanted: the item is being done again and its session gets your words
   as a message; with the session closed, the item goes back in the queue with
   your note in its log. In a checkout shared by several items the difference

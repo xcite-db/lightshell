@@ -16,6 +16,7 @@
 
 import { delimiter, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import type { BackendApi } from './backendtools.js';
 import type { BrowserPage } from './browser.js';
 import type { WorkApi } from './work.js';
 import { claudeAgent } from './claude.js';
@@ -127,6 +128,8 @@ export interface AgentStart {
   browser(): Promise<BrowserPage>;
   /** The project's work queue, when it has one, for an agent that can be given tools to read and add to it. */
   work?: WorkApi;
+  /** The project's backend on XCiteDB, when it has one, for an agent that can be given tools to look at it. */
+  backend?: BackendApi;
 }
 
 export interface AgentKind {

@@ -14,6 +14,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'nod
 import { homedir } from 'node:os';
 import { basename, delimiter, join } from 'node:path';
 import { WebSocket } from 'ws';
+import { PageWatch } from './browserwatch.js';
 import { toolsBin } from './tools.js';
 
 export interface PageState {
@@ -22,6 +23,10 @@ export interface PageState {
   loading: boolean;
   canBack: boolean;
   canForward: boolean;
+  /** How many things went wrong since the page was loaded. */
+  problems?: number;
+  /** The test person whose browser this is. */
+  person?: string;
 }
 
 export interface PageEvents {
@@ -268,6 +273,20 @@ const BY_TEXT = (text: string) => `(() => {
   return best;
 })()`;
 
+/** Where the field for the email address or the password of a sign-in form is: one with a single password in it, as signing up has. */
+const FORM = (what: 'email' | 'password') => `(() => {
+  const seen = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && !e.disabled; };
+  const pass = [...document.querySelectorAll('input[type=password]')].filter(seen);
+  if (pass.length !== 1) return null;
+  const all = [...(pass[0].form || document).querySelectorAll('input')].filter(seen);
+  const before = all.slice(0, all.indexOf(pass[0])).filter((e) => /^(text|email|)$/.test(e.type));
+  const e = ${what === 'password'} ? pass[0] : before.find((e) => e.type === 'email' || /e-?mail|user|login/i.test(e.name + e.id + e.autocomplete + e.placeholder)) || before.at(-1);
+  if (!e) return null;
+  e.scrollIntoView({ block: 'center' });
+  const r = e.getBoundingClientRect();
+  return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+})()`;
+
 // ---------- one page ----------
 
 export class BrowserPage {
@@ -282,20 +301,31 @@ export class BrowserPage {
   private closed = false;
   private refreshing: Promise<void> | undefined;
   private loadWaiters = new Set<() => void>();
+  readonly watch: PageWatch;
 
   constructor(
     private cdp: Cdp,
     readonly targetId: string,
     readonly session: string,
     private events: PageEvents,
-  ) {}
+    person?: string,
+  ) {
+    if (person) this.state.person = person;
+    this.watch = new PageWatch(
+      (method, params) => this.send(method, params),
+      () => {
+        this.state = { ...this.state, problems: this.watch.list.length || undefined };
+        this.events.state(this.state);
+      },
+    );
+  }
 
   private send<T = any>(method: string, params: Params = {}): Promise<T> {
     return this.cdp.send<T>(method, params, this.session);
   }
 
   async init(): Promise<void> {
-    await Promise.all([this.send('Page.enable'), this.send('Runtime.enable')]);
+    await Promise.all([this.send('Page.enable'), this.send('Runtime.enable'), this.watch.init()]);
     const tree = await this.send<{ frameTree: { frame: { id: string } } }>('Page.getFrameTree');
     this.mainFrame = tree.frameTree.frame.id;
     await this.applySize();
@@ -307,6 +337,9 @@ export class BrowserPage {
 
   /** Called for every protocol event of this page. */
   onEvent(method: string, p: any): void {
+    // Another page is asked for: what went wrong on this one is over.
+    if (method === 'Network.requestWillBeSent' && p.type === 'Document' && p.frameId === this.mainFrame && !p.redirectResponse) this.watch.clear();
+    this.watch.onEvent(method, p);
     switch (method) {
       case 'Page.screencastFrame':
         void this.send('Page.screencastFrameAck', { sessionId: p.sessionId }).catch(() => undefined);
@@ -314,6 +347,7 @@ export class BrowserPage {
         break;
       case 'Page.frameStartedLoading':
         if (p.frameId === this.mainFrame) this.setLoading(true);
+
         break;
       case 'Page.frameStoppedLoading':
         if (p.frameId === this.mainFrame) {
@@ -376,6 +410,7 @@ export class BrowserPage {
         const h = await this.send<{ currentIndex: number; entries: { url: string; title: string }[] }>('Page.getNavigationHistory');
         const cur = h.entries[h.currentIndex];
         const next: PageState = {
+          ...this.state,
           url: cur?.url ?? this.state.url,
           title: cur?.title ?? '',
           loading: this.state.loading,
@@ -413,6 +448,7 @@ export class BrowserPage {
 
   async navigate(typed: string): Promise<void> {
     const url = toUrl(typed);
+    await this.watch.guard();
     const r = await this.send<{ errorText?: string }>('Page.navigate', { url });
     // A failed load still shows the browser's own error page; say why it failed.
     if (r.errorText && r.errorText !== 'net::ERR_ABORTED') {
@@ -427,7 +463,8 @@ export class BrowserPage {
     if (to) await this.send('Page.navigateToHistoryEntry', { entryId: to.id });
   }
 
-  reload(): Promise<unknown> {
+  async reload(): Promise<unknown> {
+    await this.watch.guard();
     return this.send('Page.reload');
   }
 
@@ -541,6 +578,25 @@ export class BrowserPage {
     await this.clickAt(at.x, at.y);
   }
 
+  /** Signs in with the page's own form, when it shows one. Answers whether it did. */
+  async signIn(email: string, password: string): Promise<boolean> {
+    const at = await this.evaluate<{ x: number; y: number } | null>(FORM('email'));
+    if (!at) return false;
+    for (const [what, value] of [['email', email], ['password', password]] as const) {
+      const f = await this.evaluate<{ x: number; y: number } | null>(FORM(what));
+      if (!f) return false;
+      await this.clickAt(f.x, f.y, 3);
+      await this.insertText(value);
+    }
+    await this.press('Enter');
+    return true;
+  }
+
+  /** What another page in this one's place takes over. */
+  get view(): { width: number; height: number; scale: number; casting: boolean } {
+    return { ...this.size, scale: this.scale, casting: this.casting };
+  }
+
   markClosed(): void {
     if (this.closed) return;
     this.closed = true;
@@ -559,6 +615,9 @@ export class BrowserHost {
   private bySession = new Map<string, BrowserPage>();
   private byTarget = new Map<string, BrowserPage>();
   private stopping = false;
+  /** The browser each test person has for themselves, with its own sign-ins, and which one a page is in. */
+  private contexts = new Map<string, string>();
+  private persons = new Map<string, { id: string; name: string }>();
 
   constructor(private profileDir: string) {}
 
@@ -672,6 +731,7 @@ export class BrowserHost {
     this.proc = undefined;
     const all = [...this.bySession.values()];
     this.pages.clear();
+    this.contexts.clear();
     this.bySession.clear();
     this.byTarget.clear();
     for (const p of all) p.markClosed();
@@ -687,17 +747,25 @@ export class BrowserHost {
     if (!page) {
       page = (async () => {
         const cdp = await this.connection();
-        const { targetId } = await cdp.send<{ targetId: string }>('Target.createTarget', { url: 'about:blank' });
+        const person = this.persons.get(key);
+        let browserContextId = person && this.contexts.get(person.id);
+        if (person && !browserContextId) {
+          ({ browserContextId } = await cdp.send<{ browserContextId: string }>('Target.createBrowserContext', { disposeOnDetach: true }));
+          this.contexts.set(person.id, browserContextId);
+        }
+        const { targetId } = await cdp.send<{ targetId: string }>('Target.createTarget', { url: 'about:blank', browserContextId });
         const { sessionId } = await cdp.send<{ sessionId: string }>('Target.attachToTarget', { targetId, flatten: true });
         const p = new BrowserPage(cdp, targetId, sessionId, {
           ...events,
           gone: () => {
-            this.pages.delete(key);
             this.bySession.delete(sessionId);
             this.byTarget.delete(targetId);
+            // Another page may have taken its place already.
+            if (this.pages.get(key) !== page) return;
+            this.pages.delete(key);
             events.gone();
           },
-        });
+        }, person?.name);
         this.bySession.set(sessionId, p);
         this.byTarget.set(targetId, p);
         await p.init();
@@ -708,6 +776,28 @@ export class BrowserHost {
       page.catch(() => {
         if (this.pages.get(key) === page) this.pages.delete(key);
       });
+    }
+    return page;
+  }
+
+  /**
+   * Shows a tab's page as somebody else sees it: in a browser of their own, at the same address.
+   * `id` tells people of different sandboxes apart; without one it is the ordinary browser again.
+   */
+  async become(key: string, person: { id: string; name: string } | undefined, events: PageEvents): Promise<BrowserPage> {
+    const old = await this.pages.get(key)?.catch(() => undefined);
+    if (this.persons.get(key)?.id === person?.id && old) return old;
+    if (person) this.persons.set(key, person);
+    else this.persons.delete(key);
+    this.pages.delete(key);
+    const page = await this.open(key, events, old?.state.url);
+    if (old) {
+      const { width, height, scale, casting } = old.view;
+      const cdp = await this.connection();
+      await cdp.send('Target.closeTarget', { targetId: old.targetId }).catch(() => undefined);
+      old.markClosed();
+      await page.resize(width, height, scale);
+      if (casting) await page.startCast();
     }
     return page;
   }

@@ -4,9 +4,10 @@
 // spare it from knowing the folder and the file format, and work from inside a worktree too.
 // Other agents get the same through AgentStart.work, wrapped in whatever they take tools as.
 
-import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
+import { tool } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import type { WorkPlan } from './protocol.js';
+import { failed, text, type ToolSet } from './toolset.js';
 import { foundWords, type WorkApi } from './work.js';
 
 export const WORK_SERVER = 'work';
@@ -16,9 +17,6 @@ const name = (t: string) => `mcp__${WORK_SERVER}__${t}`;
 export const WORK_READ_ONLY = new Set([name('list'), name('brief')]);
 /** Keeping the record of one's own work needs none either: it changes only the queue's files. */
 export const WORK_RECORD = new Set([name('progress'), name('note'), name('add'), name('take'), name('plan')]);
-
-const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
-const failed = (err: unknown) => ({ content: [{ type: 'text' as const, text: err instanceof Error ? err.message : String(err) }], isError: true });
 
 const instructions = (work: WorkApi): string => [
   "These tools read and add to the project's work queue, which the user sees in a Tasks tab: the things to do, each with a status (todo, doing, review, done) and tags.",
@@ -37,8 +35,8 @@ const instructions = (work: WorkApi): string => [
 export const plannedWords = (plan: WorkPlan, fresh: boolean): string =>
   `A note from the development environment, not from the user: the plan the user just approved was ${fresh ? 'saved as' : 'written over'} the plan "${plan.id}" of the project's work queue (${plan.file}), where the user follows the work. ${fresh ? `If its title, "${plan.title}", does not say what the plan is for, give it one that does with the plan tool. ` : ''}Before you start on it, add each of its steps to the queue with the add tool, giving "${plan.id}" as the plan${fresh ? '' : ' (list the queue first: steps that are items already are not added again)'}; then take each item as you come to it and record its progress. Do not mention this in your answer.`;
 
-export function workTools(work: WorkApi) {
-  return createSdkMcpServer({
+export function workTools(work: WorkApi): ToolSet {
+  return {
     name: WORK_SERVER,
     version: '1.0.0',
     instructions: instructions(work),
@@ -160,5 +158,5 @@ export function workTools(work: WorkApi) {
         },
       ),
     ],
-  });
+  };
 }

@@ -14,6 +14,7 @@ import { copyFileSync, cpSync, existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import {
+  createSdkMcpServer,
   query,
   type McpServerConfig,
   type PermissionResult,
@@ -24,6 +25,7 @@ import {
   type SlashCommand,
 } from '@anthropic-ai/claude-agent-sdk';
 import type { AgentCallbacks, AgentKind, AgentSession } from './agents.js';
+import { BACKEND_FREE, BACKEND_SERVER, backendTools } from './backendtools.js';
 import { BROWSER_READ_ONLY, BROWSER_SERVER, browserTools } from './browsertools.js';
 import { WORK_READ_ONLY, WORK_RECORD, WORK_SERVER, workTools } from './worktools.js';
 import type { ClaudeMode, ClaudeTask, ImageData, SlashCmd } from './protocol.js';
@@ -808,8 +810,12 @@ export const claudeAgent: AgentKind = {
   ],
   start: (opts, cb) =>
     new ClaudeSession(opts.cwd, opts.resume, opts.mode as ClaudeMode, cb, {
-      mcpServers: { [BROWSER_SERVER]: browserTools(opts.browser), ...(opts.work ? { [WORK_SERVER]: workTools(opts.work) } : {}) },
-      allow: new Set([...BROWSER_READ_ONLY, ...WORK_READ_ONLY, ...WORK_RECORD]),
+      mcpServers: {
+        [BROWSER_SERVER]: createSdkMcpServer(browserTools(opts.browser)),
+        ...(opts.work ? { [WORK_SERVER]: createSdkMcpServer(workTools(opts.work)) } : {}),
+        ...(opts.backend ? { [BACKEND_SERVER]: createSdkMcpServer(backendTools(opts.backend)) } : {}),
+      },
+      allow: new Set([...BACKEND_FREE, ...BROWSER_READ_ONLY, ...WORK_READ_ONLY, ...WORK_RECORD]),
       model: opts.model,
       env: opts.env,
       owed: opts.work?.owed,

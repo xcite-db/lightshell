@@ -3,7 +3,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, renameSync, statSync } from 'node:fs';
 import { homedir, totalmem } from 'node:os';
-import type { BrowserHost, BrowserPage, KeyInput, MouseInput } from './browser.js';
+import type { BrowserHost, BrowserPage, PageEvents, KeyInput, MouseInput } from './browser.js';
 import { Displays } from './display.js';
 import { agentKind, agentKinds, DEFAULT_AGENT, type AgentKind, type AgentSession } from './agents.js';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -38,8 +38,16 @@ import type {
   TabType,
   Worktree,
   XciteAsk,
+  BackendAnswer,
+  BackendAsk,
+  BackendState,
 } from './protocol.js';
-import { xciteCode, xciteConnect, xciteResend, xciteSignIn, xciteSignOut, xciteSignUp, xciteState } from './xcitedb.js';
+import { applyToBox, checkAccess, cliOf, docOf, folderOf, hasBundle, liveErrors, runsOf, stateOf, tryOut, viewOf } from './backend.js';
+import type { BackendApi } from './backendtools.js';
+import { health, isSite, look, publish, publishedOf, publishRun, undo } from './publish.js';
+import { boxOf, dropBox } from './xcitebox.js';
+import { changesOf } from './xciterules.js';
+import { giveBox, hasKeys, xciteCode, xciteConnect, xciteResend, xciteSignIn, xciteSignOut, xciteSignUp, xciteState } from './xcitedb.js';
 import { complete, type Completion } from './complete.js';
 import {
   addWorktree,
@@ -678,7 +686,7 @@ export class Manager {
   }
 
   async createTab(proj: string, title?: string, kind: TabType = 'shell', cwd?: string, agent?: string): Promise<TabMeta> {
-    if (!['shell', 'claude', 'files', 'browser', 'changes', 'issues', 'display', 'work'].includes(kind)) throw new Error('unknown tab type');
+    if (!['shell', 'claude', 'files', 'browser', 'changes', 'issues', 'display', 'work', 'backend'].includes(kind)) throw new Error('unknown tab type');
     const ai = kind === 'claude' ? agentKind(agent) : undefined;
     if (kind === 'claude' && !ai) throw new Error(`this server has no agent called "${agent}"`);
     const why = ai?.unavailable?.();
@@ -753,6 +761,8 @@ export class Manager {
     let op: { ok: boolean; added?: string; error?: string };
     try {
       op = { ok: true, added: await addWorktree(root, name) };
+      // Work on a branch must not get in the way of what is tried in the main folder.
+      if (boxOf(root) && op.added) void this.giveBox(proj, this.inTree(root, op.added)).catch(() => undefined);
     } catch (err) {
       op = { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
@@ -783,6 +793,7 @@ export class Manager {
       }
       if (using.length) await new Promise((r) => setTimeout(r, 300));
       await removeWorktree(root, gone, force);
+      void dropBox(this.inTree(root, gone));
       op = { ok: true };
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err);
@@ -1922,10 +1933,10 @@ export class Manager {
     }
   }
 
-  /** Turns a Changes tab to another checkout of the project's repository. */
+  /** Turns a Changes or Backend tab to another checkout of the project's repository. */
   async changesDir(proj: string, tab: string, path: string): Promise<void> {
     const t = this.tab(proj, tab);
-    if (t.type !== 'changes') throw new Error('not a Changes tab');
+    if (t.type !== 'changes' && t.type !== 'backend') throw new Error('not a Changes or Backend tab');
     const root = this.project(proj).root;
     const w = (await listWorktrees(root)).find((x) => x.path === resolve(path));
     if (!w || w.missing) throw new Error('That folder is not a checkout of this repository.');
@@ -2363,6 +2374,147 @@ export class Manager {
     };
   }
 
+  // ---------- the backend on XCiteDB, and publishing ----------
+
+  /** Where the project is in another checkout: it may be a folder inside its repository. */
+  private inTree(root: string, tree: string): string {
+    for (let at = root; dirname(at) !== at; at = dirname(at)) if (existsSync(join(at, '.git'))) return join(tree, relative(at, root));
+    return tree;
+  }
+
+  /** The project's folder in the checkout that a folder is in; the main one when it is in none. */
+  private async backendDir(proj: string, at?: string): Promise<string> {
+    const { root } = this.project(proj);
+    if (!at || resolve(at) === root) return root;
+    const trees = await this.treesOf(proj);
+    const tree = checkoutOf(trees, resolve(at));
+    return !tree || !existsSync(tree) || tree === checkoutOf(trees, root) ? root : this.inTree(root, tree);
+  }
+
+  /** Makes a checkout a sandbox and brings its functions and rules there. */
+  private async giveBox(proj: string, dir: string): Promise<string | undefined> {
+    const { root } = this.project(proj);
+    let note = await giveBox(root, dir);
+    if (hasBundle(dir) && cliOf(root, dir)) await applyToBox(root, dir).catch((err: Error) => (note = `${note ? `${note} ` : ''}Its functions and rules were not brought there: ${err.message}`));
+    this.broadcast({ type: 'backendChanged', proj });
+    return note;
+  }
+
+  /** What an agent's tools for the backend do: always in the checkout the agent works in then. */
+  private backendFor(proj: string, tab: string): BackendApi | undefined {
+    const { root } = this.project(proj);
+    if (!hasKeys(root)) return undefined;
+    const here = () => {
+      const t = this.tab(proj, tab);
+      return this.backendDir(proj, t.tree ?? t.cwd);
+    };
+    let dir = root;
+    void here().then((d) => (dir = d), () => undefined);
+    return {
+      state: () => stateOf(root, dir),
+      view: async () => viewOf(root, (dir = await here()), 'sandbox'),
+      data: async (path) => {
+        const at = await here();
+        const p = `/${path.replace(/^\/+|\/+$/g, '')}`;
+        const inside = await folderOf(root, at, 'sandbox', p);
+        const doc = p === '/' ? undefined : await docOf(root, at, 'sandbox', p).catch((err: unknown) => {
+          if (inside.length) return undefined;
+          throw err;
+        });
+        return [doc?.slice(0, 20_000), inside.length ? `In ${p}:\n${inside.map((f) => `- ${f.path}${f.kids ? '/' : ''}`).join('\n')}` : ''].filter(Boolean).join('\n\n') || 'Nothing is there.';
+      },
+      runs: async (fn) => runsOf(root, await here(), 'sandbox', fn),
+      tryOut: async (fn, input, person) => tryOut(await here(), fn, input, person),
+      check: async () => checkAccess(await here()),
+      apply: async () => {
+        const got = await applyToBox(root, await here());
+        this.broadcast({ type: 'backendChanged', proj });
+        return got;
+      },
+      viewAs: async (person) => this.browserAs(proj, await this.browserTabFor(proj), await here(), person),
+      liveErrors: () => liveErrors(root),
+    };
+  }
+
+  /** Answers about the backend of one of the project's checkouts. */
+  async backend(proj: string, id: number, where: string | undefined, ask: BackendAsk): Promise<ServerMsg> {
+    const answer = (a: Partial<BackendAnswer>): ServerMsg => ({ type: 'backendAnswer', id, ok: true, ...a });
+    try {
+      const { root } = this.project(proj);
+      const dir = await this.backendDir(proj, where);
+      const from = 'where' in ask && ask.where === 'live' ? 'live' : 'sandbox';
+      switch (ask.q) {
+        case 'state':
+          break;
+        case 'box': {
+          const note = await this.giveBox(proj, dir);
+          return answer({ note, state: this.backendState(root, dir) });
+        }
+        case 'view':
+          return answer({ view: await viewOf(root, dir, from) });
+        case 'folder':
+          return answer({ folders: await folderOf(root, dir, from, String(ask.path)) });
+        case 'doc':
+          return answer({ text: await docOf(root, dir, from, String(ask.path)) });
+        case 'runs':
+          return answer({ runs: await runsOf(root, dir, from, String(ask.name)) });
+        case 'try': {
+          const got = await tryOut(dir, String(ask.name), String(ask.input ?? ''), ask.person ? String(ask.person) : undefined);
+          return answer({ text: got.text, runs: [got.run] });
+        }
+        case 'check':
+          return answer({ check: await checkAccess(dir) });
+        case 'apply': {
+          const changes = await applyToBox(root, dir);
+          this.broadcast({ type: 'backendChanged', proj });
+          return answer({ changes });
+        }
+        case 'changed': {
+          const files = Array.isArray(ask.files) ? ask.files.map((f) => ({ path: String(f?.path), status: String(f?.status ?? '') })) : undefined;
+          const sum = await gitSummary(dir);
+          return answer({ changes: changesOf(sum.root, files ?? sum.files) });
+        }
+        case 'problems': {
+          const k = key(proj, String(ask.tab));
+          return answer({ problems: this.browser.has(k) ? (await this.page(proj, String(ask.tab))).watch.list : [] });
+        }
+        case 'person':
+          return answer({ note: await this.browserAs(proj, String(ask.tab), dir, ask.person === null ? null : String(ask.person)) });
+        case 'signIn': {
+          const page = await this.page(proj, String(ask.tab));
+          const who = boxOf(dir)?.people.find((p) => p.name === page.state.person);
+          if (!who) throw new Error('The Browser tab is not shown as a test person of this checkout.');
+          return answer({ note: await this.signIn(page, who) });
+        }
+        case 'health':
+          return answer({ health: await health(root) });
+        case 'publishLook':
+          return answer({ look: await look(root, dir, (await readSettings(root)).test ?? guessTest(root)) });
+        case 'publish': {
+          const run = publish(root, dir, { name: String(ask.name ?? ''), planHash: ask.planHash ? String(ask.planHash) : undefined, test: (await readSettings(root)).test ?? guessTest(root) });
+          return answer({ run });
+        }
+        case 'publishRun':
+          return answer({ run: publishRun(root) });
+        case 'publishUndo': {
+          const to = await undo(root);
+          this.broadcast({ type: 'backendChanged', proj });
+          return answer({ note: `The site is as it was on ${new Date(to.at).toLocaleString()}. The backend was not changed back.` });
+        }
+        default:
+          throw new Error('unknown question');
+      }
+      return answer({ state: this.backendState(root, dir) });
+    } catch (err) {
+      return { type: 'backendAnswer', id, ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  private backendState(root: string, dir: string): BackendState {
+    const last = publishedOf(root);
+    return { ...stateOf(root, dir), site: !!last || isSite(dir) || undefined, published: last && { url: last.url, at: last.at } };
+  }
+
   /** The user's XCiteDB account, and connecting a project to it. */
   async xcite(proj: string, id: number, ask: XciteAsk): Promise<ServerMsg> {
     try {
@@ -2388,6 +2540,7 @@ export class Manager {
           break;
         case 'connect':
           more.made = await xciteConnect(root, String(ask.name ?? ''), ask.org === undefined ? undefined : String(ask.org), ask.newOrg === undefined ? undefined : String(ask.newOrg));
+          this.broadcast({ type: 'backendChanged', proj });
           return { type: 'xciteAnswer', id, ok: true, ...more };
         default:
           throw new Error('unknown question');
@@ -2671,27 +2824,55 @@ export class Manager {
     const t = this.tab(proj, tab);
     if (t.type !== 'browser') throw new Error('not a Browser tab');
     this.pageUsed.set(k, Date.now());
-    return this.browser.open(
-      k,
-      {
-        state: (state) => {
-          this.broadcast({ type: 'browserState', proj, tab, state });
-          const cur = this.tabCache.get(k) ?? this.store.getTab(proj, tab);
-          if (cur && cur.url !== state.url && state.url !== 'about:blank' && !/^chrome-error:/.test(state.url)) {
-            void this.saveTab({ ...cur, url: state.url }).then(() => this.announce());
-          }
-        },
-        frame: (data, width, height) => {
-          const msg: ServerMsg = { type: 'browserFrame', proj, tab, data, width, height };
-          // A client on a slow link gets fewer frames, not a growing queue of old ones.
-          for (const v of this.viewers.get(k) ?? []) if (v.backlog() < 1_500_000) v.send(msg);
-        },
-        gone: () => {
-          if (!this.stopping) this.broadcast({ type: 'browserState', proj, tab, state: null });
-        },
+    return this.browser.open(k, this.pageEvents(proj, tab), t.url);
+  }
+
+  private pageEvents(proj: string, tab: string): PageEvents {
+    const k = key(proj, tab);
+    return {
+      state: (state) => {
+        this.broadcast({ type: 'browserState', proj, tab, state });
+        const cur = this.tabCache.get(k) ?? this.store.getTab(proj, tab);
+        if (cur && cur.url !== state.url && state.url !== 'about:blank' && !/^chrome-error:/.test(state.url)) {
+          void this.saveTab({ ...cur, url: state.url }).then(() => this.announce());
+        }
       },
-      t.url,
-    );
+      frame: (data, width, height) => {
+        const msg: ServerMsg = { type: 'browserFrame', proj, tab, data, width, height };
+        // A client on a slow link gets fewer frames, not a growing queue of old ones.
+        for (const v of this.viewers.get(k) ?? []) if (v.backlog() < 1_500_000) v.send(msg);
+      },
+      gone: () => {
+        if (!this.stopping) this.broadcast({ type: 'browserState', proj, tab, state: null });
+      },
+    };
+  }
+
+  /** Shows a Browser tab as a test person of a checkout's sandbox sees it, or as the ordinary browser again. */
+  private async browserAs(proj: string, tab: string, dir: string, name: string | null): Promise<string> {
+    const k = key(proj, tab);
+    const box = boxOf(dir);
+    const who = name === null ? undefined : box?.people.find((p) => p.name.toLowerCase() === name.toLowerCase());
+    if (name !== null && !who) throw new Error(box ? `There is no test person called ${name}.` : 'There are no test people: this checkout has no sandbox.');
+    // It has to be open for another to take its place.
+    await this.page(proj, tab);
+    const page = await this.browser.become(k, who && { id: `${box!.name}/${who.id}`, name: who.name }, this.pageEvents(proj, tab));
+    this.broadcast({ type: 'browserState', proj, tab, state: page.state });
+    const watching = this.viewers.get(k);
+    if (watching?.size) {
+      await page.startCast();
+      const shot = await page.screenshot().catch(() => undefined);
+      if (shot) for (const v of watching) v.send({ type: 'browserFrame', proj, tab, ...shot });
+    }
+    if (!who) return 'The Browser tab is the ordinary one again.';
+    await page.settled();
+    return this.signIn(page, who);
+  }
+
+  private async signIn(page: BrowserPage, who: { name: string; email: string; password: string }): Promise<string> {
+    if (!(await page.signIn(who.email, who.password))) return `The Browser tab is ${who.name}'s now. No sign-in form is shown: open the page that has it, then sign in as ${who.name}.`;
+    await page.settled();
+    return `${who.name} was signed in with the page's form.`;
   }
 
   /** Starts streaming a Browser tab's page to a client. */
@@ -2701,9 +2882,13 @@ export class Manager {
     if (!set) this.viewers.set(k, (set = new Set()));
     set.add(viewer);
     try {
-      const page = await this.page(proj, tab);
-      if (Number.isFinite(width) && Number.isFinite(height)) await page.resize(width, height, scale);
-      await page.startCast();
+      let page = await this.page(proj, tab);
+      for (let was; was !== page; page = await this.page(proj, tab)) {
+        was = page;
+        if (Number.isFinite(width) && Number.isFinite(height)) await page.resize(width, height, scale);
+        await page.startCast();
+        // Meanwhile another person's page may have taken its place.
+      }
       viewer.send({ type: 'browserState', proj, tab, state: page.state });
       const shot = await page.screenshot();
       viewer.send({ type: 'browserFrame', proj, tab, ...shot });
@@ -3027,7 +3212,7 @@ export class Manager {
     const queue = this.workFor(proj, tab);
     if (queue) this.bare.delete(k);
     else this.bare.add(k);
-    const created: AgentSession = kind.start({ cwd, resume: t.sessionId, mode, model: t.wantModel, env: this.displays.get(proj)?.state.env, browser: () => this.browserFor(proj), work: queue }, {
+    const created: AgentSession = kind.start({ cwd, resume: t.sessionId, mode, model: t.wantModel, env: this.displays.get(proj)?.state.env, browser: () => this.browserFor(proj), work: queue, backend: this.backendFor(proj, tab) }, {
       event: (body) => {
         this.agentUsed.set(k, Date.now());
         if (this.asideEvent(k, body)) return;

@@ -19,7 +19,7 @@ import { commitPrompt, turnsOf, withIssue } from '../src/suggest.js';
 import { Lan, normalMac, parseProcArp, parseProcRoutes, subnetOf, type Found } from '../src/lan.js';
 import { isLoopback, isNearby, parseTrusted } from '../src/net.js';
 import type { Store } from '../src/store.js';
-import { FakeXcite } from './fake-xcitedb.js';
+import { FAKE_CLI, FakeXcite } from './fake-xcitedb.js';
 import { selfSigned } from '../src/selfsign.js';
 import type { ClientMsg, CommandRec, ArchivedProject, ProjectView, ServerMsg } from '../src/protocol.js';
 
@@ -190,6 +190,9 @@ async function main(): Promise<void> {
   // So is XCiteDB, by a small server here; and bun, which would fetch its client, by a script that notes what it was asked.
   const xcitedb = await new FakeXcite().start();
   process.env.LIGHTSHELL_XCITEDB_URL = xcitedb.url;
+  process.env.LIGHTSHELL_VERCEL = join(here, 'fake-vercel.mjs');
+  process.env.FAKE_VERCEL_FILE = join(dataDir, 'vercel.json');
+  process.env.FAKE_VERCEL_URL = xcitedb.url;
   if (!windows) {
     const bin = join(dataDir, 'bin');
     mkdirSync(bin);
@@ -1216,7 +1219,7 @@ async function main(): Promise<void> {
       x = await xcite(app.proj, { q: 'connect', name: 'app', org: org!.id });
       check('and the next try goes on with the same project', x.ok && xcitedb.projects.length === 1 && x.made?.id === xcitedb.projects[0].project_id && (windows || !x.made.warning), x);
       const env = readFileSync(app.env, 'utf8');
-      check('the three keys are in .env.local, each named for what it is', /^XCITEDB_TEST_KEY=sk_test_/m.test(env) && !/^XCITEDB_API_KEY=/m.test(env) && /^XCITEDB_DEPLOY_KEY=sk_live_/m.test(env) && /^VITE_XCITEDB_PUBLIC_KEY=pk_live_/m.test(env) && env.includes(`XCITEDB_URL=${xcitedb.url}`), env);
+      check('.env.local has the keys of a sandbox, and none that changes live data', /^XCITEDB_TEST_KEY=sk_test_/m.test(env) && /^XCITEDB_API_KEY=sk_test_/m.test(env) && /^VITE_XCITEDB_PUBLIC_KEY=pk_test_/m.test(env) && !/sk_live_|DEPLOY/.test(env) && env.includes(`XCITEDB_URL=${xcitedb.url}`), env);
       check('with the password that is shown only once', env.includes(`XCITEDB_ADMIN_PASSWORD="s3cret'#x"`), env);
       const status = execFileSync('git', ['status', '--porcelain', '-uall'], { cwd: app.root }).toString();
       check('git does not see the keys', !status.includes('.env.local') && status.includes('.gitignore'), status);
@@ -1226,6 +1229,147 @@ async function main(): Promise<void> {
       if (!windows) check('the client is added with the package manager in use', x.made?.client === true && readFileSync(join(app.root, 'bun-asked'), 'utf8').trim() === 'add @xcitedbs/client', x);
       x = await xcite(app.proj, { q: 'connect', name: 'app', org: org!.id });
       check('a connected project is not connected over', !x.ok && /not written over/.test(x.error ?? '') && readFileSync(app.env, 'utf8') === env && xcitedb.projects.length === 1, x);
+
+      // ---- its backend, and publishing it ----
+      {
+        type Answer = Extract<ServerMsg, { type: 'backendAnswer' }>;
+        const backend = async (proj: string, ask: Extract<ClientMsg, { type: 'backend' }>['ask'], dir?: string) => {
+          const id = ++asks;
+          const got = c.wait<Answer>((m) => m.type === 'backendAnswer' && m.id === id, 60_000);
+          c.send({ type: 'backend', proj, id, dir, ask });
+          return got;
+        };
+        const project = xcitedb.projects[0].project_id;
+        const live = xcitedb.live.get(project)!;
+        const [name, box] = [...xcitedb.boxes][0];
+        check('the sandbox is as strict as live, and has two people to try things as', xcitedb.boxes.size === 1 && box.strict.default_effect === 'deny' && box.spaces.enabled === true && box.people.length === 2, box);
+        const vault = join(dataDir, 'xcitedb.json');
+        check('the key for live data is kept apart, for this user only', /sk_live_/.test(readFileSync(vault, 'utf8')) && (windows || (statSync(vault).mode & 0o077) === 0));
+        let a = await backend(app.proj, { q: 'state' });
+        check('the checkout knows its sandbox; no password or key is sent', a.state?.box?.name === name && a.state.live && !/sk_|pk_|Try-/.test(JSON.stringify(a)), a);
+
+        const rule = (policy_id: string, type: string, actions: string[], match_start: string) => {
+          mkdirSync(join(app.root, 'xcitedb', 'control-plane', 'policies'), { recursive: true });
+          writeFileSync(join(app.root, 'xcitedb', 'control-plane', 'policies', `${policy_id}.json`), JSON.stringify({ policy_id, effect: 'allow', subjects: { type }, actions, resources: { identifiers: [{ match_start }] } }));
+        };
+        const client = join(app.root, 'node_modules', '@xcitedbs', 'client');
+        mkdirSync(join(client, 'dist'), { recursive: true });
+        writeFileSync(join(client, 'package.json'), '{"type":"commonjs"}');
+        writeFileSync(join(client, 'dist', 'cli.js'), FAKE_CLI);
+        writeFileSync(join(app.root, '.gitignore'), `${readFileSync(join(app.root, '.gitignore'), 'utf8')}\nnode_modules\ndist\n`);
+        rule('posts', 'app_user', ['read', 'list'], '/posts/');
+        rule('notes', 'anonymous_app_client', ['read', 'write'], '/notes/');
+        a = await backend(app.proj, { q: 'changed' });
+        check('changed rules are told in plain words', a.changes?.length === 2 && a.changes.some((x) => x.name === 'posts' && x.says === 'Signed-in people can read everything in /posts/.' && !x.risky) && a.changes.some((x) => x.name === 'notes' && x.risky), a);
+        a = await backend(app.proj, { q: 'apply' });
+        check('they go to the sandbox and not to live', a.changes?.length === 2 && box.policies.length === 2 && live.policies.length === 0, a);
+        a = await backend(app.proj, { q: 'check' });
+        const notes = a.check?.rows.find((r) => r.path === '/notes/');
+        check('the check finds what visitors can change, by trying', !!a.check?.bad.some((b) => /not signed in can change what is in \/notes\//.test(b)) && notes?.visitor === 'read, change' && !!a.check?.rows.some((r) => r.path === '/posts/' && r.visitor === 'nothing' && r.other === 'read'), a);
+        check('and leaves nothing behind', box.docs.size === 0, [...box.docs.keys()]);
+        rmSync(join(app.root, 'xcitedb', 'control-plane', 'policies', 'notes.json'));
+        box.policies = box.policies.filter((p) => p.policy_id !== 'notes');
+        a = await backend(app.proj, { q: 'check' });
+        check('with the rule gone nothing is unsafe', a.check?.bad.length === 0 && a.check.rows.length === 2, a);
+
+        box.docs.set('/posts/1', { title: 'One' });
+        a = await backend(app.proj, { q: 'view', where: 'sandbox' });
+        check('data, people, functions and rules are shown', a.view?.folders[0]?.path === '/posts' && a.view.people.every((p) => p.test) && a.view.functions.map((f) => f.name).join() === 'hello' && a.view.rules.length === 1, a);
+        a = await backend(app.proj, { q: 'doc', where: 'sandbox', path: '/posts/1' });
+        check('a document can be read', a.text === '{\n  "title": "One"\n}', a);
+        a = await backend(app.proj, { q: 'try', name: 'hello', input: '{"name":"x"}', person: 'Alice' });
+        check('a function is tried as a test person, with what it logged', a.ok && /"by": "Alice"/.test(a.text ?? '') && a.runs?.[0].ok === true && a.runs[0].logs[0]?.text === 'called', a);
+        a = await backend(app.proj, { q: 'try', name: 'hello', input: '' });
+        check('and says why it failed', a.ok && a.runs?.[0].ok === false && a.runs[0].error === 'no name', a);
+
+        // Another checkout gets a sandbox of its own, and takes it along when it goes.
+        execFileSync('git', ['add', '-A'], { cwd: app.root });
+        execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m', 'first'], { cwd: app.root });
+        c.send({ type: 'worktreeAdd', proj: app.proj, name: 'other' });
+        const until = async (is: () => boolean) => {
+          for (let i = 0; i < 100 && !is(); i++) await new Promise((f) => setTimeout(f, 100));
+          return is();
+        };
+        check('a worktree gets a sandbox of its own', await until(() => xcitedb.boxes.size === 2), [...xcitedb.boxes.keys()]);
+        const side = execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: app.root }).toString().split('\n').filter((l) => l.startsWith('worktree ')).map((l) => l.slice(9)).at(-1)!;
+        check('and its own keys', await until(() => existsSync(join(side, '.env.local'))) && /^XCITEDB_API_KEY=sk_test_/m.test(readFileSync(join(side, '.env.local'), 'utf8')) && !readFileSync(join(side, '.env.local'), 'utf8').includes(/^XCITEDB_API_KEY=(.+)$/m.exec(readFileSync(app.env, 'utf8'))![1]));
+        c.send({ type: 'worktreeRemove', proj: app.proj, path: side, force: true });
+        check('which goes when the worktree is removed', await until(() => xcitedb.boxes.size === 1) && xcitedb.boxes.has(name), [...xcitedb.boxes.keys()]);
+
+        if (!windows) {
+          rmSync(join(app.root, 'bun.lock'));
+          const pack = (build: string) => writeFileSync(join(app.root, 'package.json'), JSON.stringify({ name: 'app', scripts: { build: 'node build.cjs' }, devDependencies: { vite: '*' } })) ?? writeFileSync(join(app.root, 'build.cjs'), `require('fs').mkdirSync('dist',{recursive:true});require('fs').writeFileSync('dist/index.html', ${build})`);
+          const vercel = () => JSON.parse(readFileSync(process.env.FAKE_VERCEL_FILE!, 'utf8')) as { asked: string[]; live: string };
+          const publish = async (o: { name?: string } = {}) => {
+            const look = (await backend(app.proj, { q: 'publishLook' })).look!;
+            let r = await backend(app.proj, { q: 'publish', name: o.name ?? look.name, planHash: look.backend?.changes.length ? look.backend.planHash : undefined });
+            for (let i = 0; i < 150 && r.run?.state === 'going'; i++) {
+              await new Promise((f) => setTimeout(f, 200));
+              r = await backend(app.proj, { q: 'publishRun' });
+            }
+            return { look, run: r.run! };
+          };
+          const keys = readFileSync(app.env, 'utf8');
+          const secret = /^XCITEDB_API_KEY=(.+)$/m.exec(keys)![1];
+          pack(`'key ${secret}'`);
+          let p = await publish();
+          check('what would be published is shown first', p.look.account === 'tester' && !p.look.linked && p.look.backend?.changes[0]?.name === 'posts', p.look);
+          check('a site with a secret key in it is not published', p.run.state === 'failed' && /secret key/.test(p.run.error ?? '') && live.policies.length === 0 && !vercel().asked.some((x) => /^(link|deploy)/.test(x)), p.run);
+          pack('process.env.VITE_XCITEDB_PUBLIC_KEY');
+          p = await publish({ name: 'taken' });
+          check('the name of another site is refused', p.run.state === 'failed' && /already/.test(p.run.error ?? ''), p.run);
+          p = await publish();
+          check('publishing goes through, and the site may use the backend', p.run.state === 'done' && p.run.url === xcitedb.url && live.policies.length === 1 && live.origins.includes(xcitedb.url), p.run);
+          const sent = vercel().asked.find((x) => x.startsWith('deploy')) ?? '';
+          check('the site is built with the public key of live', /^pk_live_/.test(readFileSync(join(app.root, 'dist', 'index.html'), 'utf8')) && /VITE_XCITEDB_PUBLIC_KEY=pk_live_/.test(sent), sent);
+          check('and the host gets no other key', !/sk_|TEST|ADMIN/.test(sent), sent);
+          check('.env.local stays as it was, and git clean of the link', readFileSync(app.env, 'utf8') === keys && !execFileSync('git', ['status', '--porcelain'], { cwd: app.root }).toString().includes('.vercel'));
+          const first = vercel().live;
+          p = await publish();
+          check('the next one replaces it', p.run.state === 'done' && p.look.linked && vercel().live !== first, p.run);
+          a = await backend(app.proj, { q: 'publishUndo' });
+          check('it can be taken back', a.ok && vercel().live === first, a);
+          p = await publish();
+          check('and what is published after that is shown again', p.run.state === 'done' && /site-3/.test(vercel().live), vercel());
+          a = await backend(app.proj, { q: 'health' });
+          check('the published app is looked at', a.health?.up === true && a.health.note === 'Working', a);
+          live.runs.push({ function_name: 'hello', ts_ms: Date.now(), http_status: 500, detail: 'broke' });
+          a = await backend(app.proj, { q: 'health' });
+          check('and what failed there is told', a.health?.errors[0]?.fn === 'hello' && /1 failed call/.test(a.health.note), a);
+        }
+
+        // A connection made before there were sandboxes: its key for live data leaves the file.
+        const old = await newProject('old', {});
+        const text = readFileSync(app.env, 'utf8');
+        const deploy = (JSON.parse(readFileSync(vault, 'utf8')) as { live: Record<string, { deploy: string }> }).live[project].deploy;
+        writeFileSync(old.env, `MINE=1\n${/^XCITEDB_URL=.*$/m.exec(text)![0]}\nXCITEDB_PROJECT_ID=${project}\nXCITEDB_DEPLOY_KEY=${deploy}\nVITE_XCITEDB_PUBLIC_KEY=pk_live_1\n`);
+        a = await backend(old.proj, { q: 'box' });
+        const now = readFileSync(old.env, 'utf8');
+        check('an older connection gets a sandbox, and its live key leaves the file', a.ok && !!a.state?.box && now.startsWith('MINE=1\n') && !now.includes(deploy) && /^VITE_XCITEDB_PUBLIC_KEY=pk_test_/m.test(now), { a, now });
+
+        if (process.platform !== 'win32') {
+          type Ev = Extract<ServerMsg, { type: 'claudeEvent' }>;
+          c.send({ type: 'createTab', proj: app.proj, kind: 'claude', agent: 'codex' });
+          await c.wait((m) => m.type === 'projects' && !!m.projects.find((q) => q.id === app.proj)?.tabs.some((t) => t.agent === 'codex'));
+          const tab = c.projects.find((q) => q.id === app.proj)!.tabs.find((t) => t.agent === 'codex')!.id;
+          const say = async (text: string) => {
+            const got = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === tab && m.event.k === 'text' && m.event.text.includes(`said: ${text}`), 15_000);
+            const end = c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === tab && m.event.k === 'result', 15_000);
+            c.send({ type: 'claudeSend', proj: app.proj, tab, text });
+            const e = (await got).event;
+            await end;
+            return e.k === 'text' ? e.text : '';
+          };
+          const t = await say('tools');
+          check('Codex gets the tools for the browser and the backend', /browser: .*screenshot/.test(t) && /backend: .*try_function/.test(t) && t.includes(`Sandbox: ${name}`), t);
+          check('and nobody without the secret does, nor a web page', (t.match(/guess 401; page 401/g) ?? []).length === 2, t);
+          c.send({ type: 'claudeMode', proj: app.proj, tab, mode: 'read' });
+          await c.wait((m) => m.type === 'projects' && m.projects.find((q) => q.id === app.proj)?.tabs.find((x) => x.id === tab)?.mode === 'read');
+          const look = await say('tools again');
+          check('when it may only read, it gets the tools that read', /backend: .*check_access/.test(look) && !/try_function|apply|view_as/.test(look), look);
+          c.send({ type: 'closeTab', proj: app.proj, tab });
+        }
+      }
 
       const py = await newProject('py', { 'pyproject.toml': '', '.env.local': 'MINE=1', 'AGENTS.md': 'Hello.\n', 'CLAUDE.md': '@AGENTS.md\n' }, false);
       x = await xcite(py.proj, { q: 'connect', name: 'py', newOrg: 'Second' });

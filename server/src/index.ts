@@ -27,6 +27,8 @@ import { agentInfos, loadAgents } from './agents.js';
 import { Auth, readNewPassword } from './auth.js';
 import { BrowserHost } from './browser.js';
 import { listDir, receiveUpload, serveFile } from './files.js';
+import { openPublished } from './publish.js';
+import { openKeys } from './xcitebox.js';
 import { Manager, type Viewer } from './manager.js';
 import { askYesNo, identify, Lan, type Found } from './lan.js';
 import { isLoopback, isNearby, parseTrusted } from './net.js';
@@ -165,6 +167,8 @@ try {
   console.error(`lightshell: ${err instanceof Error ? err.message : String(err)}`);
   process.exit(2);
 }
+openKeys(dataDir);
+openPublished(dataDir);
 const manager = new Manager(store, shell, broadcast, new BrowserHost(join(dataDir, 'browser-profile')));
 const updater = new Updater(dataDir, VERSION, broadcast, (code) => void stop(code));
 updater.onFail = () => manager.release();
@@ -572,6 +576,8 @@ async function handle(ws: WebSocket, viewer: Viewer, m: ClientMsg): Promise<void
       return send(ws, await manager.work(String(m.proj), Number(m.id), m.ask));
     case 'xcite':
       return send(ws, await manager.xcite(String(m.proj), Number(m.id), m.ask ?? ({} as never)));
+    case 'backend':
+      return send(ws, await manager.backend(String(m.proj), Number(m.id), m.dir === undefined ? undefined : String(m.dir), m.ask ?? ({} as never)));
     case 'gh':
       return send(ws, await manager.gh(m.proj, m.tab, Number(m.id), m.ask ?? ({} as never)));
     case 'gitDiff':

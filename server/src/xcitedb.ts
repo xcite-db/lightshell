@@ -6,13 +6,14 @@
 // that the next project does not ask again; it is gone when the server stops or on signing out.
 
 import { execFile } from 'node:child_process';
-import { appendFileSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { appendFileSync, chmodSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
 import type { XciteMade, XciteOrg, XciteState } from './protocol.js';
+import { boxOf, keepLive, liveOf, makeBox, shareBox, type Box } from './xcitebox.js';
 
 export const XCITEDB_URL = (process.env.LIGHTSHELL_XCITEDB_URL?.trim() || 'https://xcitedb.net').replace(/\/+$/, '');
 const AUTH = '/api/v1/platform/auth';
-const PACKAGE = '@xcitedbs/client';
+export const PACKAGE = '@xcitedbs/client';
 const ENV_FILE = '.env.local';
 /** How often a sign-up is tried again when the server asks for another proof of work. */
 const SIGN_UP_TRIES = 4;
@@ -226,10 +227,10 @@ function append(file: string, add: string, mode?: number): void {
 }
 
 /** Whether the folder has XCiteDB keys. They are shown only once, so they are never written over. */
-const hasKeys = (root: string): boolean => /^\s*(export\s+)?(VITE_)?XCITEDB_\w+\s*=/m.test(read(join(root, ENV_FILE)));
+export const hasKeys = (root: string): boolean => /^\s*(export\s+)?(VITE_)?XCITEDB_\w+\s*=/m.test(read(join(root, ENV_FILE)));
 
 /** Runs a program in the folder; `code` is undefined when it could not be run at all. */
-function run(cwd: string, program: string, args: string[], timeout = 20_000): Promise<{ code?: number; said: string }> {
+export function run(cwd: string, program: string, args: string[], timeout = 20_000): Promise<{ code?: number; said: string }> {
   // With this set to production, npm would take the project's development packages away.
   const { NODE_ENV: _, ...env } = process.env;
   return new Promise((resolve) => {
@@ -260,8 +261,11 @@ async function keepOutOfGit(root: string): Promise<void> {
 const quoted = (v: string): string => (/^[\w.:/@+-]*$/.test(v) ? v : !v.includes("'") ? `'${v}'` : JSON.stringify(v));
 
 interface Keys {
+  /** Works only inside a test session. */
   dev: string;
+  /** Can change live data: it goes to lightshell's own folder, not to the project's. */
   deploy: string;
+  /** The live project's, for the published app. */
   browser: string;
 }
 /** An XCiteDB project made for a folder whose setting up failed after that: the next try goes on with it. */
@@ -277,64 +281,204 @@ interface Begun {
 const begun = new Map<string, Begun>();
 const underWay = new Set<string>();
 
-function envText(b: Begun): string {
-  const { dev, deploy, browser } = b.keys as Keys;
+/** The app's keys: the sandbox's when there is one, and otherwise those that can do no harm. */
+function envText(b: Begun, box: Box | undefined): string {
+  const { dev, browser } = b.keys as Keys;
   return [
     `# XCiteDB: the project "${b.name.replace(/\s+/g, ' ')}" (${b.id}). Keep this file out of git.`,
     `XCITEDB_URL=${XCITEDB_URL}`,
     `XCITEDB_PROJECT_ID=${b.id}`,
-    '# For development and tests. It works only inside a test session, so it cannot change live data.',
+    ...(box ? [BOX_LINE(box), `XCITEDB_API_KEY=${box.secret}`] : []),
+    '# For automated tests. It works only inside a test session, so it cannot change live data.',
     `XCITEDB_TEST_KEY=${dev}`,
-    '# For deploying. It has full access to live data: use it for that one command, and never in a browser.',
-    `XCITEDB_DEPLOY_KEY=${deploy}`,
-    '# For the browser. It may be public.',
+    `# For the browser. It may be public.${box ? ' This one is the sandbox\'s; the published app gets the live one.' : ''}`,
     `VITE_XCITEDB_URL=${XCITEDB_URL}`,
-    `VITE_XCITEDB_PUBLIC_KEY=${browser}`,
+    `VITE_XCITEDB_PUBLIC_KEY=${box?.browser ?? browser}`,
     ...(b.admin
-      ? ["# The first user of your app, an admin of it. XCiteDB shows this password only once.", `XCITEDB_ADMIN_EMAIL=${quoted(b.admin.email)}`, `XCITEDB_ADMIN_PASSWORD=${quoted(b.admin.password)}`]
+      ? ["# The first user of your live app, an admin of it. XCiteDB shows this password only once.", `XCITEDB_ADMIN_EMAIL=${quoted(b.admin.email)}`, `XCITEDB_ADMIN_PASSWORD=${quoted(b.admin.password)}`]
       : []),
     '',
   ].join('\n');
 }
 
+const BOX_LINE = (box: Box) => `# The sandbox ${box.name}, a separate copy of the backend for this folder. It has full access there, and none to live data.`;
+
+// ---------- the keys of a checkout ----------
+
+/** The settings of an env file. */
+function envOf(file: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const l of read(file).split(/\r?\n/)) {
+    const m = /^\s*(?:export\s+)?([A-Za-z_]\w*)\s*=\s*(.*?)\s*$/.exec(l);
+    if (m) out.set(m[1], /^(['"]).*\1$/.test(m[2]) ? m[2].slice(1, -1) : m[2].replace(/\s+#.*$/, ''));
+  }
+  return out;
+}
+
+/** The XCiteDB project a folder belongs to, as its keys file says. */
+export function xciteProject(dir: string): string | undefined {
+  return envOf(join(dir, ENV_FILE)).get('XCITEDB_PROJECT_ID') || undefined;
+}
+
+/** The name of a variable that holds the public key. Every framework wants another beginning. */
+const PUBLIC_VAR = /^[A-Z][A-Z0-9_]*XCITEDB_PUBLIC_KEY$/;
+/** The variables of the app that the published one needs too, with the live values. */
+export function siteEnv(dir: string): Record<string, string> {
+  const live = liveOf(xciteProject(dir));
+  if (!live?.browser) return {};
+  const out: Record<string, string> = {};
+  for (const k of envOf(join(dir, ENV_FILE)).keys()) {
+    if (PUBLIC_VAR.test(k)) out[k] = live.browser;
+    else if (/^[A-Z][A-Z0-9]*(_PUBLIC)?_XCITEDB_URL$/.test(k)) out[k] = live.url;
+  }
+  return out;
+}
+/** Values in the keys file that must never be in what a browser gets. */
+export const secretsOf = (dir: string): string[] => [...envOf(join(dir, ENV_FILE))].filter(([k, v]) => v.length >= 12 && /KEY|PASSWORD|SECRET|TOKEN/.test(k) && !PUBLIC_VAR.test(k) && !/PUBLIC|PUBLISHABLE/.test(k)).map(([, v]) => v);
+
+/** Puts a sandbox's keys in place of the ones in a keys file's text, and leaves out the one for live data. */
+function withBox(had: string, box: Box): string {
+  const out: string[] = [];
+  let put = false;
+  for (const l of had.split('\n')) {
+    const name = /^\s*(?:export\s+)?([A-Za-z_]\w*)\s*=/.exec(l)?.[1];
+    if (name === 'XCITEDB_DEPLOY_KEY') {
+      if (/^# For deploying\./.test(out.at(-1) ?? '')) out.pop();
+      continue;
+    }
+    if (name === 'XCITEDB_API_KEY') {
+      if (/^# The sandbox /.test(out.at(-1) ?? '')) out.pop();
+      out.push(BOX_LINE(box), `XCITEDB_API_KEY=${box.secret}`);
+      put = true;
+      continue;
+    }
+    out.push(name && PUBLIC_VAR.test(name) ? `${name}=${box.browser}` : l);
+  }
+  const text = out.join('\n').replace(/\n*$/, '\n');
+  return put ? text : `${text}${BOX_LINE(box)}\nXCITEDB_API_KEY=${box.secret}\n`;
+}
+
+/** Keeps a new file of a worktree out of git without changing any file of the project. */
+async function excludeQuietly(dir: string): Promise<boolean> {
+  const ignored = async () => (await run(dir, 'git', ['check-ignore', '-q', ENV_FILE])).code === 0;
+  if (await ignored()) return true;
+  const where = (await run(dir, 'git', ['rev-parse', '--git-path', 'info/exclude'])).said.trim();
+  if (!where) return false;
+  try {
+    append(resolve(dir, where), `${ENV_FILE}\n`);
+  } catch {
+    return false;
+  }
+  return ignored();
+}
+
+/**
+ * Gives a checkout a sandbox of its own and puts the sandbox's keys in its keys file. The project's
+ * main folder is `root`: another checkout takes its settings from there. Keys for live data that are
+ * still in the file move to lightshell. Answers what the user should know, if anything.
+ */
+export async function giveBox(root: string, dir: string): Promise<string | undefined> {
+  root = resolve(root);
+  dir = resolve(dir);
+  if (underWay.has(dir)) throw new Error('This is being done already.');
+  underWay.add(dir);
+  try {
+    const home = join(root, ENV_FILE);
+    const file = join(dir, ENV_FILE);
+    const env = envOf(home);
+    const project = env.get('XCITEDB_PROJECT_ID');
+    if (!project) throw new Error(`${ENV_FILE} does not say which XCiteDB project this is (XCITEDB_PROJECT_ID).`);
+    if (!liveOf(project)) {
+      const deploy = env.get('XCITEDB_DEPLOY_KEY');
+      if (!deploy) throw new Error(`lightshell needs a live secret key of this project once, to make sandboxes with. Make one on ${env.get('XCITEDB_URL') || XCITEDB_URL}, put it in ${ENV_FILE} as XCITEDB_DEPLOY_KEY and try again: it is then moved to lightshell's own folder.`);
+      const url = (env.get('XCITEDB_URL') || XCITEDB_URL).replace(/\/+$/, '');
+      if (!/^https?:\/\/[^/]+/.test(url)) throw new Error(`XCITEDB_URL in ${ENV_FILE} is not a web address.`);
+      keepLive(project, { url, deploy, browser: [...env].find(([k]) => PUBLIC_VAR.test(k))?.[1] });
+    }
+    let note: string | undefined;
+    let box: Box | undefined = boxOf(dir);
+    if (!box) {
+      box = await makeBox(project, dir);
+      if (!box) {
+        box = dir === root ? undefined : shareBox(dir, root);
+        if (!box) throw new Error('XCiteDB has no room for another sandbox in this project. Delete one there and try again.');
+        note = "XCiteDB has no room for another sandbox in this project, so this checkout uses the main one's: what is tried here is seen there too.";
+      }
+    }
+    if (dir !== root && !(await excludeQuietly(dir))) throw new Error(`git would take ${ENV_FILE} in, so no keys were written to it.`);
+    writeFileSync(file, withBox(read(existsSync(file) ? file : home), box), { mode: 0o600 });
+    chmodSync(file, 0o600);
+    // The main folder's file may still have the key for live data, when a worktree came first.
+    const main = boxOf(root);
+    if (dir !== root && main && env.has('XCITEDB_DEPLOY_KEY')) writeFileSync(home, withBox(read(home), main));
+    if (dir === root) retell(root, project);
+    return note;
+  } finally {
+    underWay.delete(dir);
+  }
+}
+
 const MARK = '<!-- xcitedb -->';
+const MARK_END = '<!-- /xcitedb -->';
 
 /** What the project's coding agent is told, in the file it reads at the start of every conversation. */
-function agentText(b: Begun, js: boolean): string {
+function agentText(id: string, js: boolean): string {
   return `${MARK}
 ## Backend: XCiteDB
 
-This project uses XCiteDB (${XCITEDB_URL}, project \`${b.id}\`) for stored data, user
+This project uses XCiteDB (${XCITEDB_URL}, project \`${id}\`) for stored data, user
 sign-in, permissions and server-side functions. Use it for these instead of
 adding another database or a backend service, unless the user asks otherwise.
 
 - **Read the guide first**, before writing code that uses it:
   ${js ? `\`node_modules/${PACKAGE}/llms.txt\` (also at ${XCITEDB_URL}/llms.txt).\n  The client is \`${PACKAGE}\`.` : `${XCITEDB_URL}/llms.txt. The clients are \`${PACKAGE}\`\n  on npm and \`xcitedb\` on PyPI.`}
-- **Keys are in \`${ENV_FILE}\`**, which git ignores; a git worktree does not have
-  the file, so take it from the main checkout. Read keys from the environment.
-  Never print them, commit them or write them into code.
-  - \`XCITEDB_TEST_KEY\`: for development and tests. It works only inside a test
-    session (\`createTestSession\`).
+- **You work in a sandbox**, a separate copy of the backend that belongs to this
+  checkout. Nothing done with these keys reaches live data. Live data changes
+  only when the user presses Publish in lightshell; never ask for a live key.
+- **Keys are in \`${ENV_FILE}\`**, which git ignores. Read them from the
+  environment. Never print them, commit them or write them into code.
+  - \`XCITEDB_API_KEY\`: full access to the sandbox. For scripts and the command
+    line, never for a browser. (If it is not there, there is no sandbox yet:
+    ask the user to make one in lightshell's Backend tab.)
   - \`VITE_XCITEDB_PUBLIC_KEY\`: the only key that may reach a browser. If the
     project does not use Vite, rename it and \`VITE_XCITEDB_URL\` to what its
-    framework exposes.
-  - \`XCITEDB_DEPLOY_KEY\`: full access to live data. Only for deploying, by
-    passing it as \`XCITEDB_API_KEY\` to that one command. Ask the user first.
-  - The guide's examples read \`XCITEDB_API_KEY\`, which is not set here: use
-    \`XCITEDB_TEST_KEY\` in its place, except for deploying.
-- **Policies, functions and settings** belong in the bundle under \`./xcitedb\`,
-  applied with \`controlPlane.ensure\`, not in the web console.
+    framework exposes, and keep the ends of the names as they are.
+  - \`XCITEDB_TEST_KEY\`: for automated tests. It works only inside a test session
+    (\`createTestSession\`).
+- **Access rules are off in a sandbox** unless a request says
+  \`X-Test-Auth: required\` (\`testAuth: 'required'\` in the client). lightshell's
+  browser adds that by itself; in a script that tries a rule, set it.
+- **Policies, functions, triggers and settings** belong in the bundle under
+  \`./xcitedb\`, not in the web console. Bring them into the sandbox with the
+  \`backend\` tools if you have them, or \`npx xcitedb bundle ensure\` (with \`XCITEDB_URL\` and
+  \`XCITEDB_API_KEY\` in the environment).
+- **The \`backend\` tools**, when you have them, show what is in the sandbox: its
+  data, what functions logged, why a call was refused, and who can do what.
+  Check who can do what after changing a policy.
+${MARK_END}
 `;
 }
 
 /** Tells the agents: Claude reads CLAUDE.md, others AGENTS.md. Answers the files that were written. */
-function tellAgents(root: string, b: Begun, js: boolean): string[] {
+function tellAgents(root: string, id: string, js: boolean): string[] {
   const claude = join(root, 'CLAUDE.md');
   const others = join(root, 'AGENTS.md');
   // A CLAUDE.md that takes AGENTS.md in needs no copy of its own.
   const shared = existsSync(others) && /^\s*@(\.\/)?AGENTS\.md\s*$/m.test(read(claude));
   const files = shared ? [others] : existsSync(others) ? [claude, others] : [claude];
-  return files.filter((f) => !read(f).includes(MARK)).map((f) => (append(f, agentText(b, js)), basename(f)));
+  return files.filter((f) => !read(f).includes(MARK)).map((f) => (append(f, agentText(id, js)), basename(f)));
+}
+
+/** Brings what the agents were told before there were sandboxes up to date, where it is still as it was written. */
+function retell(root: string, id: string): void {
+  for (const f of ['CLAUDE.md', 'AGENTS.md'].map((n) => join(root, n))) {
+    const had = read(f);
+    const from = had.indexOf(MARK);
+    if (from < 0 || had.includes(MARK_END)) continue;
+    const last = 'not in the web console.\n';
+    const end = had.indexOf(last, from);
+    if (end >= 0) writeFileSync(f, had.slice(0, from) + agentText(id, isJs(root)) + had.slice(end + last.length));
+  }
 }
 
 /** Whether the project is one for npm's packages: it is one already, or nothing says it is something else. */
@@ -388,6 +532,8 @@ export async function xciteConnect(root: string, name: string, org: string | und
       begun.set(root, b);
     }
     const { id, keys } = b;
+    const notes: string[] = [];
+    let box: Box | undefined;
     const mint = async (label: string, key_type: 'secret' | 'public', key_env: 'live' | 'test') => {
       const key = text((await mine('POST', '/api/v1/project/keys', { name: `${name}-${label}`, key_type, key_env, expires_at: 0 }, { 'X-Project-Id': id })).api_key);
       if (!/^[\w.-]+$/.test(key)) throw new Error('XCiteDB did not give a key.');
@@ -397,18 +543,24 @@ export async function xciteConnect(root: string, name: string, org: string | und
       keys.dev ??= await mint('dev', 'secret', 'test');
       keys.deploy ??= await mint('deploy', 'secret', 'live');
       keys.browser ??= await mint('browser', 'public', 'live');
-      append(join(root, ENV_FILE), envText(b), 0o600);
+      keepLive(id, { url: XCITEDB_URL, deploy: keys.deploy, browser: keys.browser });
+      try {
+        box = await makeBox(id, root);
+        if (!box) notes.push('XCiteDB has no room for a sandbox in this project.');
+      } catch (err) {
+        notes.push(`The sandbox could not be made: ${err instanceof Error ? err.message : String(err)} The Backend tab can try again; until then the app uses live data.`);
+      }
+      append(join(root, ENV_FILE), envText(b, box), 0o600);
     } catch (err) {
       throw new Error(`The project was made on XCiteDB, but its keys were not set up: ${err instanceof Error ? err.message : String(err)} Try again to go on from there.`);
     }
     begun.delete(root);
 
     // From here on the project is connected: what fails is said, and can be done by hand.
-    const notes: string[] = [];
     const js = isJs(root);
     let told: string[] = [];
     try {
-      told = tellAgents(root, b, js);
+      told = tellAgents(root, id, js);
     } catch (err) {
       notes.push(`CLAUDE.md could not be written: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -418,7 +570,7 @@ export async function xciteConnect(root: string, name: string, org: string | und
       if (failed) notes.push(failed);
       client = !failed;
     }
-    return { id, name: b.name, told, client, warning: notes.join(' ') || undefined };
+    return { id, name: b.name, told, client, box: box?.name, warning: notes.join(' ') || undefined };
   } finally {
     underWay.delete(root);
   }

@@ -1,7 +1,7 @@
 // Wire protocol and record shapes shared by the server and the web client.
 // Everything travels as JSON over a single WebSocket, so a relay can carry it later.
 
-export type TabType = 'shell' | 'claude' | 'files' | 'browser' | 'changes' | 'issues' | 'display' | 'work';
+export type TabType = 'shell' | 'claude' | 'files' | 'browser' | 'changes' | 'issues' | 'display' | 'work' | 'backend';
 
 /** A file git reports as changed. */
 export interface GitFile {
@@ -338,6 +338,32 @@ export interface BrowserState {
   loading: boolean;
   canBack: boolean;
   canForward: boolean;
+  /** How many things went wrong on the page since it was loaded: failed requests and uncaught errors. */
+  problems?: number;
+  /** The test person whose browser this is; unset for the ordinary one. */
+  person?: string;
+}
+
+/** Something that went wrong on the page of a Browser tab. */
+export interface PageProblem {
+  kind: 'request' | 'error';
+  at: number;
+  /** One line saying what happened. */
+  text: string;
+  method?: string;
+  /** Without its query, which may hold secrets. */
+  url?: string;
+  status?: number;
+  /** The start of what the server answered. */
+  body?: string;
+  /** XCiteDB: why it refused, and what it says would help. */
+  reason?: string;
+  fix?: string;
+  /** The error the page ended in because of it. */
+  then?: string;
+  /** XCiteDB: the function that was called, and what it logged meanwhile. */
+  fn?: string;
+  logs?: string[];
 }
 
 /** How a file is previewed in a Files tab. */
@@ -563,6 +589,8 @@ export interface XciteMade {
   told: string[];
   /** Whether the npm client was installed. */
   client: boolean;
+  /** The sandbox made for the project's folder; unset when that failed. */
+  box?: string;
   /** What could not be done. */
   warning?: string;
 }
@@ -578,6 +606,195 @@ export type XciteAsk =
   | { q: 'signOut' }
   /** Makes a project in `org`, or in an organization made for it, and sets the folder up. */
   | { q: 'connect'; name: string; org?: string; newOrg?: string };
+
+/** A made-up user of the app, who exists only in a sandbox. */
+export interface BackendPerson {
+  name: string;
+  email: string;
+}
+
+/** What a checkout works against on XCiteDB. */
+export interface BackendState {
+  /** The project has XCiteDB keys. */
+  connected: boolean;
+  server?: string;
+  /** Its id on XCiteDB. */
+  project?: string;
+  /** The checkout's folder. */
+  dir: string;
+  /** The sandbox of this checkout; unset when it has none, so that the app here uses live data. */
+  box?: { name: string; people: BackendPerson[]; /** It is the main checkout's: there was no room for another. */ shared?: boolean };
+  /** lightshell has the key it needs to look at live data and to publish. */
+  live: boolean;
+  /** The project can be published: it looks like a web app, or was published before. */
+  site?: boolean;
+  /** Where it was published. */
+  published?: { url: string; at: number };
+}
+
+export interface BackendFolder {
+  path: string;
+  /** The last part of the path. */
+  name: string;
+  /** Something can be read at the path itself. */
+  doc: boolean;
+  kids: boolean;
+}
+
+export interface BackendFn {
+  name: string;
+  about?: string;
+  version?: number;
+  /** Of the latest runs that XCiteDB remembers. */
+  runs: number;
+  failed: number;
+  last?: number;
+}
+
+export interface BackendRule {
+  id: string;
+  /** What it means, in a sentence. */
+  says: string;
+  /** Made by XCiteDB itself, not by the project. */
+  builtIn?: boolean;
+  /** Lets people who are not signed in change something. */
+  risky?: boolean;
+  /** The rule as it is stored. */
+  detail: string;
+}
+
+export type BackendWhere = 'sandbox' | 'live';
+
+export interface BackendView {
+  where: BackendWhere;
+  folders: BackendFolder[];
+  people: { id: string; name: string; email: string; seen?: string; test?: boolean }[];
+  functions: BackendFn[];
+  rules: BackendRule[];
+  jobs: { id: string; says: string }[];
+}
+
+export interface BackendRun {
+  at: number;
+  ok: boolean;
+  ms?: number;
+  who?: string;
+  error?: string;
+  logs: { at: number; level: string; text: string }[];
+}
+
+/** Who can do what, found by asking XCiteDB as each of them. */
+export interface BackendCheck {
+  at: number;
+  rows: { path: string; /** For people who are not signed in, and for one who is and does not own it. */ visitor: string; other: string }[];
+  /** What should not be so. */
+  bad: string[];
+  /** What may be meant so, and is worth a look. */
+  look: string[];
+}
+
+/** One thing of the backend that differs, in words. */
+export interface BackendChange {
+  kind: 'function' | 'rule' | 'job' | 'setting';
+  name: string;
+  how: 'new' | 'changed' | 'removed';
+  says?: string;
+  risky?: boolean;
+  /** The file it is in, from the repository's root. */
+  file?: string;
+}
+
+/** What publishing would do, for the user to look at first. */
+export interface PublishLook {
+  /** The host's name, and why it cannot be used yet, with the command that helps. */
+  host: string;
+  blocked?: { why: string; command?: string };
+  account?: string;
+  /** The name the project has, or will get, on the host. */
+  name: string;
+  linked: boolean;
+  /** Files not committed, which are published as they are. */
+  dirty: number;
+  branch?: string;
+  /** Commits since the last time. */
+  commits?: number;
+  backend?: { changes: BackendChange[]; planHash?: string; error?: string };
+  check?: BackendCheck;
+  test?: string;
+  last?: PublishRecord;
+  /** The record before the last can be put back. */
+  undo?: boolean;
+}
+
+export interface PublishRecord {
+  at: number;
+  url: string;
+  /** The address of this one deployment. */
+  deployment: string;
+  commit?: string;
+  /** It was gone back to: the host keeps showing it until another is put in its place expressly. */
+  held?: boolean;
+}
+
+/** A publishing under way, or how the last one ended. */
+export interface PublishRun {
+  since: number;
+  state: 'going' | 'done' | 'failed';
+  steps: { id: string; label: string; state: 'todo' | 'doing' | 'done' | 'failed' | 'skipped'; note?: string }[];
+  /** The end of what the step under way printed. */
+  tail: string;
+  error?: string;
+  url?: string;
+}
+
+/** About the backend of a project's checkout: `dir`, or the project's folder without one. */
+export type BackendAsk =
+  | { q: 'state' }
+  /** Makes the checkout a sandbox and gives its app the sandbox's keys. */
+  | { q: 'box' }
+  | { q: 'view'; where: BackendWhere }
+  | { q: 'folder'; where: BackendWhere; path: string }
+  | { q: 'doc'; where: BackendWhere; path: string }
+  | { q: 'runs'; where: BackendWhere; name: string }
+  /** Calls a function in the sandbox, as a test person when one is named. */
+  | { q: 'try'; name: string; input: string; person?: string }
+  | { q: 'check' }
+  /** Brings the functions and rules of the checkout's files into its sandbox. */
+  | { q: 'apply' }
+  /** What of the backend is among the changed files: those given, or the checkout's uncommitted ones. */
+  | { q: 'changed'; files?: { path: string; status: string }[] }
+  /** What went wrong on a Browser tab's page, and showing it as a test person (null: the ordinary browser). */
+  | { q: 'problems'; tab: string }
+  | { q: 'person'; tab: string; person: string | null }
+  /** Fills in the page's sign-in form for the person it is shown as. */
+  | { q: 'signIn'; tab: string }
+  /** How the published app is doing. */
+  | { q: 'health' }
+  | { q: 'publishLook' }
+  | { q: 'publish'; name: string; planHash?: string }
+  | { q: 'publishRun' }
+  | { q: 'publishUndo' };
+
+/** Answers to BackendAsk: the part that the question is about. */
+export interface BackendAnswer {
+  type: 'backendAnswer';
+  id: number;
+  ok: boolean;
+  error?: string;
+  state?: BackendState;
+  view?: BackendView;
+  folders?: BackendFolder[];
+  text?: string;
+  runs?: BackendRun[];
+  check?: BackendCheck;
+  changes?: BackendChange[];
+  problems?: PageProblem[];
+  health?: { up: boolean; note: string; errors: { fn: string; text: string; at: number }[] };
+  look?: PublishLook;
+  run?: PublishRun | null;
+  /** What was done, or what to know about it. */
+  note?: string;
+}
 
 /** A project that was put away, as shown in the list of them. */
 export interface ArchivedProject {
@@ -1192,6 +1409,8 @@ export type ClientMsg =
   | { type: 'gh'; proj?: string; tab?: string; id: number; ask: GhAsk }
   /** Answered by xciteAnswer. */
   | { type: 'xcite'; proj: string; id: number; ask: XciteAsk }
+  /** Answered by backendAnswer. */
+  | { type: 'backend'; proj: string; id: number; dir?: string; ask: BackendAsk }
   /** Reads or changes the project's work queue. Answered by workAnswer. */
   | { type: 'work'; proj: string; id: number; ask: WorkAsk }
   /** Asks whether a newer lightshell is there; `fresh` looks now instead of taking what was found lately. Answered by update. */
@@ -1300,6 +1519,9 @@ export type ServerMsg =
   | { type: 'gitMessage'; id: number; ok: boolean; text?: string; error?: string; sig?: string; same?: boolean; from?: { issue?: number; turns: number } }
   /** `need`: what is missing before the user is signed in. `note`: something to tell them about it. */
   | { type: 'xciteAnswer'; id: number; ok: boolean; error?: string; state?: XciteState; need?: 'code' | 'verify' | 'approval'; note?: string; made?: XciteMade }
+  | BackendAnswer
+  /** The project's backend is not what it was: a sandbox was made, or functions and rules came to it. */
+  | { type: 'backendChanged'; proj: string }
   /** Answer to a createProject that had an id. `warning`: the project was made, but not all that was asked. */
   | { type: 'projectMade'; id: number; ok: boolean; proj?: string; error?: string; warning?: string }
   /** Answer to moveProject. `warning`: the project has its new folder, but not everything came along. */

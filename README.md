@@ -75,9 +75,13 @@ last week.
 | Tab | What it is for |
 |---|---|
 | **Files** | Look through folders, preview pictures and documents, and edit text |
-| **Browser** | See the web page or app you are building; Claude can click through it too |
+| **Browser** | See the web page or app you are building; your agent can click through it too |
 | **Issues** | Work with a project's issues, pull requests and automatic checks on GitHub |
+| **Backend** | See and try the data, sign-ins and functions of an app on [XCiteDB](docs/xcitedb.md), if you use it |
 | **Display** | Use programs with windows from another computer (Linux only) |
+
+When your site is ready, **Publish** puts it on the web through your own Vercel
+account.
 
 ## Get started
 
@@ -167,7 +171,8 @@ with Anthropic or OpenAI, at their prices.
 **Where does my code go?**
 lightshell runs on your computer and has no cloud service or account of its own.
 The agents do send what they work with, including parts of your code, to the
-company behind them. If you use GitHub, that works as usual.
+company behind them. If you use GitHub, or publish a site to Vercel, that works
+as usual.
 
 **Can I use it from my phone or another computer?**
 Yes. At first, only the computer it runs on can connect. You can allow your home
@@ -210,7 +215,7 @@ use Claude tabs.
 | [Tasks](docs/tasks.md) | The dashboard, the board, plans, and how agents report |
 | [Claude, Codex and other agents](docs/agents.md) | Permissions, models, sign-in, adding an agent of your own |
 | [GitHub](docs/github.md) | Issues, pull requests and Actions |
-| [XCiteDB](docs/xcitedb.md) | An optional database for your project |
+| [XCiteDB](docs/xcitedb.md) | An optional backend for your app, the Backend tab, and publishing |
 | [Working on lightshell itself](docs/development.md) | Development commands, how the code is laid out, what is missing |
 
 ## License

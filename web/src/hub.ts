@@ -6,6 +6,12 @@ import type { ImageData, ProjectView, TabType } from '../../server/src/protocol.
 
 type TabView = ProjectView['tabs'][number];
 
+/** Something for an agent to read beside the message: a request that failed, a log. */
+export interface DraftNote {
+  title: string;
+  text: string;
+}
+
 export interface NewTabOptions {
   title?: string;
   /** Agent tabs: which agent; the server's default one when left out. */
@@ -14,6 +20,8 @@ export interface NewTabOptions {
   draft?: string;
   /** Claude tabs: pictures to attach to that message. */
   images?: ImageData[];
+  /** Claude tabs: what goes along with that message, each shown as a chip. */
+  notes?: DraftNote[];
   /** Called with the new tab's proj#tab key before it is shown. */
   then?: (key: string) => void;
 }
@@ -44,6 +52,14 @@ export interface WorkWant {
   plan?: string;
 }
 
+/** What a Backend tab is asked to show. */
+export interface BackendWant {
+  part: 'data' | 'people' | 'functions' | 'rules';
+  /** A document's path, or the name of a function or rule. */
+  id?: string;
+  where?: 'sandbox' | 'live';
+}
+
 const wants = new Map<string, unknown>();
 const listeners = new Set<() => void>();
 const subscribe = (fn: () => void) => {
@@ -52,7 +68,7 @@ const subscribe = (fn: () => void) => {
 };
 
 /** Leaves a request for the tab with this proj#tab key; it takes it when it is on screen. */
-export function want(key: string, w: ChangesWant | IssuesWant | WorkWant): void {
+export function want(key: string, w: ChangesWant | IssuesWant | WorkWant | BackendWant): void {
   wants.set(key, { ...w });
   for (const fn of listeners) fn();
 }
@@ -84,13 +100,21 @@ export const hub = {
    * Writes a request into the message box of a Claude tab working in the checkout of `cwd`,
    * a new tab when there is none, and shows it. Nothing is sent: the user reads it first.
    */
-  askClaude: (_text: string, _o: { cwd?: string; title: string; images?: ImageData[] }): void => undefined,
+  askClaude: (_text: string, _o: { cwd?: string; title: string; images?: ImageData[]; notes?: DraftNote[] }): void => undefined,
   /** Shows the Changes tab of the checkout `cwd` is in. */
   openChanges: (_cwd?: string, _w?: ChangesWant): void => undefined,
   /** Shows the project's Issues tab. */
   openIssues: (_w: IssuesWant): void => undefined,
   /** Shows the project's Tasks tab, at an item or a plan. */
   openWork: (_w: WorkWant): void => undefined,
+  /** Shows the project's Backend tab, on the checkout `cwd` is in. */
+  openBackend: (_w?: BackendWant, _cwd?: string): void => undefined,
+  /** Shows a Browser tab as a test person sees it. */
+  showAs: (_person: string): void => undefined,
+  /** Opens the panel that publishes the project. */
+  publish: (): void => undefined,
+  /** The project's folder in the checkout that is on screen. */
+  checkout: (): string | undefined => undefined,
   showTab: (_tab: string): void => undefined,
   /** A Claude tab that is in the middle of a turn in the checkout `cwd` is in. */
   workingClaude: (_cwd: string | undefined): TabView | undefined => undefined,

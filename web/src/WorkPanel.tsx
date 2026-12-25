@@ -1,7 +1,9 @@
 // What opens beside the views of a Tasks tab: one item with all there is to it, or the settings.
 
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import type { WorkItem, WorkPlan, WorkPriority, WorkReview, WorkStatus } from '../../server/src/protocol.ts';
+import type { BackendChange, BackendCheck, WorkItem, WorkPlan, WorkPriority, WorkReview, WorkStatus } from '../../server/src/protocol.ts';
+import { Access, BackendChanges } from './Backend.tsx';
+import { askBackend, partOf } from './backendData.ts';
 import { ago } from './Changes.tsx';
 import { Markdown } from './markdown.tsx';
 import { useConn, type WorkAnswer } from './conn.ts';
@@ -161,7 +163,43 @@ export function Problems({ list }: { list: string[] | undefined }) {
 }
 
 /** Looking at work that waits for the user: what it changed, and the two things to do about it. */
-function Review({ item, its, busy, act }: { item: WorkItem; its: TabView | undefined; busy: string | null; act: Act }) {
+/** What of the backend an item changed, and whether everybody still reaches only what they should. */
+function BackendReview({ proj, root, files }: { proj: string; root: string; files: WorkReview['files'] }) {
+  const [changes, setChanges] = useState<BackendChange[]>([]);
+  const [check, setCheck] = useState<BackendCheck | null>(null);
+  const [problem, setProblem] = useState('');
+  const some = files.filter((f) => partOf(f.path) || /(^|\/)xcitedb\//.test(f.path));
+  const sig = some.map((f) => f.status + f.path).join('|');
+  useEffect(() => {
+    if (!sig) return;
+    let off = false;
+    void askBackend(proj, root, { q: 'changed', files: some.map(({ path, status }) => ({ path, status })) }).then((r) => {
+      if (off || !r.changes?.length) return;
+      setChanges(r.changes);
+      // The rules that are checked are those in the files.
+      void askBackend(proj, root, { q: 'apply' })
+        .then((a) => (a.ok ? askBackend(proj, root, { q: 'check' }) : a))
+        .then((x) => {
+          if (off) return;
+          setCheck(x.check ?? null);
+          setProblem(x.ok ? '' : (x.error ?? ''));
+        });
+    });
+    return () => {
+      off = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [proj, root, sig]);
+  if (!changes.length) return null;
+  return (
+    <>
+      <BackendChanges changes={changes} />
+      {check ? <Access check={check} dir={root} brief /> : <div className="muted">{problem ? `Who can do what was not checked: ${problem}` : 'Checking who can do what…'}</div>}
+    </>
+  );
+}
+
+function Review({ proj, item, its, busy, act }: { proj: string; item: WorkItem; its: TabView | undefined; busy: string | null; act: Act }) {
   const [review, setReview] = useState<WorkReview | null>(null);
   const [why, setWhy] = useState('');
   const [note, setNote] = useState<string | null>(null);
@@ -206,6 +244,7 @@ function Review({ item, its, busy, act }: { item: WorkItem; its: TabView | undef
       ) : (
         <div className="muted">{why || 'Reading what changed…'}</div>
       )}
+      {review && files.length > 0 && <BackendReview proj={proj} root={review.root} files={files} />}
       {note === null ? (
         <div className="wk-row">
           <button className="primary small" disabled={!review || !files.length} title="Opens the Changes tab on exactly these files, as a diff" onClick={() => review && hub.openChanges(review.root, { turn: { from: review.from, to: review.to, what: `item ${item.id}` } })}>
@@ -403,7 +442,7 @@ export function ItemPanel({
         )}
       </div>
 
-      {item.status === 'review' && <Review item={item} its={its} busy={busy} act={act} />}
+      {item.status === 'review' && <Review proj={proj} item={item} its={its} busy={busy} act={act} />}
 
       {(item.status !== 'todo' || item.progress) && (
         <section className={`wk-going${live ? ' live' : ''}`} aria-label="How it is going">
