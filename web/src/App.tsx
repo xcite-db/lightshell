@@ -24,6 +24,7 @@ import { NARROW, TOUCH, useMedia } from './media.ts';
 import { hub, want, type ChangesWant, type IssuesWant, type NewTabOptions, writingIssue } from './hub.ts';
 import { IssuesPane } from './Issues.tsx';
 import { Palette } from './Palette.tsx';
+import { XciteBox, XciteOffer } from './Xcite.tsx';
 import { FilesPane, hasEdits } from './Files.tsx';
 import { LinksContext, PathContext, PathText, type TabLinks } from './paths.tsx';
 import { Splitter, useStoredWidth } from './Splitter.tsx';
@@ -1153,7 +1154,7 @@ const folderFor = (name: string): string =>
     .replace(/[\\/:*?"<>|\s]+/g, '-')
     .replace(/^[-.]+|-+$/g, '');
 
-function ProjectForm({ home, windows, onDone, onMade, autoFocus }: { home?: string; windows?: boolean; onDone?: () => void; onMade?: (proj: string) => void; autoFocus?: boolean }) {
+function ProjectForm({ home, windows, onDone, onMade, autoFocus }: { home?: string; windows?: boolean; onDone?: () => void; onMade?: (proj: string, xcite: boolean) => void; autoFocus?: boolean }) {
   const [where, setWhere] = useState<Where>('existing');
   const [name, setName] = useState('');
   const [root, setRoot] = useState('');
@@ -1163,6 +1164,7 @@ function ProjectForm({ home, windows, onDone, onMade, autoFocus }: { home?: stri
   const [git, setGit] = useState(true);
   const [github, setGithub] = useState(false);
   const [priv, setPriv] = useState(true);
+  const [xcite, setXcite] = useState(false);
   const [browsing, setBrowsing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
@@ -1201,7 +1203,8 @@ function ProjectForm({ home, windows, onDone, onMade, autoFocus }: { home?: stri
     setRoot('');
     setRepo('');
     setBrowsing(false);
-    if (r.proj) onMade?.(r.proj);
+    setXcite(false);
+    if (r.proj) onMade?.(r.proj, xcite);
     onDone?.();
   };
   return (
@@ -1284,6 +1287,7 @@ function ProjectForm({ home, windows, onDone, onMade, autoFocus }: { home?: stri
           {account && !canGithub && <div className="muted">{account.installed ? 'To use GitHub, run gh auth login in a shell tab.' : 'To use GitHub, install gh (cli.github.com) on the server.'}</div>}
         </>
       )}
+      <XciteOffer on={xcite} setOn={setXcite} />
       {problem && (
         <div className="msg error" role="alert">
           {problem}
@@ -1568,6 +1572,13 @@ export function App() {
   /** The tab being dragged to a new place in the tab bar, and where it would land. */
   const [drag, setDrag] = useState<{ id: string; over?: string; after?: boolean } | null>(null);
   const [palette, setPalette] = useState(false);
+  /** The project being connected to XCiteDB. */
+  const [xcite, setXcite] = useState<string | null>(null);
+  const made = (proj: string, connect: boolean) => {
+    setSel((x) => ({ ...x, proj }));
+    if (connect) setXcite(proj);
+  };
+  const xciteProject = c.projects.find((p) => p.id === xcite);
   const narrow = useMedia(NARROW);
   /** On a narrow screen the project list is out of sight until asked for. */
   const [drawer, setDrawer] = useState(false);
@@ -1899,7 +1910,7 @@ export function App() {
           ))}
         </nav>
         {adding ? (
-          <ProjectForm home={home} windows={windows} onDone={() => setAdding(false)} onMade={(proj) => setSel((x) => ({ ...x, proj }))} autoFocus />
+          <ProjectForm home={home} windows={windows} onDone={() => setAdding(false)} onMade={made} autoFocus />
         ) : (
           <button className="ghost add" onClick={() => setAdding(true)}>
             + New project
@@ -1978,7 +1989,7 @@ export function App() {
                 )}
                 <h1>{c.archived.length ? 'Or create a new one' : 'Create your first project'}</h1>
                 <p>A project is a directory on the server with its own set of tabs. Tabs and their history are kept until you delete them.</p>
-                <ProjectForm home={home} windows={windows} autoFocus />
+                <ProjectForm home={home} windows={windows} onMade={made} autoFocus />
               </div>
             )}
           </div>
@@ -2105,7 +2116,8 @@ export function App() {
           </>
         )}
       </main>
-      {palette && <Palette projects={c.projects} project={project} newTabs={kinds} onPickTab={pickTab} onClose={() => setPalette(false)} />}
+      {palette && <Palette projects={c.projects} project={project} newTabs={kinds} onPickTab={pickTab} onXcite={setXcite} onClose={() => setPalette(false)} />}
+      {xciteProject && <XciteBox key={xciteProject.id} proj={xciteProject.id} name={xciteProject.name} root={xciteProject.root} onClose={() => setXcite(null)} />}
     </div>
   );
 }

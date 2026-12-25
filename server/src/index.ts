@@ -570,6 +570,8 @@ async function handle(ws: WebSocket, viewer: Viewer, m: ClientMsg): Promise<void
       return send(ws, await manager.gitStatus(m.proj, m.tab).catch(() => ({ type: 'gitStatus', proj: m.proj, tab: m.tab, files: [], error: 'This tab is gone.' })));
     case 'work':
       return send(ws, await manager.work(String(m.proj), Number(m.id), m.ask));
+    case 'xcite':
+      return send(ws, await manager.xcite(String(m.proj), Number(m.id), m.ask ?? ({} as never)));
     case 'gh':
       return send(ws, await manager.gh(m.proj, m.tab, Number(m.id), m.ask ?? ({} as never)));
     case 'gitDiff':

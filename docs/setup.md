@@ -74,6 +74,7 @@ Options (flags or environment variables):
 | | `LIGHTSHELL_BROWSER_IDLE` | `15`, `10` under 16 GB, `5` under 8 GB; minutes after which a Browser tab nobody looks at is closed, `0` for never |
 | | `LIGHTSHELL_LOW_MEMORY` | 15% of the machine's memory, at most `1536`; megabytes left below which idle things go after a minute, `0` to switch that off |
 | | `LIGHTSHELL_SMALL_MODEL` | `haiku`; the model for small jobs such as commit messages, empty for the default one |
+| | `LIGHTSHELL_XCITEDB_URL` | `https://xcitedb.net`; the server for [XCiteDB](xcitedb.md), if you run your own |
 
 **Keeping it light.** An agent's process holds a hundred megabytes or two, so one
 that has had nothing to do for a while is let go: no turn under way, no
