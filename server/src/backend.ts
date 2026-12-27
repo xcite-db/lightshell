@@ -48,7 +48,7 @@ export function at(root: string, dir: string, where: BackendWhere): At {
 }
 
 /** A part a project may not have, such as functions on a server without them. */
-const orNone = async (p: Promise<Json>): Promise<Json> =>
+export const orNone = async (p: Promise<Json>): Promise<Json> =>
   p.catch((err: unknown) => {
     if (err instanceof Refused && [403, 404, 501, 503].includes(err.status)) return {};
     throw err;
@@ -74,8 +74,8 @@ async function kids(a: At, path: string): Promise<BackendFolder[]> {
     .filter((c) => c.path && !/^\/_xcitedb(\/|$)/.test(c.path));
 }
 
-const at0 = (v: unknown): number => Number(v) || 0;
-const failed = (e: Json): boolean => at0(e.http_status) >= 400 || (!!e.status && e.status !== 'success');
+export const at0 = (v: unknown): number => Number(v) || 0;
+export const failed = (e: Json): boolean => at0(e.http_status) >= 400 || (!!e.status && e.status !== 'success');
 
 /** The functions that are there, and how they did lately. */
 export async function functionsOf(root: string, dir: string, where: BackendWhere): Promise<BackendFn[]> {
@@ -111,8 +111,17 @@ export async function docOf(root: string, dir: string, where: BackendWhere, path
   return text.length > DOC_CHARS ? `${text.slice(0, DOC_CHARS)}\n… (cut: it has ${text.length} characters)` : text;
 }
 
+/** What functions were called with from here, by request: XCiteDB does not keep it, and a call can only be made again with it. */
+const inputs = new Map<string, string>();
+export function rememberInput(request: string, input: string): void {
+  if (input.length > 20_000) return;
+  inputs.set(request, input);
+  if (inputs.size > 300) inputs.delete(inputs.keys().next().value!);
+}
+export const inputOf = (request: string): string | undefined => inputs.get(request);
+
 const LEVELS = ['info', 'debug', 'info', 'warn', 'error'];
-const toLog = (l: Json): BackendRun['logs'][number] => {
+export const toLog = (l: Json): BackendRun['logs'][number] => {
   const fields = str(l.fields);
   return { at: at0(l.ts_ms), level: typeof l.level === 'string' ? l.level : (LEVELS[at0(l.level)] ?? 'info'), text: `${str(l.message)}${fields && fields !== '{}' ? ` ${fields}` : ''}` };
 };
@@ -125,6 +134,8 @@ export async function runsOf(root: string, dir: string, where: BackendWhere, nam
     ok: !failed(e),
     ms: e.wall_ms === undefined ? undefined : at0(e.wall_ms),
     who: people.find((p) => p.id === e.user_id)?.name,
+    whoId: str(e.user_id) || undefined,
+    input: inputOf(str(e.request_id)),
     error: failed(e) ? (str(e.detail) || str(e.status) || `error ${at0(e.http_status)}`).slice(0, 2000) : undefined,
     logs: list(e.logs).map(toLog),
   }));
@@ -138,7 +149,7 @@ export async function logsOf(box: { url: string; secret: string }, request: stri
 }
 
 /** Signs a test person in, for a request made as them. */
-async function signedIn(b: Box & { url: string }, name: string): Promise<At> {
+export async function signedIn(b: Box & { url: string }, name: string): Promise<At> {
   const p = b.people.find((x) => x.name.toLowerCase() === name.toLowerCase());
   if (!p) throw new Error(`There is no test person called ${name}. There are ${b.people.map((x) => x.name).join(' and ')}.`);
   const r = await ask({ url: b.url, key: b.browser }, 'POST', '/app/auth/login', { email: p.email, password: p.password });
@@ -148,19 +159,26 @@ async function signedIn(b: Box & { url: string }, name: string): Promise<At> {
 /** Calls a function in the sandbox as the app in a browser would, with the access rules on. */
 export async function tryOut(dir: string, name: string, input: string, person?: string): Promise<{ text: string; run: BackendRun }> {
   const b = boxAt(dir);
+  return callAs(person ? await signedIn(b, person) : { url: b.url, key: b.browser, headers: { ...RULES_ON } }, { url: b.url, key: b.secret }, name, input, person);
+}
+
+/** Calls a function as `a`, and reads what it logged as `own`. */
+export async function callAs(a: At, own: At, name: string, input: string, person?: string): Promise<{ text: string; run: BackendRun; answer?: unknown }> {
   let body: unknown;
   try {
     body = input.trim() ? JSON.parse(input) : {};
   } catch {
     throw new Error('The input is not valid JSON.');
   }
-  const a = person ? await signedIn(b, person) : { url: b.url, key: b.browser, headers: { ...RULES_ON } };
   const id = `lightshell-${randomUUID()}`;
+  rememberInput(id, input);
   const from = Date.now();
   let text = '';
+  let answer: unknown;
   let error: string | undefined;
   try {
     const out = await ask<unknown>({ ...a, headers: { ...a.headers, 'X-Request-Id': id } }, 'POST', `/functions/${encodeURIComponent(name)}/invoke`, body);
+    answer = out;
     text = typeof out === 'string' ? out : JSON.stringify(out, null, 2);
   } catch (err) {
     if (!(err instanceof Refused)) throw err;
@@ -169,24 +187,36 @@ export async function tryOut(dir: string, name: string, input: string, person?: 
   const ms = Date.now() - from;
   // The log is written just after the answer.
   await new Promise((r) => setTimeout(r, 300));
-  const all = await ask({ url: b.url, key: b.secret }, 'GET', '/functions/logs?scope=session&limit=200').catch((): Json => ({}));
+  const all = await ask(own, 'GET', '/functions/logs?scope=session&limit=200').catch((): Json => ({}));
   const logs = list(all.events).filter((e) => e.request_id === id).map(toLog).sort((x, y) => x.at - y.at);
-  return { text: text.slice(0, DOC_CHARS), run: { at: from, ok: !error, ms, who: person, error, logs } };
+  return { text: text.slice(0, DOC_CHARS), run: { at: from, ok: !error, ms, who: person, input, error, logs }, answer };
 }
 
 // ---------- who can do what ----------
 
 const PROBE = 'lightshell-check';
+/** Begins the id of requests that are made only to see whether they are refused, so that they are not taken for trouble. */
+export const ASKING = 'lightshell-asks-';
 const says = (read: boolean, write: boolean, del: boolean): string => {
   const l = [read && 'read', write && 'change', del && 'delete'].filter(Boolean) as string[];
   return l.length === 3 ? 'everything' : l.length ? l.join(', ') : 'nothing';
 };
 
+/**
+ * Whether the setting that keeps people in their private space stops somebody from changing a place.
+ * XCiteDB's own check only tells what the rules say, and this setting stands above them.
+ */
+export function walled(iso: Json, person: string, path: string): boolean {
+  if (iso.enabled !== true || iso.enforce_user_spaces !== true) return false;
+  const open = [(str(iso.namespace_pattern) || '/users/${user.id}').replace(/\$\{\s*user\.id\s*\}/g, person), ...(Array.isArray(iso.shared_write_paths) ? iso.shared_write_paths.map(String) : [])];
+  return !open.some((o) => path === o || path.startsWith(o.endsWith('/') ? o : `${o}/`));
+}
+
 /** Asks the sandbox what a visitor and a signed-in person may do in every place that matters. */
 export async function checkAccess(dir: string): Promise<BackendCheck> {
   const b = boxAt(dir);
   const own = { url: b.url, key: b.secret };
-  const visitor = { url: b.url, key: b.browser, headers: { ...RULES_ON } };
+  const visitor = { url: b.url, key: b.browser, headers: { ...RULES_ON, 'X-Request-Id': `${ASKING}${randomUUID()}` } };
   const [top, policies, iso] = await Promise.all([kids(own, '/'), pages(own, '/security/policies', 'policies'), ask(own, 'GET', '/security/user-isolation')]);
   const [alice, bob] = b.people;
 
@@ -223,7 +253,7 @@ export async function checkAccess(dir: string): Promise<BackendCheck> {
     const [vr, vd] = await Promise.all([open(ask(visitor, 'GET', `/json-documents?identifier=${id}`)), open(ask(visitor, 'DELETE', `/json-documents?identifier=${id}`))]);
     const vw = await open(ask(visitor, 'POST', '/json-documents', { identifier: p.at, data: { check: true } }));
     if (vw) await ask(own, 'DELETE', `/json-documents?identifier=${id}`).catch(() => undefined);
-    const may = async (action: string) => !!bob && (await ask(own, 'POST', '/security/check', { subject: { type: 'app_user', user_id: bob.id }, identifier: p.at, action })).effect === 'allow';
+    const may = async (action: string) => !!bob && (action === 'read' || !walled(iso, bob.id, p.at)) && (await ask(own, 'POST', '/security/check', { subject: { type: 'app_user', user_id: bob.id }, identifier: p.at, action })).effect === 'allow';
     const [or, ow, od] = await Promise.all([may('read'), may('write'), may('delete')]);
     rows.push({ path: p.path, visitor: says(vr, vw, vd), other: says(or, ow, od) });
     if (vw || vd) bad.push(`Visitors who are not signed in can ${vw && vd ? 'change and delete' : vw ? 'change' : 'delete'} what is in ${p.path}`);

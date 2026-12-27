@@ -17,7 +17,7 @@ import { basename, dirname, extname, join, relative, resolve, sep } from 'node:p
 import { stringify } from 'yaml';
 import { at, type At } from './backend.js';
 import { readValue, setValue } from './jsontext.js';
-import type { BackendChange, BackendWhere, CpArea, CpDiff, CpItem, CpPart, CpSecret, CpStand, CpTarget, CpView } from './protocol.js';
+import type { BackendChange, BackendVersion, BackendWhere, CpArea, CpDiff, CpItem, CpPart, CpSecret, CpStand, CpTarget, CpView } from './protocol.js';
 import { ask, boxOf, list, Refused, str, type Json } from './xcitebox.js';
 import { envOf, excludeQuietly, liveFor, PACKAGE, run } from './xcitedb.js';
 import { isRisky, jobSays, ruleSays } from './xciterules.js';
@@ -218,7 +218,7 @@ process.stdin.on('data', (d) => (raw += d)).on('end', async () => {
   const call = async (t, method, path, body) => {
     let r;
     try {
-      r = await fetch(t.url + '/api/v1' + path, { method, redirect: 'error', headers: { 'X-API-Key': t.key, 'Content-Type': 'application/json' }, body: body && JSON.stringify(body), signal: AbortSignal.timeout(150000) });
+      r = await fetch(t.url + '/api/v1' + path, { method, redirect: 'error', headers: { 'X-API-Key': t.key, 'Content-Type': 'application/json', ...t.headers }, body: body && JSON.stringify(body), signal: AbortSignal.timeout(150000) });
     } catch (e) {
       return { status: 0, body: { message: t.url + ' could not be reached.' } };
     }
@@ -239,6 +239,8 @@ process.stdin.on('data', (d) => (raw += d)).on('end', async () => {
       out.unset = [];
       if (q.secrets)
         for (const s of [...pluginDeployEnvSecrets.map((p) => ({ name: p.canonical, value: p.value })), ...sharedSecrets.map((r) => ({ name: r.name, value: process.env[r.envVar] }))]) {
+          // Plugins are not installed without their secrets, and a test must not have the real ones.
+          if (q.secrets === 'pretend') s.value = 'lightshell-pretends';
           if (!s.value || s.value === ${JSON.stringify(NO_VALUE)}) { out.unset.push(s.name); continue; }
           const r = await call(q.target, 'PUT', '/app/secrets/' + encodeURIComponent(s.name), { value: s.value });
           if (r.status >= 300 || !r.status) throw new Error('The secret ' + s.name + ' could not be set: ' + (r.body.message || r.status));
@@ -278,7 +280,7 @@ function sharedOf(base: string): { name: string; from?: string }[] {
   }
 }
 
-function runner(root: string, dir: string, base: string, q: { does: 'plan'; targets: Record<string, At> } | { does: 'deploy'; target: At; planHash?: string; prune?: boolean; secrets?: boolean }): Promise<Ran> {
+function runner(root: string, dir: string, base: string, q: { does: 'plan'; targets: Record<string, At> } | { does: 'deploy'; target: At; planHash?: string; prune?: boolean; secrets?: boolean | 'pretend' }): Promise<Ran> {
   const client = clientOf(root, dir);
   if (!client) return Promise.reject(new Error(`${PACKAGE} is not installed here, and it is what reads these files for XCiteDB. Run npm install in this checkout first.`));
   const env: NodeJS.ProcessEnv = { ...process.env };
@@ -774,6 +776,95 @@ export function livePlan(v: CpView): { changes: BackendChange[]; planHash?: stri
     .map((i): BackendChange => ({ kind: i.area, name: i.name, how: i.live!.is === 'new' ? 'new' : 'changed', says: i.live!.is === 'theirs' ? 'was changed on the server; what the files say takes its place' : i.says, risky: i.risky, file: i.file }));
   const red = v.items.filter((i) => i.live?.is === 'blocked');
   return { changes, planHash: changes.length ? t?.planHash : undefined, error: v.problem ?? t?.error ?? (red.length ? `XCiteDB would refuse ${red.map((i) => i.name).join(', ')}. The Backend tab says why.` : undefined) };
+}
+
+/** Brings the files into a test session. What XCiteDB would not take is answered, in words. */
+export async function intoSession(root: string, dir: string, target: At, secrets: 'pretend' | 'real' | 'none'): Promise<string[]> {
+  const base = bundleOf(dir);
+  if (!base) throw new Error('This checkout has no ./xcitedb folder with functions, rules or settings yet.');
+  const r = await runner(root, dir, base, { does: 'deploy', target, secrets: secrets === 'pretend' ? 'pretend' : secrets === 'real' });
+  if (r.error || !r.done) throw new Error(r.error ?? 'XCiteDB did not answer.');
+  // A session has no use for keys, and XCiteDB makes none in it.
+  const refused = list(r.done.body.surfaced_red).filter((x) => x.domain !== 'api_key' && !/prune/.test(`${str(x.op)} ${str(x.kind)}`)).map((x) => `${idOf(x)?.replace('/', ' ') ?? str(x.target)}: ${str(x.remediation) || str(x.code)}`);
+  if (r.done.status === 0 || (r.done.status >= 400 && !refused.length && str(r.done.body.error) !== 'apply_failed')) throw new Error(str(r.done.body.detail) || str(r.done.body.message) || `XCiteDB answered with an error (${r.done.status}).`);
+  if (str(r.done.body.error) === 'manifest_invalid') throw new Error(`XCiteDB refuses the files, so nothing was run:\n${refused.join('\n')}`);
+  return refused;
+}
+
+// ---------- versions of a function ----------
+
+async function versionsAt(a: At, name: string): Promise<{ active: number; hashes: Map<number, string> }> {
+  const r = await ask(a, 'GET', `/functions/${encodeURIComponent(name)}/versions`);
+  const hashes = obj(r.source_sha256);
+  return { active: Number(r.active_version) || 0, hashes: new Map((Array.isArray(r.versions) ? r.versions : []).map((n) => [Number(n), str(hashes[String(n)])])) };
+}
+const sourceOf = (dir: string, name: string): { file: string; there: boolean } => {
+  const p = partOf(dir, `function/${name}`);
+  return p?.files[1] ? { file: p.files[1], there: true } : { file: join(dirname(placeFor(dir, `function/${name}`)), 'src.ts'), there: false };
+};
+
+/** The versions a server keeps of a function's code, the newest first. */
+export async function versions(root: string, dir: string, where: BackendWhere, name: string): Promise<BackendVersion[]> {
+  const { active, hashes } = await versionsAt(at(root, dir, where), name);
+  const src = sourceOf(dir, name);
+  const mine = src.there ? sha(readFileSync(src.file)) : '';
+  return [...hashes].sort((a, b) => b[0] - a[0]).map(([n, h]) => {
+    const f = kept && /^[0-9a-f]{64}$/.test(h) ? join(kept, h) : '';
+    return { n, active: n === active, mine: !!mine && h === mine, at: f && existsSync(f) ? Math.round(statSync(f).mtimeMs) : undefined };
+  });
+}
+
+/** What going back to a version would change in the code that runs. */
+export async function versionDiff(root: string, dir: string, where: BackendWhere, name: string, n: number): Promise<CpDiff> {
+  const { active, hashes } = await versionsAt(at(root, dir, where), name);
+  const { file: src, there } = sourceOf(dir, name);
+  const mine = there ? readFileSync(src, 'utf8') : '';
+  const [now, then] = await Promise.all([active, n].map((v) => (there && hashes.get(v) === sha(mine) ? mine : codeBy(hashes.get(v) ?? '', src))));
+  if (now === undefined || then === undefined) return { files: [], take: false, note: `XCiteDB does not give code back, and that of version ${then === undefined ? n : active} was found neither in this repository’s history nor among what was deployed from here.` };
+  const d = await diffText(now, then);
+  return { files: d ? [{ name: relative(dir, src), diff: d }] : [], take: false, note: d ? undefined : 'Its code is the same as what runs now.' };
+}
+
+export async function goBack(root: string, dir: string, where: BackendWhere, name: string, n: number): Promise<void> {
+  if (!Number.isInteger(n) || n < 1) throw new Error('That is not a version.');
+  const a = at(root, dir, where);
+  if (!(await versionsAt(a, name)).hashes.has(n)) throw new Error('XCiteDB does not keep that version any more.');
+  await ask(a, 'POST', `/functions/${encodeURIComponent(name)}/activate?version=${n}`);
+}
+
+// ---------- answers for other services ----------
+
+/** What of the files tests go by: the profiles, the hosts functions may reach, and the plugins. */
+export function forTests(dir: string): { profiles: { name: string; body: Json }[]; hosts: string[]; plugins: string[] } {
+  const parts = partsOf(dir);
+  const of = (a: CpArea) => parts.filter((p) => p.item.area === a && p.body);
+  const hosts = of('function').flatMap((p) => {
+    const named = [p.body!.egress_allowlist, p.body!.outbound_hosts].flatMap((l) => (Array.isArray(l) ? l.map(String) : []));
+    // XCiteDB finds the hosts in the code by itself, so they need not be named.
+    const code = p.files[1] ? readFileSync(p.files[1], 'utf8') : '';
+    return /xcite\.(fetch|callAsync)/.test(code) ? [...named, ...[...code.matchAll(/https:\/\/([a-z0-9][a-z0-9.-]+\.[a-z]{2,})/gi)].map((m) => m[1].toLowerCase())] : named;
+  });
+  return { profiles: of('profile').map((p) => ({ name: p.item.name, body: p.body! })), hosts: [...new Set(hosts)].sort(), plugins: of('plugin').filter((p) => p.body!.enabled !== false).map((p) => p.item.name) };
+}
+/** Whether live has a profile as the files have it. */
+export async function profilesOn(a: At, mine: { name: string; body: Json }[]): Promise<Map<string, 'same' | 'other' | 'none'>> {
+  const out = new Map<string, 'same' | 'other' | 'none'>();
+  await Promise.all(
+    mine.map(async (p) => {
+      const there = await ask(a, 'GET', `/app/profiles/${encodeURIComponent(p.name)}`).catch((err: unknown) => {
+        if (err instanceof Refused && err.status === 404) return undefined;
+        throw err;
+      });
+      const plain = (v: Json) => JSON.stringify(likeFile(there!, v, ['name', 'created_at', 'updated_at', 'system']));
+      out.set(p.name, !there ? 'none' : plain(p.body) === JSON.stringify(p.body) ? 'same' : 'other');
+    }),
+  );
+  return out;
+}
+export async function putProfile(root: string, dir: string, name: string): Promise<void> {
+  const p = forTests(dir).profiles.find((x) => x.name === name);
+  if (!p) throw new Error('There is no such profile in the files.');
+  await ask(at(root, dir, 'live'), 'PUT', `/app/profiles/${encodeURIComponent(name)}`, p.body);
 }
 
 // ---------- secrets ----------

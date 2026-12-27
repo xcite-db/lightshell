@@ -499,6 +499,9 @@ adding another database or a backend service, unless the user asks otherwise.
   differs from the files (\`status\`, \`diff\`), the sandbox's data, what functions
   logged, why a call was refused, and who can do what. Look at \`status\` before
   and after bringing files in, and check who can do what after changing a policy.
+- **Tests of functions** are calls kept in \`xcitedb/calls/<function>.json\`, each
+  with what should come of it. The \`run_tests\` tool runs them, and lightshell
+  does before it publishes. Add one for what you add or repair.
 ${MARK_END}
 `;
 }

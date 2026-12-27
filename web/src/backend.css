@@ -109,6 +109,7 @@ button.bk-node:hover { background: var(--raised); }
 .bk-run:hover { background: var(--raised); }
 .bk-run b { font-weight: 600; flex: none; }
 .bk-run .muted { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
+.bk .bk-runs li.bad, .bk .bk-find { color: inherit; }
 .bk-runs li.bad > .bk-run b { color: var(--bad); }
 .bk-run-body { padding: 4px 6px 12px 24px; display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
 .bk-run-body pre { margin: 0; width: 100%; font: 12px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -125,6 +126,28 @@ button.bk-node:hover { background: var(--raised); }
 .bk-check table { border-collapse: collapse; width: 100%; font-size: 12.5px; }
 .bk-check th { text-align: left; font-weight: 500; color: var(--muted); }
 .bk-check th, .bk-check td { padding: 5px 12px 5px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+
+.bk-run-body details { width: 100%; }
+.bk-run-body summary { cursor: pointer; font-size: 12.5px; }
+.bk-run .bk-mark { align-self: center; }
+.bk-find > div { min-width: 0; overflow-wrap: anywhere; }
+.bk-find > div .link { display: block; margin-top: 3px; padding: 0; }
+.bk-ask input { flex: 1 1 130px; }
+.bk-ask input.grow { flex: 2 1 160px; font-family: var(--mono); }
+.bk-as input { width: 210px; }
+.bk-keep { display: flex; flex-direction: column; gap: 10px; padding: 14px; border: 1px solid var(--line); border-radius: 10px; }
+.bk-keep label { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; color: var(--muted); }
+.bk-keep textarea, .bk-host textarea { width: 100%; padding: 6px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); font: 12.5px/1.5 var(--mono); resize: vertical; }
+.bk-sure { flex: 1 0 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 9px 12px; border-radius: 8px; background: color-mix(in srgb, var(--warn) 10%, transparent); }
+.bk-sure > span { flex: 1 1 260px; }
+.bk-wide { align-self: stretch; }
+.bk-whole { flex: 1 0 100% !important; }
+.bk-whole .diff { max-height: 50vh; overflow: auto; border-radius: 8px; margin: 4px 0 0; }
+.bk-host { display: flex; flex-direction: column; gap: 8px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.bk-host.wk-row { flex-direction: row; }
+.bk-form .bk-host select { width: auto; }
+.bk-form .bk-host .x { visibility: visible; }
+.bk-mock { display: grid; grid-template-columns: 80px minmax(0, 1fr); gap: 8px; align-items: start; }
 
 @container bk (max-width: 640px) {
   .bk-two { grid-template-columns: minmax(0, 1fr); }

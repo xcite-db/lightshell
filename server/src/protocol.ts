@@ -749,8 +749,93 @@ export interface BackendRun {
   ok: boolean;
   ms?: number;
   who?: string;
+  /** Who it was, as XCiteDB knows them, when it was somebody signed in. */
+  whoId?: string;
+  /** What it was called with, when it was called from here: XCiteDB does not keep that. */
+  input?: string;
   error?: string;
   logs: { at: number; level: string; text: string }[];
+}
+
+/** Something that went wrong in the backend. The same thing again and again is one. */
+export interface BackendWrong {
+  key: string;
+  kind: 'run' | 'refused' | 'error';
+  /** When it was last, and how many times it was. */
+  at: number;
+  count: number;
+  /** The function that failed, or what was asked for. */
+  what: string;
+  fn?: string;
+  text: string;
+  /** XCiteDB's own word for the reason, and what it says would help. */
+  reason?: string;
+  fix?: string;
+  who?: string;
+  whoId?: string;
+  /** Of what was refused: the data it was about, when that is known. */
+  path?: string;
+  action?: BackendAct;
+  input?: string;
+  logs: BackendRun['logs'];
+}
+export type BackendAct = 'read' | 'write' | 'delete' | 'list';
+
+/** Why somebody may or may not do something. */
+export interface BackendWhy {
+  allowed: boolean;
+  says: string;
+  /** The element that decides, when it is one. */
+  id?: string;
+  name?: string;
+  /** What that rule says. */
+  rule?: string;
+}
+
+/** The versions of a function's code that a server keeps. */
+export interface BackendVersion {
+  n: number;
+  active: boolean;
+  /** It is what the files have. */
+  mine: boolean;
+  /** When this code was first deployed from here. */
+  at?: number;
+}
+
+/** A call that is kept as a test. It is run in a session of its own, which has what the files say and nothing else. */
+export interface BackendCall {
+  /** The file it is in, and which it is there. */
+  id: string;
+  file: string;
+  name: string;
+  fn: string;
+  /** Alice or Bob; unset for somebody who is not signed in. */
+  as?: string;
+  input: string;
+  /** What should come of it, in words. */
+  expects: string;
+  /** The profile that answers for other services. */
+  outside?: string;
+  /** Why it cannot be read. */
+  problem?: string;
+}
+export interface BackendCallResult {
+  id: string;
+  ok: boolean;
+  why?: string;
+  /** What it answered. */
+  got: string;
+  ms: number;
+  logs: BackendRun['logs'];
+}
+export interface BackendCalls {
+  calls: BackendCall[];
+  /** The profiles in the files, and whether live has them as they are there: sessions take them from it. */
+  profiles: { name: string; live: 'same' | 'other' | 'none' | 'unknown' }[];
+  /** The hosts that functions may reach. */
+  hosts: string[];
+  /** Plugins, and how many of their answers are recorded. */
+  recorded: { plugin: string; count: number }[];
 }
 
 /** Who can do what, found by asking XCiteDB as each of them. */
@@ -841,6 +926,24 @@ export type BackendAsk =
   | { q: 'runs'; where: BackendWhere; name: string }
   /** Calls a function in the sandbox, as a test person when one is named. */
   | { q: 'try'; name: string; input: string; person?: string }
+  /** Calls a function in a throwaway copy of live, as the person given: nothing it does is kept, or leaves the copy. */
+  | { q: 'tryCopy'; name: string; input: string; person?: string; code: 'live' | 'files' }
+  /** What failed and what was refused lately. */
+  | { q: 'wrong'; where: BackendWhere }
+  /** Which rule decides whether somebody may do something. `reason` is what XCiteDB said when it was refused. */
+  | { q: 'why'; where: BackendWhere; person?: string; path: string; action: BackendAct; reason?: string }
+  /** The versions of a function; what differs between one and what runs; and going back to one. */
+  | { q: 'versions'; where: BackendWhere; name: string }
+  | { q: 'versionDiff'; where: BackendWhere; name: string; n: number }
+  | { q: 'goBack'; where: BackendWhere; name: string; n: number }
+  /** The calls kept as tests, running them, keeping one, and dropping one. */
+  | { q: 'calls' }
+  | { q: 'runCalls'; ids?: string[]; record?: boolean }
+  | { q: 'keepCall'; name: string; fn: string; person?: string; input: string; needs: string[]; outside?: string; expect: 'answer' | 'works' | 'fails' }
+  | { q: 'dropCall'; id: string }
+  | { q: 'forgetAnswers' }
+  /** Brings one profile to live, where it does nothing until a session asks for it. */
+  | { q: 'putProfile'; name: string }
   | { q: 'check' }
   /** What of the backend is among the changed files: those given, or the checkout's uncommitted ones. */
   | { q: 'changed'; files?: { path: string; status: string }[] }
@@ -868,6 +971,11 @@ export interface BackendAnswer {
   part?: CpPart;
   diff?: CpDiff;
   secrets?: CpSecret[];
+  wrong?: BackendWrong[];
+  why?: BackendWhy;
+  versions?: BackendVersion[];
+  calls?: BackendCalls;
+  results?: BackendCallResult[];
   text?: string;
   runs?: BackendRun[];
   check?: BackendCheck;

@@ -45,7 +45,9 @@ import type {
 import { checkAccess, docOf, folderOf, functionsOf, liveErrors, runsOf, stateOf, tryOut } from './backend.js';
 import type { BackendApi } from './backendtools.js';
 import { health, isSite, look, publish, publishedOf, publishRun, undo } from './publish.js';
-import { applyToBox, compare, deploy, diff as cpDiff, hasBundle, part, savePart, secrets, setSecret, take } from './controlplane.js';
+import { applyToBox, compare, deploy, diff as cpDiff, goBack, hasBundle, part, putProfile, savePart, secrets, setSecret, take, versionDiff, versions } from './controlplane.js';
+import { tryCopy, whyOf, wrongOf } from './xcitedebug.js';
+import { callsOf, dropCall, forgetAnswers, keepCall, runCalls } from './xcitetests.js';
 import { boxOf, dropBox } from './xcitebox.js';
 import { changesOf } from './xciterules.js';
 import { giveBox, giveLiveKey, hasKeys, xciteCode, xciteConnect, xciteResend, xciteSignIn, xciteSignOut, xciteSignUp, xciteState } from './xcitedb.js';
@@ -2543,6 +2545,13 @@ export class Manager {
       },
       viewAs: async (person) => this.browserAs(proj, await this.browserTabFor(proj), await here(), person),
       liveErrors: () => liveErrors(root),
+      wrong: async () => wrongOf(root, await here(), 'sandbox'),
+      why: async (o) => whyOf(root, await here(), 'sandbox', o),
+      runTests: async (fn) => {
+        const at = await here();
+        const calls = (await callsOf(root, at)).calls.filter((c) => !fn || c.fn === fn);
+        return calls.length ? { calls, results: await runCalls(root, at, { ids: calls.map((c) => c.id) }) } : { calls, results: [] };
+      },
     };
   }
 
@@ -2597,6 +2606,41 @@ export class Manager {
           const got = await tryOut(dir, String(ask.name), String(ask.input ?? ''), ask.person ? String(ask.person) : undefined);
           return answer({ text: got.text, runs: [got.run] });
         }
+        case 'tryCopy': {
+          const got = await tryCopy(root, dir, String(ask.name), String(ask.input ?? ''), ask.person ? String(ask.person) : undefined, ask.code === 'files' ? 'files' : 'live');
+          return answer({ text: got.text, runs: [got.run], note: got.note });
+        }
+        case 'wrong':
+          return answer({ wrong: await wrongOf(root, dir, from) });
+        case 'why':
+          return answer({ why: await whyOf(root, dir, from, { person: ask.person ? String(ask.person) : undefined, path: String(ask.path), action: (['read', 'write', 'delete', 'list'] as const).find((a) => a === ask.action) ?? 'read', reason: ask.reason ? String(ask.reason) : undefined }) });
+        case 'versions':
+          return answer({ versions: await versions(root, dir, from, String(ask.name)) });
+        case 'versionDiff':
+          return answer({ diff: await versionDiff(root, dir, from, String(ask.name), Number(ask.n)) });
+        case 'goBack':
+          await goBack(root, dir, from, String(ask.name), Number(ask.n));
+          this.broadcast({ type: 'backendChanged', proj });
+          return answer({ versions: await versions(root, dir, from, String(ask.name)) });
+        case 'calls':
+          return answer({ calls: await callsOf(root, dir) });
+        case 'runCalls':
+          return answer({ results: await runCalls(root, dir, { ids: Array.isArray(ask.ids) ? ask.ids.map(String) : undefined, record: ask.record === true }) });
+        case 'keepCall': {
+          const note = await keepCall(root, dir, { name: String(ask.name), fn: String(ask.fn), person: ask.person ? String(ask.person) : undefined, input: String(ask.input ?? ''), needs: Array.isArray(ask.needs) ? ask.needs.map(String) : [], outside: ask.outside ? String(ask.outside) : undefined, expect: ask.expect === 'fails' || ask.expect === 'works' ? ask.expect : 'answer' });
+          this.broadcast({ type: 'backendChanged', proj });
+          return answer({ note });
+        }
+        case 'dropCall':
+          dropCall(dir, String(ask.id));
+          return answer({ calls: await callsOf(root, dir) });
+        case 'forgetAnswers':
+          await forgetAnswers(root, dir);
+          return answer({ calls: await callsOf(root, dir) });
+        case 'putProfile':
+          await putProfile(root, dir, String(ask.name));
+          this.broadcast({ type: 'backendChanged', proj });
+          return answer({ calls: await callsOf(root, dir) });
         case 'check':
           return answer({ check: await checkAccess(dir) });
         case 'changed': {

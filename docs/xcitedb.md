@@ -100,12 +100,87 @@ whether they are set. A value you type goes straight to XCiteDB, never into a
 file, and cannot be read back.
 
 A function's page also has **Try it**, which calls it in the sandbox, and its
-latest runs with errors and logs.
+latest runs with errors and logs. **Live runs** shows how it did for your users.
 
 **Who can do what** tries every place that has data or a rule, as a visitor and
 as another signed-in person, and lists what is unsafe. It is a help, not a
 proof: it does not look inside your functions or at rules that depend on what a
-document holds.
+document holds. Below it you can ask about one case, such as whether Alice may
+change `/posts/1`, in the sandbox or live, and are told which rule decides.
+
+### When something goes wrong
+
+**What went wrong** lists the functions that failed and the requests that were
+refused in the last seven days, in the sandbox or live. The same thing again
+and again is one entry. Open it for the error, what the function logged, and
+what XCiteDB says would help.
+
+- **Why?** tells which rule or setting refused a request.
+- **Fix this** writes a message with all of it for your agent. A live user's
+  email address is left out; read the rest before you send it, as errors and
+  logs can hold data of your users.
+- **Run it on a copy of live…** calls the function again in a copy of live that
+  is thrown away afterwards, as a visitor or as the person it failed for. It
+  sees the live data as it is now, with the live code or with the code in your
+  files, so you can see whether a fix works before you deploy it. Nothing it
+  does reaches live, and nothing is sent to other services, by mail or to the
+  person. (XCiteDB can copy only live in this way, not a sandbox.)
+
+XCiteDB does not keep what a function was called with. lightshell remembers it
+for calls made from the Backend and Browser tabs, until it restarts; for others
+you fill it in.
+
+### Versions of a function
+
+A function's page has **Versions**: the code of its last deploys, what differs,
+and a way back. Going back changes what runs at once, in the sandbox or live,
+and leaves your files alone, so the next deploy from lightshell brings the code
+of your files again. Only the code goes back, not the function's settings.
+XCiteDB does not hand code out; lightshell shows the differences when it finds
+that code in git or deployed it itself.
+
+### Tests
+
+A test is a call of a function with what should come of it. Try a function in
+the sandbox and press **Keep as a test…**, or ask your agent for some. Each
+runs against your files as they are, in a session of its own that begins empty
+apart from Alice, Bob and the data the test names. **Publish** runs them first,
+and stops when one fails.
+
+They are files, one for each function, such as `xcitedb/calls/addPost.json`:
+
+```json
+{
+  "calls": [
+    {
+      "name": "A post can be added",
+      "as": "Alice",
+      "input": { "title": "Hello" },
+      "before": { "/settings": { "open": true } },
+      "expect": { "answer": { "by": "{{Alice}}" } },
+      "data": { "/posts/hello": { "title": "Hello" }, "/drafts/hello": null }
+    }
+  ]
+}
+```
+
+| Part | Means |
+|---|---|
+| `as` | `Alice` or `Bob`; without it, somebody not signed in |
+| `before` | Data that is there before the call |
+| `expect` | `{"answer": …}`: what the answer has at least. `{"error": "…"}`: it fails, saying this. Without it: it works |
+| `data` | What is there afterwards, at least; `null` for what must not be there |
+| `outside` | The profile that answers for other services |
+| `{{Alice}}`, `{{Bob}}` | Their user ids, which differ each time |
+| `{{any}}` | Some value, whichever |
+
+Nothing is sent to **other services** in a test. For a function that needs one,
+make a set of made-up answers under **Tests**: for each host, an answer you
+write, a refusal, or the real service. XCiteDB calls this a *profile* and takes
+it from the live project, so press **Put it on live** first; only tests that
+name it use it. What plugins answer, such as an AI model, can be recorded
+instead: that runs all tests with the real secrets and really asks the plugins,
+which can cost money.
 
 ### Projects set up without lightshell
 
@@ -143,7 +218,8 @@ Vercel's free plan is for
 The panel first shows what would change and what the access check found. The
 button then
 
-1. runs the tests and builds the site; if either fails, nothing is published;
+1. runs the project's tests and the [calls kept as tests](#tests), and builds the
+   site; if any of these fails, nothing is published;
 2. looks for secret keys in what was built, and stops if it finds one;
 3. brings your functions, rules and settings to live, exactly those you were
    shown: if something changed meanwhile, XCiteDB refuses;

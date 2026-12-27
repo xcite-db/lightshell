@@ -1292,6 +1292,77 @@ async function main(): Promise<void> {
         a = await backend(app.proj, { q: 'try', name: 'hello', input: '' });
         check('and says why it failed', a.ok && a.runs?.[0].ok === false && a.runs[0].error === 'no name', a);
 
+        // ---- finding out what went wrong ----
+        const alice = box.people[0].user_id;
+        a = await backend(app.proj, { q: 'wrong', where: 'sandbox' });
+        check('what failed is told with its input and its log', a.wrong?.length === 1 && a.wrong[0].fn === 'hello' && a.wrong[0].input === '' && a.wrong[0].logs.length === 1, a);
+        const knock = (path: string) => fetch(`${xcitedb.url}/api/v1/json-documents?identifier=${path}`, { headers: { 'X-API-Key': /^VITE_XCITEDB_PUBLIC_KEY=(.+)$/m.exec(readFileSync(app.env, 'utf8'))![1], 'X-Test-Auth': 'required' } });
+        await knock('/private/1');
+        await knock('/private/1');
+        a = await backend(app.proj, { q: 'why', where: 'sandbox', path: '/private/1', action: 'read' });
+        check('a refusal is explained', a.why?.allowed === false && /not signed in may not read \/private\/1\. No rule allows it/.test(a.why.says), a);
+        a = await backend(app.proj, { q: 'wrong', where: 'sandbox' });
+        const no403 = a.wrong?.filter((w) => w.kind === 'refused') ?? [];
+        check('and listed once, without what was tried to explain it', no403.length === 1 && a.wrong?.length === 2 && no403[0].count === 2 && no403[0].path === '/private/1', a);
+        a = await backend(app.proj, { q: 'why', where: 'sandbox', person: 'Alice', path: '/posts/1', action: 'read' });
+        check('what is allowed names the rule', a.why?.allowed === true || /posts/.test(a.why?.says ?? ''), a);
+        box.spaces = { ...box.spaces, enforce_user_spaces: true };
+        box.policies.push({ policy_id: 'w', effect: 'allow', subjects: { type: 'app_user' }, actions: ['write'], resources: { identifiers: [{ match_start: '/w/' }] } });
+        a = await backend(app.proj, { q: 'why', where: 'sandbox', person: 'Alice', path: '/w/1', action: 'write' });
+        check('private spaces stand above a rule that would allow it', a.why?.allowed === false && a.why.id === 'security/isolation', a);
+        a = await backend(app.proj, { q: 'why', where: 'sandbox', person: 'Alice', path: '/w/1', action: 'delete' });
+        box.policies.pop();
+        box.spaces = { enabled: true, namespace_pattern: '/users/${user.id}' };
+
+        // ---- a call again on a copy of live ----
+        live.people.push({ user_id: 'u9', email: 'al@example.invalid', password: 'theirs', display_name: 'Al' });
+        a = await backend(app.proj, { q: 'tryCopy', name: 'hello', input: '{"name":"y","save":"/copy"}', person: 'al@example.invalid', code: 'live' });
+        check('a function runs in a copy of live as somebody who uses the app', a.ok && /"by": "Al"/.test(a.text ?? '') && xcitedb.asked.at(-1)?.overlay === true && xcitedb.asked.at(-1)?.effects_policy === 'log', a);
+        check('and nothing of it stays, nor is anything changed for them', xcitedb.sessions.size === 0 && !live.docs.has('/copy') && !live.runs.length && live.people[0].password === 'theirs');
+        a = await backend(app.proj, { q: 'tryCopy', name: 'hello', input: '{"name":"y"}', person: 'nobody@example.invalid', code: 'live' });
+        check('somebody who is not there is said to be', !a.ok && /Nobody here is called/.test(a.error ?? ''), a);
+        live.people.pop();
+
+        // ---- versions ----
+        a = await backend(app.proj, { q: 'versions', where: 'sandbox', name: 'hello' });
+        check('the versions of a function are shown', a.versions?.map((v) => `${v.n}${v.active ? '*' : ''}`).join() === '2*,1', a);
+        a = await backend(app.proj, { q: 'goBack', where: 'sandbox', name: 'hello', n: 1 });
+        check('and one can be gone back to', a.versions?.find((v) => v.active)?.n === 1 && live.active === 2, a);
+        a = await backend(app.proj, { q: 'goBack', where: 'sandbox', name: 'hello', n: 7 });
+        check('but not to one that is gone', !a.ok && box.active === 1, a);
+
+        // ---- calls kept as tests ----
+        const callFile = join(app.root, 'xcitedb', 'calls', 'hello.json');
+        a = await backend(app.proj, { q: 'keepCall', name: 'Greets', fn: 'hello', person: 'Alice', input: '{"name":"x","save":"/posts/2"}', needs: ['/posts/1'], expect: 'answer' });
+        type Kept = { calls: { before: unknown; expect: { answer: Record<string, unknown> }; data?: unknown }[] };
+        const calls = JSON.parse(readFileSync(callFile, 'utf8')) as Kept;
+        check('a call is kept with the data it needs, and without what differs each time', a.ok && JSON.stringify(calls.calls[0].before) === '{"/posts/1":{"title":"One"}}' && JSON.stringify(calls.calls[0].expect.answer) === '{"hello":"x","by":"Alice","id":"{{Alice}}"}' && !readFileSync(callFile, 'utf8').includes(alice), calls);
+        a = await backend(app.proj, { q: 'keepCall', name: 'Broken', fn: 'hello', input: '{}', needs: [], expect: 'answer' });
+        check('one that fails is not kept as one that works', !a.ok && /it fails: no name/.test(a.error ?? '') && (JSON.parse(readFileSync(callFile, 'utf8')) as Kept).calls.length === 1, a);
+        a = await backend(app.proj, { q: 'keepCall', name: 'Wants a name', fn: 'hello', input: '{}', needs: [], expect: 'fails' });
+        const good = JSON.parse(readFileSync(callFile, 'utf8')) as Kept;
+        good.calls[0].data = { '/posts/2': { name: 'x' }, '/posts/3': null };
+        writeFileSync(callFile, JSON.stringify(good));
+        const goodText = readFileSync(callFile, 'utf8');
+        a = await backend(app.proj, { q: 'runCalls' });
+        check('the kept calls run in sessions of their own, which are gone afterwards', a.results?.length === 2 && a.results.every((r) => r.ok) && xcitedb.sessions.size === 0 && !box.docs.has('/posts/2') && !live.docs.size, a);
+        good.calls[0].data = { '/posts/2': { name: 'z' } };
+        writeFileSync(callFile, JSON.stringify(good));
+        a = await backend(app.proj, { q: 'runCalls', ids: ['hello/Greets'] });
+        check('and say what is not as expected', a.results?.[0].ok === false && a.results[0].why === '/posts/2.name is x instead of z.', a);
+        writeFileSync(callFile, goodText);
+        const made = 'xcitedb/control-plane/profiles/made-up.json';
+        a = await backend(app.proj, { q: 'savePart', path: made, text: '{"outbound":{"*":{"mode":"deny"}}}', hash: '' });
+        a = await backend(app.proj, { q: 'keepCall', name: 'Outside', fn: 'hello', input: '{"name":"o"}', needs: [], outside: 'made-up', expect: 'works' });
+        check('made-up answers have to be on live first', !a.ok, a);
+        a = await backend(app.proj, { q: 'putProfile', name: 'made-up' });
+        check('where they can be put by themselves', a.calls?.profiles[0]?.live === 'same' && live.profiles.size === 1 && !live.policies.length, a);
+        a = await backend(app.proj, { q: 'keepCall', name: 'Outside', fn: 'hello', input: '{"name":"o"}', needs: [], outside: 'made-up', expect: 'works' });
+        check('and a call can then go by them', a.ok && xcitedb.asked.at(-1)?.profile === 'made-up' && !xcitedb.asked.at(-1)?.inherit_secrets, a);
+        a = await backend(app.proj, { q: 'dropCall', id: 'hello/Outside' });
+        check('a kept call can be dropped', a.calls?.calls.map((x) => x.name).join() === 'Greets,Wants a name', a);
+        rmSync(join(app.root, made));
+
         // One element: read, changed in its file, and compared with a server that somebody changed.
         const posts = 'xcitedb/control-plane/policies/posts.json';
         const file = (await backend(app.proj, { q: 'part', id: 'policy/posts' })).part!.files[0];
@@ -1358,6 +1429,11 @@ async function main(): Promise<void> {
           check('what would be published is shown first', p.look.account === 'tester' && !p.look.linked && p.look.backend?.changes[0]?.name === 'posts', p.look);
           check('a site with a secret key in it is not published', p.run.state === 'failed' && /secret key/.test(p.run.error ?? '') && live.policies.length === 0 && !vercel().asked.some((x) => /^(link|deploy)/.test(x)), p.run);
           pack('process.env.VITE_XCITEDB_PUBLIC_KEY');
+          const kept = readFileSync(callFile, 'utf8');
+          writeFileSync(callFile, kept.replace('"hello": "x"', '"hello": "q"'));
+          p = await publish();
+          check('nor is anything when a kept call gives something else', p.run.state === 'failed' && /hello: Greets\. The answer\.hello is x instead of q/.test(p.run.error ?? '') && live.policies.length === 0, p.run);
+          writeFileSync(callFile, kept);
           p = await publish({ name: 'taken' });
           check('the name of another site is refused', p.run.state === 'failed' && /already/.test(p.run.error ?? ''), p.run);
           p = await publish();
@@ -1424,7 +1500,7 @@ async function main(): Promise<void> {
           c.send({ type: 'claudeMode', proj: app.proj, tab, mode: 'read' });
           await c.wait((m) => m.type === 'projects' && m.projects.find((q) => q.id === app.proj)?.tabs.find((x) => x.id === tab)?.mode === 'read');
           const look = await say('tools again');
-          check('when it may only read, it gets the tools that read', /backend: .*check_access/.test(look) && !/try_function|apply|view_as/.test(look), look);
+          check('when it may only read, it gets the tools that read', /backend: .*check_access/.test(look) && /run_tests/.test(look) && /what_failed/.test(look) && !/try_function|apply|view_as/.test(look), look);
           c.send({ type: 'closeTab', proj: app.proj, tab });
         }
       }

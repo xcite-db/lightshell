@@ -13,6 +13,7 @@ import { compare, deploy, hasBundle, livePlan } from './controlplane.js';
 import { gitSummary } from './git.js';
 import type { PublishLook, PublishRecord, PublishRun } from './protocol.js';
 import { ask, boxOf } from './xcitebox.js';
+import { hasCalls, runCalls } from './xcitetests.js';
 import { hasKeys, liveFor, run as runQuiet, secretsOf, siteEnv } from './xcitedb.js';
 
 const TAIL = 4000;
@@ -255,6 +256,17 @@ export function publish(root: string, dir: string, o: { name: string; planHash?:
         const r = await exec(dir, o.test!, [], { shell: true, said });
         if (r.code !== 0) throw new Error('The tests fail, so nothing was published.');
         return undefined;
+      },
+    });
+  if (live && hasCalls(dir))
+    todo.push({
+      id: 'calls',
+      label: 'Run the calls kept as tests',
+      go: async (said) => {
+        const r = await runCalls(root, dir, { done: (n, of) => said(`${n} of ${of}`) });
+        const bad = r.filter((x) => !x.ok);
+        if (bad.length) throw new Error(`${bad.length} of the calls kept as tests ${bad.length === 1 ? 'does' : 'do'} not give what is expected, so nothing was published:\n${bad.slice(0, 5).map((x) => `${x.id.replace('/', ': ')}. ${x.why}`).join('\n')}`);
+        return `${r.length} worked`;
       },
     });
   if (built)

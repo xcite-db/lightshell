@@ -21,6 +21,11 @@ class Place {
   people: { user_id: string; email: string; password: string; display_name: string }[] = [];
   docs = new Map<string, unknown>();
   runs: Json[] = [];
+  /** Requests that were refused, as its log has them. */
+  refused: Json[] = [];
+  profiles = new Map<string, Json>();
+  /** The version of the function that runs, of the two there are. */
+  active = 2;
   origins: string[] = [];
   strict: Json = { app_user_default_effect: 'allow', default_effect: 'allow', developer_bypass: true };
   spaces: Json = { enabled: false };
@@ -78,6 +83,9 @@ export class FakeXcite {
   /** The live projects by id, and the sandboxes by name. */
   live = new Map<string, Place>();
   boxes = new Map<string, Place & { project: string }>();
+  /** The test sessions that are open, by their token, and how each was asked for. */
+  sessions = new Map<string, Place>();
+  asked: Json[] = [];
   /** Has no room for another sandbox. */
   full = false;
   private holders = new Map<string, Holder>();
@@ -193,9 +201,26 @@ export class FakeXcite {
   /** What is asked with a key of a project or a sandbox. */
   private inPlace(who: Holder | undefined, method: string, url: URL, b: Json, h: Record<string, string>, no: (status: number, reason: string) => [number, Json]): [number, unknown] {
     if (!who) return no(401, 'invalid_api_key');
-    const { place, secret } = who;
+    const { secret } = who;
     const path = url.pathname.replace('/api/v1', '');
     const at = `${method} ${path}`;
+    const token = h['x-test-session'];
+    const place = token ? this.sessions.get(token) : who.place;
+    if (!place) return no(404, 'test_session_not_found');
+    if (at === 'POST /test/sessions') {
+      // As the real one: only the live project has them, and the profile must be there.
+      if (!secret || ![...this.live.values()].includes(place)) return no(403, 'test_session_from_sandbox');
+      if (b.profile && !place.profiles.has(String(b.profile))) return no(400, 'profile_not_found');
+      const made = new Place();
+      if (b.overlay) Object.assign(made, { policies: [...place.policies], people: place.people.map((p) => ({ ...p })), docs: new Map(place.docs), strict: place.strict, spaces: place.spaces });
+      const name = `ts${++this.n}`;
+      this.asked.push(b);
+      this.sessions.set(name, made);
+      return [201, { session_token: name }];
+    }
+    if (at === 'GET /test/sessions/current') return [200, { session_token: token }];
+    const ended = /^DELETE \/test\/sessions\/(\w+)$/.exec(at);
+    if (ended) return [200, { deleted: this.sessions.delete(ended[1]) }];
     const id = url.searchParams.get('identifier') ?? String(b.identifier ?? '');
     const person = place.people.find((p) => p.user_id === h['x-app-user-token']);
     const may = (type: string, action: string, on: string) => place.policies.some((p) => (p.subjects as Json).type === type && (p.actions as string[]).includes(action) && ((p.resources as Json).identifiers as Json[]).some((i) => on.startsWith(String(i.match_start))));
@@ -206,15 +231,20 @@ export class FakeXcite {
       return p ? [200, { access_token: p.user_id }] : no(401, 'invalid_credentials');
     }
     if (path === '/json-documents') {
-      if (!allowed({ GET: 'read', POST: 'write', DELETE: 'delete' }[method]!)) return no(403, 'policy_denied');
+      if (!allowed({ GET: 'read', POST: 'write', DELETE: 'delete' }[method]!)) {
+        const error_body = JSON.stringify({ message: 'Forbidden', reason: 'abac_default_deny', policy_id: 'abac_denied', subject_class: 'app_user' });
+        place.refused.unshift({ entry: { ts: Date.now(), status: 403, method, path: url.pathname, query: method === 'POST' ? '' : `identifier=${id}`, user_id: person?.user_id ?? 'anonymous', client_request_id: h['x-request-id'], error_body } });
+        return no(403, 'abac_default_deny');
+      }
       if (method === 'POST') return place.docs.set(id, b.data), [201, {}];
       if (!place.docs.has(id)) return no(404, 'not_found');
       return method === 'DELETE' ? [200, { deleted: place.docs.delete(id) }] : [200, place.docs.get(id)];
     }
     if (at === 'POST /functions/hello/invoke') {
       const ok = !!b.name;
-      place.runs.unshift({ function_name: 'hello', request_id: h['x-request-id'], ts_ms: Date.now(), http_status: ok ? 200 : 500, status: ok ? 'success' : 'trap', detail: ok ? '' : 'no name', user_id: person?.user_id, logs: [{ ts_ms: Date.now(), level: 1, message: 'called' }], message: 'called', level: 1 });
-      return ok ? [200, { hello: b.name, by: person?.display_name ?? null }] : [500, { error: 'trap', message: 'no name' }];
+      if (b.save) place.docs.set(String(b.save), { name: b.name });
+      place.runs.unshift({ function_name: 'hello', request_id: h['x-request-id'], ts_ms: Date.now(), outcome: ok ? 'success' : 'failure', http_status: ok ? 200 : 500, status: ok ? 'success' : 'trap', detail: ok ? '' : 'no name', user_id: person?.user_id, logs: [{ ts_ms: Date.now(), level: 1, message: 'called' }], message: 'called', level: 1 });
+      return ok ? [200, { hello: b.name, by: person?.display_name ?? null, id: person?.user_id ?? null, at: Date.now() }] : [500, { error: 'trap', message: 'no name' }];
     }
     if (!secret) return no(403, 'public_key_forbidden');
     const box = /^\/sandboxes\/([\w-]+)(\/api-keys)?$/.exec(path);
@@ -232,7 +262,27 @@ export class FakeXcite {
     }
     const named = /^\/app\/secrets\/([\w.-]+)$/.exec(path);
     if (named) return method === 'PUT' ? (place.secrets.add(named[1]), [200, {}]) : (place.secrets.delete(named[1]), [200, {}]);
+    const profile = /^\/app\/profiles\/([\w-]+)$/.exec(path)?.[1];
+    if (profile) return method === 'PUT' ? (place.profiles.set(profile, b), [200, {}]) : place.profiles.has(profile) ? [200, { ...place.profiles.get(profile), name: profile, system: false, created_at: 1, updated_at: 1 }] : no(404, 'not_found');
+    const user = /^\/app\/users\/(\w+)(\/password)?$/.exec(path);
+    if (user) {
+      const p = place.people.find((x) => x.user_id === user[1]);
+      if (!p) return no(404, 'not_found');
+      if (method === 'PUT') p.password = String(b.new_password);
+      return [200, { user_id: p.user_id, email: p.email, display_name: p.display_name }];
+    }
     switch (at) {
+      case 'PUT /app/email/config':
+        return [200, {}];
+      case 'GET /functions/traces':
+        return [200, { traces: place.runs.filter((r) => r.outcome === 'failure') }];
+      case 'GET /project/logs':
+        return [200, { items: url.searchParams.get('level') === 'warning' ? place.refused : [] }];
+      case 'GET /functions/hello/versions':
+        return [200, { active_version: place.active, versions: [1, 2], source_sha256: { 1: 'a'.repeat(64), 2: 'b'.repeat(64) } }];
+      case 'POST /functions/hello/activate':
+        place.active = Number(url.searchParams.get('version'));
+        return [200, {}];
       case 'GET /app/secrets':
         return [200, { secrets: ['email.api.key', ...place.secrets].filter((n, i, l) => l.indexOf(n) === i).map((n) => ({ name: n, label: n, set: place.secrets.has(n), used_by: 'mail' })) }];
       case 'POST /admin/migrate/plan':
@@ -260,7 +310,7 @@ export class FakeXcite {
       case 'GET /security/policies':
         return [200, { policies: place.policies }];
       case 'POST /security/policies':
-        place.policies = [...place.policies.filter((p) => p.policy_id !== b.policy_id), b];
+        place.policies = [...place.policies.filter((p) => p.policy_id !== b.policy_id), { policy_id: b.policy_id, ...(b.policy as Json) }];
         return [201, b];
       case 'POST /security/check': {
         const uid = String((b.subject as Json).user_id);

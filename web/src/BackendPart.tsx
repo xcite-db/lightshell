@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { readValue, setValue } from '../../server/src/jsontext.ts';
 import type { BackendRun, BackendWhere, CpDiff, CpFile, CpItem, CpPart, CpSecret, CpStand } from '../../server/src/protocol.ts';
+import { calledWith, Keep, ProfileForm, Versions } from './BackendDebug.tsx';
 import { askBackend, KIND_WORD, runNote, type Backend } from './backendData.ts';
 import { formOf, type Field } from './backendForms.ts';
 import { ago, DiffView } from './Changes.tsx';
@@ -120,7 +121,7 @@ function Form({ fields, text, yaml, fallback, onChange }: { fields: Field[]; tex
   );
 }
 /** A list, one on each line. An empty line being written is no item yet. */
-function Lines({ value, usual, set }: { value?: string[]; usual: string; set: (l: string[] | undefined) => void }) {
+export function Lines({ value, usual, set }: { value?: string[]; usual: string; set: (l: string[] | undefined) => void }) {
   const [text, setText] = useState((value ?? []).join('\n'));
   const items = (t: string) => t.split('\n').map((l) => l.trim()).filter(Boolean);
   const now = (value ?? []).join('\n');
@@ -168,7 +169,7 @@ function Editor({ proj, dir, item, version, deploy, busy }: PartProps & { item: 
   // Someone else saved the file while it was being written here.
   const moved = dirty && draft.hash !== file.hash;
   const doc = /\.(json|ya?ml)$/.test(file.path);
-  const form = doc && file.path === (part.files[0]?.path ?? part.at) ? formOf(item) : undefined;
+  const form = doc && file.path === (part.files[0]?.path ?? part.at) ? (formOf(item) ?? (item.area === 'profile' ? [] : undefined)) : undefined;
   const write = (text: string) => {
     drafts.set(key, { ...draft, text });
     redraw((n) => n + 1);
@@ -221,7 +222,9 @@ function Editor({ proj, dir, item, version, deploy, busy }: PartProps & { item: 
           </button>
         </div>
       )}
-      {form && !asText ? (
+      {form && !asText && item.area === 'profile' ? (
+        <ProfileForm key={key} text={draft.text} yaml={isYaml(file.path)} onChange={write} />
+      ) : form && !asText ? (
         <Form key={key} fields={form} text={draft.text} yaml={isYaml(file.path)} fallback={part.live ?? part.sandbox} onChange={write} />
       ) : (
         <textarea className="bk-text" aria-label={file.path} value={draft.text} spellCheck={false} rows={Math.min(34, Math.max(8, draft.text.split('\n').length + 1))} onChange={(e) => write(e.target.value)} onKeyDown={(e) => {
@@ -314,7 +317,7 @@ function Differs({ proj, dir, item, version, where, onLive }: PartProps & { item
 
 // ---------- how a function ran ----------
 
-function RunLine({ r, name, dir, input, fresh }: { r: BackendRun; name: string; dir: string; input?: string; fresh?: boolean }) {
+function RunLine({ r, name, dir, input, fresh, again }: { r: BackendRun; name: string; dir: string; input?: string; fresh?: boolean; again?: () => void }) {
   const [open, setOpen] = useState(!!fresh);
   return (
     <li className={r.ok ? '' : 'bad'}>
@@ -336,24 +339,52 @@ function RunLine({ r, name, dir, input, fresh }: { r: BackendRun; name: string; 
           ) : (
             <span className="muted">It logged nothing.</span>
           )}
-          {!r.ok && (
+          <div className="wk-row">
+            {!r.ok && (
             <button className="ghost bordered small" title="Writes a message for an agent with the error and the log; nothing is sent until you send it" onClick={() => askAgent(dir, 'Find out why this fails and fix the cause.', `Fix ${name}`, [{ title: `${name} failed`, text: runNote(name, r, input) }])}>
               Fix this
             </button>
-          )}
+            )}
+            {again && (
+              <button className="ghost small" title={r.input ? 'Fills in the form above with what it was called with' : 'XCiteDB does not keep what a function was called with, so that is yours to fill in'} onClick={again}>
+                Call it like this again
+              </button>
+            )}
+          </div>
         </div>
       )}
     </li>
   );
 }
 
-const inputs = new Map<string, string>();
 function Runs({ proj, dir, st, name, where, version }: PartProps & { name: string; where: BackendWhere }) {
   const [runs, setRuns] = useState<BackendRun[] | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
-  const [input, setInput] = useState(inputs.get(name) ?? '{}');
-  const [person, setPerson] = useState(st.box?.people[0]?.name ?? '');
-  const [got, setGot] = useState<{ text: string; run: BackendRun; input: string } | null>(null);
+  const had = calledWith.get(name);
+  const [input, setInput] = useState(had?.input ?? '{}');
+  const [person, setPerson] = useState(where === 'live' ? (had?.person?.includes('@') ? had.person : '') : had?.person !== undefined && (!had.person || st.box?.people.some((p) => p.name === had.person)) ? had.person : (st.box?.people[0]?.name ?? ''));
+  const [code, setCode] = useState<'live' | 'files'>('live');
+  const [got, setGot] = useState<{ text: string; run: BackendRun; input: string; note?: string } | null>(null);
+  const [keep, setKeep] = useState(false);
+  const [kept, setKept] = useState<string | null>(null);
+  const write = (v: { input?: string; person?: string }) => {
+    calledWith.set(name, { ...calledWith.get(name), ...v });
+    if (v.input !== undefined) setInput(v.input);
+    if (v.person !== undefined) setPerson(v.person);
+  };
+  // What it reads from its input is what it wants to be given.
+  useEffect(() => {
+    if (calledWith.get(name)?.input !== undefined) return;
+    let off = false;
+    void askBackend(proj, dir, { q: 'part', id: `function/${name}` }).then((r) => {
+      const src = r.part?.files.find((f) => /src\.[tj]s$/.test(f.path))?.text ?? '';
+      const names = [...new Set([...src.matchAll(/\binput\??\.([A-Za-z_]\w*)/g)].map((m) => m[1]))].slice(0, 12);
+      if (!off && names.length && calledWith.get(name)?.input === undefined) setInput(JSON.stringify(Object.fromEntries(names.map((n) => [n, ''])), null, 2));
+    });
+    return () => {
+      off = true;
+    };
+  }, [proj, dir, name]);
   const [busy, setBusy] = useState(false);
   const read = useCallback(async () => {
     const r = await askBackend(proj, dir, { q: 'runs', where, name });
@@ -366,15 +397,19 @@ function Runs({ proj, dir, st, name, where, version }: PartProps & { name: strin
   }, [read, version]);
   const run = async () => {
     setBusy(true);
-    const r = await askBackend(proj, dir, { q: 'try', name, input, person: person || undefined });
+    setKeep(false);
+    setKept(null);
+    const who = person.trim() || undefined;
+    const r = await askBackend(proj, dir, where === 'live' ? { q: 'tryCopy', name, input, person: who, code } : { q: 'try', name, input, person: who });
     setBusy(false);
     if (!r.ok || !r.runs) return setProblem(r.error ?? 'It could not be called.');
-    setGot({ text: r.text ?? '', run: r.runs[0], input });
+    setProblem(null);
+    setGot({ text: r.text ?? '', run: r.runs[0], input, note: r.note });
     void read();
   };
   return (
     <>
-      {where === 'sandbox' && (
+      {(where === 'sandbox' || st.live) && (
         <form
           className="bk-try"
           onSubmit={(e) => {
@@ -382,41 +417,62 @@ function Runs({ proj, dir, st, name, where, version }: PartProps & { name: strin
             void run();
           }}
         >
+          {where === 'live' && <span className="muted">This runs it in a copy of live that is thrown away afterwards. It sees the live data as it is now. Nothing it does reaches live, and nothing is sent to anybody.</span>}
           <label>
             Input, as JSON
             <textarea
               rows={Math.min(10, Math.max(3, input.split('\n').length))}
               value={input}
               spellCheck={false}
-              onChange={(e) => {
-                setInput(e.target.value);
-                inputs.set(name, e.target.value);
-              }}
+              onChange={(e) => write({ input: e.target.value })}
             />
           </label>
           <div className="wk-row">
             <label className="bk-as">
               as{' '}
-              <select value={person} onChange={(e) => setPerson(e.target.value)}>
-                {st.box?.people.map((p) => <option key={p.name}>{p.name}</option>)}
-                <option value="">somebody not signed in</option>
-              </select>
+              {where === 'live' ? (
+                <input value={person} placeholder="visitor, or an email address" autoComplete="off" title="Somebody who uses the live app. They are signed in to the copy only, and notice nothing" onChange={(e) => write({ person: e.target.value })} />
+              ) : (
+                <select value={person} onChange={(e) => write({ person: e.target.value })}>
+                  {st.box?.people.map((p) => <option key={p.name}>{p.name}</option>)}
+                  <option value="">somebody not signed in</option>
+                </select>
+              )}
             </label>
+            {where === 'live' && (
+              <label className="bk-as">
+                with{' '}
+                <select value={code} onChange={(e) => setCode(e.target.value as typeof code)}>
+                  <option value="live">the live code</option>
+                  <option value="files">the code in my files</option>
+                </select>
+              </label>
+            )}
             <span className="grow" />
             <button className="primary small" disabled={busy}>
-              {busy ? 'Running…' : 'Run in the sandbox'}
+              {busy ? 'Running…' : where === 'live' ? 'Run on a copy of live' : 'Run in the sandbox'}
             </button>
           </div>
           {got && (
             <div aria-live="polite">
+              {got.note && <p className="bk-warn">{got.note}</p>}
               {got.run.ok ? <pre className="bk-doc">{got.text || '(no answer)'}</pre> : null}
               <ul className="bk-runs">
                 <RunLine key={got.run.at} r={got.run} name={name} dir={dir} input={got.input} fresh />
               </ul>
+              {where === 'sandbox' && st.live && !keep && (
+                <div className="wk-row">
+                  {kept && <span className="ok">{kept}</span>}
+                  <button type="button" className="ghost bordered small" title="Runs this call again whenever you like, in a fresh session, and says when something else comes of it" onClick={() => (setKeep(true), setKept(null))}>
+                    Keep as a test…
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </form>
       )}
+      {keep && got && <Keep proj={proj} dir={dir} fn={name} input={got.input} person={got.run.who} failed={!got.run.ok} done={(note) => (setKeep(false), note && setKept(`Kept: it ${note}.`))} />}
       {problem && <Problem text={problem} />}
       <h3>{where === 'live' ? 'Latest runs, live' : 'Latest runs in the sandbox'}</h3>
       {!runs ? (
@@ -424,7 +480,7 @@ function Runs({ proj, dir, st, name, where, version }: PartProps & { name: strin
       ) : runs.length ? (
         <ul className="bk-runs">
           {runs.map((r, i) => (
-            <RunLine key={`${r.at}-${i}`} r={r} name={name} dir={dir} />
+            <RunLine key={`${r.at}-${i}`} r={r} name={name} dir={dir} again={() => write({ ...(r.input ? { input: r.input } : {}), ...(where === 'live' ? { person: r.whoId ?? '' } : r.who ? { person: r.who } : {}) })} />
           ))}
         </ul>
       ) : (
@@ -436,18 +492,20 @@ function Runs({ proj, dir, st, name, where, version }: PartProps & { name: strin
 
 // ---------- the element as a whole ----------
 
-type View = 'edit' | BackendWhere | 'runs' | 'liveRuns';
+type View = 'edit' | BackendWhere | 'runs' | 'liveRuns' | 'versions';
 
-export function OnePart({ item, view: wanted, busy, deploy, onLive, onCheck, ...p }: PartProps & { item: CpItem; view?: 'runs'; busy: boolean; deploy: () => void; onLive: () => void; onCheck: () => void }) {
+export function OnePart({ item, view: wanted, busy, deploy, onLive, onCheck, ...p }: PartProps & { item: CpItem; view?: 'runs' | 'liveRuns'; busy: boolean; deploy: () => void; onLive: () => void; onCheck: () => void }) {
   const [picked, setPicked] = useState<View | null>(wanted ?? null);
   const differs = (['sandbox', 'live'] as const).filter((w) => item[w] && !['same', 'unused', 'new'].includes(item[w].is));
   const fn = item.area === 'function';
+  const deployed = (['sandbox', 'live'] as const).filter((w) => item[w] && !['new', 'unused', 'blocked'].includes(item[w].is));
   const notes = [...new Set([item.sandbox?.note, item.live?.note].filter((n) => n !== undefined))];
   const views: [View, string][] = [
     ...(item.file || !item.sandbox && !item.live ? ([['edit', item.file ? 'What it is' : 'Set it']] as [View, string][]) : []),
     ...differs.map((w): [View, string] => [w, w === 'live' ? 'Differences with live' : 'Differences with the sandbox']),
     ...(fn && item.sandbox && item.sandbox.is !== 'new' ? ([['runs', 'Try it']] as [View, string][]) : []),
     ...(fn && item.live && item.live.is !== 'new' ? ([['liveRuns', 'Live runs']] as [View, string][]) : []),
+    ...(fn && deployed.length ? ([['versions', 'Versions']] as [View, string][]) : []),
   ];
   const view = views.some(([v]) => v === picked) ? picked! : views[0]?.[0];
   return (
@@ -511,6 +569,8 @@ export function OnePart({ item, view: wanted, busy, deploy, onLive, onCheck, ...
         <Editor {...p} item={item} deploy={deploy} busy={busy} />
       ) : view === 'runs' || view === 'liveRuns' ? (
         <Runs {...p} name={item.name} where={view === 'runs' ? 'sandbox' : 'live'} />
+      ) : view === 'versions' ? (
+        <Versions {...p} name={item.name} places={deployed} />
       ) : view ? (
         <Differs {...p} item={item} where={view} onLive={onLive} />
       ) : null}

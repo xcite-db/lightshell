@@ -54,10 +54,10 @@ export interface WorkWant {
 
 /** What a Backend tab is asked to show. */
 export interface BackendWant {
-  /** An element, such as function/hello; `secrets` or `check`; unset for how the deploys stand. */
+  /** An element, such as function/hello; `secrets`, `check`, `wrong` or `tests`; unset for how the deploys stand. */
   id?: string;
-  /** Of a function, how it ran. */
-  view?: 'runs';
+  /** Of a function, how it ran: in the sandbox, or live. */
+  view?: 'runs' | 'liveRuns';
   where?: 'sandbox' | 'live';
 }
 

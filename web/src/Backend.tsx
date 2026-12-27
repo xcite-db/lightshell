@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { BackendChange, BackendCheck, BackendWhere, CpArea, CpItem, CpStand, CpView, ProjectView } from '../../server/src/protocol.ts';
 import { askAgent, OnePart, Problem, Secrets, STAND, unsaved, type PartProps } from './BackendPart.tsx';
+import { AskWhy, Tests, Wrong } from './BackendDebug.tsx';
 import { askBackend, backendVersion, HOW_WORD, KIND_WORD, useBackend } from './backendData.ts';
 import { ago } from './Changes.tsx';
 import { conn, useConn } from './conn.ts';
@@ -14,7 +15,8 @@ type TabView = ProjectView['tabs'][number];
 /** What each tab shows, kept while other tabs are on screen. `id` is an element, or one of the pages below. */
 interface At {
   id?: string;
-  view?: 'runs';
+  view?: BackendWant['view'];
+  where?: BackendWhere;
   /** Goes up with each request, so that asking for the same again shows it again. */
   n: number;
   /** Looking at what a deploy to live would do. */
@@ -68,7 +70,7 @@ export function BackendPane({ proj, tab, onConnect }: { proj: string; tab: TabVi
       }),
     [key],
   );
-  useWant<BackendWant>(key, (w) => go({ id: w.id, view: w.view }));
+  useWant<BackendWant>(key, (w) => go({ id: w.id, view: w.view, where: w.where }));
   const [view, setView] = useState<CpView | null>(views.get(`${proj}@${dir}`) ?? null);
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -142,7 +144,7 @@ export function BackendPane({ proj, tab, onConnect }: { proj: string; tab: TabVi
   const item = view.items.find((i) => i.id === at.id);
   const wheres = wheresOf(view);
   const nOff = view.items.filter((i) => off(i)).length;
-  const page = at.live && st.live ? 'live' : item ? 'item' : at.id === 'secrets' || at.id === 'check' ? at.id : 'status';
+  const page = at.live && st.live ? 'live' : item ? 'item' : at.id === 'secrets' || at.id === 'check' || at.id === 'wrong' || at.id === 'tests' ? at.id : 'status';
   const node = (id: string | undefined, label: ReactNode, title?: string) => (
     <button className={`bk-node${(id ?? '') === (page === 'status' ? '' : page === 'live' ? ' ' : (at.id ?? '')) ? ' current' : ''}`} title={title} onClick={() => go({ id })}>
       {label}
@@ -201,7 +203,9 @@ export function BackendPane({ proj, tab, onConnect }: { proj: string; tab: TabVi
               <>
                 {node(undefined, 'What is deployed')}
                 {node('secrets', 'Secrets')}
-                {st.box && node('check', 'Who can do what')}
+                {(st.box || st.live) && node('check', 'Who can do what')}
+                {(st.box || st.live) && node('wrong', 'What went wrong')}
+                {(st.box || st.live) && node('tests', 'Tests')}
               </>
             )}
             {GROUPS.map(([area, title]) => {
@@ -242,7 +246,11 @@ export function BackendPane({ proj, tab, onConnect }: { proj: string; tab: TabVi
         ) : page === 'secrets' ? (
           <Secrets {...p} />
         ) : page === 'check' ? (
-          <Check {...p} />
+          <Check {...p} open={go} />
+        ) : page === 'wrong' ? (
+          <Wrong key={at.n} {...p} where={at.where} open={go} />
+        ) : page === 'tests' ? (
+          <Tests {...p} base={view.base} open={go} />
         ) : (
           <Status {...p} view={view} busy={busy} make={() => void make()} open={(id) => go({ id })} />
         )}
@@ -518,7 +526,8 @@ function ToLive({ proj, dir, back, view, busy, deploy, open }: PartProps & { vie
 
 // ---------- who can do what ----------
 
-function Check({ proj, dir, version, back }: PartProps) {
+function Check({ open, ...p }: PartProps & { open: (to: BackendWant) => void }) {
+  const { proj, dir, st, version, back } = p;
   const [check, setCheck] = useState<BackendCheck | null>(null);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
@@ -539,13 +548,16 @@ function Check({ proj, dir, version, back }: PartProps) {
         </button>
         <h2>Who can do what</h2>
         <span className="grow" />
-        <button className={`${check ? 'ghost bordered' : 'primary'} small`} disabled={busy} onClick={() => void run()}>
-          {busy ? 'Trying…' : check ? 'Check again' : 'Check it in the sandbox'}
-        </button>
+        {st.box && (
+          <button className={`${check ? 'ghost bordered' : 'primary'} small`} disabled={busy} onClick={() => void run()}>
+            {busy ? 'Trying…' : check ? 'Check again' : 'Check it in the sandbox'}
+          </button>
+        )}
       </div>
-      <p className="muted">Tries to read, change and delete data in the sandbox as somebody who is not signed in, and as one person with another's data. The sandbox follows the rules that were deployed to it.</p>
+      {st.box && <p className="muted">Tries to read, change and delete data in the sandbox as somebody who is not signed in, and as one person with another's data. The sandbox follows the rules that were deployed to it.</p>}
       {problem && <Problem text={problem} />}
       {check && <Access check={check} dir={dir} />}
+      <AskWhy {...p} open={open} />
     </div>
   );
 }

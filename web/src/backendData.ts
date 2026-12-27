@@ -109,7 +109,7 @@ export const problemNote = (p: PageProblem): string =>
 /** A run of a function that failed, as an agent needs it. */
 export const runNote = (name: string, r: BackendRun, input?: string): string =>
   [
-    `The function ${name} failed${r.who ? ` when ${r.who} called it` : ''}.`,
+    `The function ${name} failed${r.who ? ` when ${r.who.includes('@') ? 'a signed-in person' : r.who} called it` : ''}.`,
     input ? `Input:\n${fence}json\n${input}\n${fence}` : '',
     r.error ? `Error:\n${fence}\n${r.error}\n${fence}` : '',
     r.logs.length ? `It logged:\n${fence}\n${r.logs.map((l) => `[${l.level}] ${l.text}`).join('\n')}\n${fence}` : 'It logged nothing.',

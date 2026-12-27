@@ -116,6 +116,11 @@ function Problems({ proj, tab, dir, count, url }: { proj: string; tab: string; d
                     Open in Backend
                   </button>
                 )}
+                {!p.fn && p.reason && (p.status === 403) && (
+                  <button type="button" className="ghost small" title="Which rule decided, and what would allow it" onClick={() => hub.openBackend({ id: 'wrong' }, dir)}>
+                    Why?
+                  </button>
+                )}
               </div>
             </div>
           ))}

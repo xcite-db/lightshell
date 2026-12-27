@@ -116,6 +116,8 @@ export function Palette({
     if (proj && backend?.connected) {
       const dir = project?.root;
       out.push({ kind: 'Backend', label: 'What is deployed', sub: 'the files, the sandbox and live', also: 'backend deploy status control plane', run: () => hub.openBackend({}, dir) });
+      out.push({ kind: 'Backend', label: 'What went wrong', sub: 'failed functions and refused requests', also: 'backend errors debug logs traces', run: () => hub.openBackend({ id: 'wrong' }, dir) });
+      out.push({ kind: 'Backend', label: 'Tests of the backend', sub: 'calls kept with what should come of them', also: 'run tests mock', run: () => hub.openBackend({ id: 'tests' }, dir) });
       for (const i of view?.items ?? []) if (i.file || i.live || i.sandbox || i.area === 'setting') out.push({ kind: KIND_WORD[i.area], label: i.name, sub: i.says, also: `backend ${i.says ?? ''}`, run: () => hub.openBackend({ id: i.id }, dir) });
       if (view) out.push({ kind: 'Backend', label: 'Secrets', sub: 'which are set, and setting them', also: 'api key password', run: () => hub.openBackend({ id: 'secrets' }, dir) });
       if (!backend.own) for (const p of backend.box?.people ?? []) out.push({ kind: 'Person', label: `See the app as ${p.name}`, sub: p.email, also: 'view as test user', run: () => hub.showAs(p.name) });
