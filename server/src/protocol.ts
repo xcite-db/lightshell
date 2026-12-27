@@ -928,9 +928,10 @@ export type ClaudeEvent = ClaudeEventBody & { seq: number; ts: number };
 export interface ProjectView extends ProjectMeta {
   /**
    * `bg`: Claude tabs, the number of background tasks still running. `asks`: agent tabs, what the
-   * agent waits for the user to allow or answer, in a few words.
+   * agent waits for the user to allow or answer, in a few words. `cut`: agent tabs, when a stop of
+   * the server cut the agent's turn off, until it is taken up again or dismissed.
    */
-  tabs: (TabMeta & { busy: boolean; bg?: number; asks?: string })[];
+  tabs: (TabMeta & { busy: boolean; bg?: number; asks?: string; cut?: number })[];
 }
 
 export interface ServerInfo {
@@ -1314,6 +1315,8 @@ export type ClientMsg =
   | { type: 'complete'; proj: string; tab: string; id: number; text: string; pos: number }
   | { type: 'interrupt'; proj: string; tab: string }
   | { type: 'resize'; proj: string; tab: string; cols: number; rows: number }
+  /** Has the agents in these tabs carry on with the turns that a stop of the server cut off; with `dismiss`, only takes them off the list. */
+  | { type: 'cutResume'; tabs: { proj: string; tab: string }[]; dismiss?: boolean }
   /** Sent while the agent is working, the message is read at its next step, or when the turn ends if the agent cannot take it sooner or `wait` asks for that. */
   | { type: 'claudeSend'; proj: string; tab: string; text: string; images?: ImageData[]; wait?: boolean }
   | { type: 'claudeUnqueue'; proj: string; tab: string; id: number }

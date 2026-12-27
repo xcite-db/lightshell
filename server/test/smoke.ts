@@ -2436,6 +2436,67 @@ async function main(): Promise<void> {
     const later = at((e) => e.k === 'user' && e.text === 'later');
     check('a turn cut off by a restart is taken up again', note >= 0 && asked > note && went > asked, said);
     check('and a message that was waiting is sent after it', later > went && at((e) => e.k === 'text' && e.text.endsWith(': later')) > later, said);
+
+    // After a stop nobody asked for, what was cut off waits in a list, through restarts, for the user.
+    const cutOf = () => mine().tabs.find((t) => t.id === lt)?.cut;
+    const lasting = (test: (t: ProjectView['tabs'][number]) => boolean) => c.wait((m) => m.type === 'projects' && !!m.projects.find((p) => p.id === lp)?.tabs.some((t) => t.id === lt && test(t)));
+    const rejoin = async () => {
+      server = await startServer();
+      await c.connect(server.token);
+      // What is said in a tab goes only to those who have opened it.
+      c.send({ type: 'openTab', proj: lp, tab: lt });
+    };
+    const workAndStop = async (how: NodeJS.Signals) => {
+      const busy = lasting((t) => t.busy);
+      c.send({ type: 'claudeSend', proj: lp, tab: lt, text: 'slow again' });
+      await busy;
+      await new Promise((r) => setTimeout(r, 300));
+      c.close();
+      await new Promise<void>((done) => {
+        server.proc.removeAllListeners('exit');
+        server.proc.once('exit', () => done());
+        server.proc.kill(how);
+      });
+      await rejoin();
+    };
+    check('nothing is left in the list of what was cut off', cutOf() === undefined, cutOf());
+    await workAndStop('SIGKILL');
+    await new Promise((r) => setTimeout(r, 2000));
+    const since = cutOf();
+    check('a turn that a crash cut off is listed and not taken up by itself', since !== undefined && !mine().tabs.some((t) => t.busy), mine().tabs);
+    c.close();
+    await stopServer(server);
+    await rejoin();
+    await new Promise((r) => setTimeout(r, 2000));
+    check('it is still listed after another restart', cutOf() === since && !mine().tabs.some((t) => t.busy), [since, cutOf()]);
+    const back = c.wait<Extract<ServerMsg, { type: 'claudeEvent' }>>((m) => m.type === 'claudeEvent' && m.tab === lt && m.event.k === 'text' && m.event.text.includes('the user now asks you to carry on'));
+    c.send({ type: 'cutResume', tabs: [{ proj: lp, tab: lt }] });
+    await back;
+    check('resuming it has the agent carry on, and takes it off the list', cutOf() === undefined, cutOf());
+    await workAndStop('SIGKILL');
+    const gone = lasting((t) => t.cut === undefined);
+    const listed = cutOf() !== undefined;
+    c.send({ type: 'cutResume', tabs: [{ proj: lp, tab: lt }], dismiss: true });
+    await gone;
+    check('and it can be dismissed instead', listed && !mine().tabs.some((t) => t.busy));
+    // An agent that dies just before the server is told to stop was cut off as well.
+    const died = lasting((t) => !t.busy && t.cut === undefined);
+    c.send({ type: 'claudeSend', proj: lp, tab: lt, text: 'die' });
+    await lasting((t) => t.busy);
+    await died;
+    await new Promise((r) => setTimeout(r, 300));
+    const again = () => c.wait<Extract<ServerMsg, { type: 'claudeEvent' }>>((m) => m.type === 'claudeEvent' && m.tab === lt && m.event.k === 'text' && m.event.text.includes('was restarted while you were working'));
+    c.close();
+    await stopServer(server);
+    await rejoin();
+    await again();
+    check('an agent that died just before a stop is taken up again', true);
+    if (process.platform !== 'win32') {
+      await lasting((t) => !t.busy);
+      await workAndStop('SIGHUP');
+      await again();
+      check('closing the terminal is a stop like any other', true);
+    }
     c.send({ type: 'deleteProject', proj: lp });
     await c.wait((m) => m.type === 'projects' && !m.projects.some((p) => p.id === lp));
   }

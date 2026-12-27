@@ -243,13 +243,23 @@ export interface Viewer {
 
 const newId = () => randomBytes(5).toString('hex');
 
-/** A turn that a restart cut off is taken up again by itself when the server is back within this long. */
 /** A turn with this many tool calls is work, whether or not it has changed a file. */
 const LONG_TURN_CALLS = 12;
+/** A turn that a restart cut off is taken up again by itself when the server is back within this long. */
 const CARRY_ON_WITHIN_MS = 15 * 60_000;
 const CARRY_ON =
   '(From lightshell, not typed by the user.) The lightshell server was restarted while you were working, which cut your turn off. ' +
   'A command, background task or subagent that was running at that moment was stopped and may have to be started again. Carry on from where you were.';
+/** For one the user takes up again, which may be days after. */
+const CARRY_ON_LATER =
+  '(From lightshell, not typed by the user.) The lightshell server stopped while you were working, which cut your turn off, and the user now asks you to carry on. ' +
+  'It may have been a while: files may have changed since, so look at how things stand first. ' +
+  'A command, background task or subagent that was running at that moment was stopped and may have to be started again.';
+/**
+ * An agent whose program dies in the middle of a turn counts as working for this much longer: when
+ * the computer shuts down, the agents may be ended before the server is told to stop.
+ */
+const LINGER_MS = 10_000;
 const key = (proj: string, tab: string) => `${proj}#${tab}`;
 
 /** The name a Tasks tab starts with; a project mostly has one, which needs no number. */
@@ -295,6 +305,16 @@ export class Manager {
   private held: (() => void) | true | undefined;
   /** Agent tabs in the middle of a turn, kept in the store so that a server that stops can say which were cut off. */
   private working = new Set<string>();
+  /** Those that broke off a moment ago and are still in `working`; see LINGER_MS. */
+  private lingering = new Map<string, NodeJS.Timeout>();
+  /** Agent tabs whose turn a stop of the server cut off, and when; kept until each is taken up again or dismissed. */
+  private cut = new Map<string, number>();
+  /** Of those, the ones to take up without being asked. */
+  private cutJustNow = new Set<string>();
+  /** Tabs in the turn that takes the work up again, with what `cut` said: should it fail, they go back there. */
+  private resuming = new Map<string, number>();
+  /** Tabs whose turn the user stopped. */
+  private halted = new Set<string>();
   /** Claude tabs: slash commands each tab's session reported, and the latest list from any tab. */
   private commands = new Map<string, SlashCmd[]>();
   /** By agent, as last reported and kept across restarts: commands, models, and what is used of the plan's limits. */
@@ -327,6 +347,7 @@ export class Manager {
       if (quota) this.quota.set(id, quota);
     }
     this.recover();
+    this.findCut();
     this.renameWorkTabs();
     // After the browsers have had a moment to connect: they are told what happens as it does.
     setTimeout(() => this.carryOn(), 1500).unref();
@@ -363,17 +384,41 @@ export class Manager {
     }
   }
 
+  /** Adds the turns that the server before this one cut off to those still waiting to be taken up again. */
+  private findCut(): void {
+    const working = this.store.getMeta<string[]>('working') ?? [];
+    const stopped = this.store.getMeta<number>('stopped') ?? 0;
+    const soon = Date.now() - stopped < CARRY_ON_WITHIN_MS;
+    for (const [k, at] of Object.entries(this.store.getMeta<Record<string, number>>('cut') ?? {})) {
+      const [proj, tab] = k.split('#');
+      if (this.store.getTab(proj, tab)) this.cut.set(k, at);
+    }
+    for (const k of working) {
+      const [proj, tab] = k.split('#');
+      const t = this.store.getTab(proj, tab);
+      // Without a session there is no conversation to carry on.
+      if (t?.type !== 'claude' || !t.sessionId) continue;
+      // After a crash, the last thing that happened in the tab says when.
+      this.cut.set(k, stopped || (this.store.listEvents(proj, tab, Infinity, 1)[0]?.ts ?? Date.now()));
+      if (soon) this.cutJustNow.add(k);
+      else this.addEvent(proj, tab, { k: 'note', text: `The server stopped while ${this.kindOf(t).name} was working, which cut its turn off. Resume it from the list at the top, or send a message for it to carry on.` });
+    }
+    this.keepCut();
+    void this.store.putMeta('working', []);
+    void this.store.putMeta('stopped', 0);
+  }
+
+  private keepCut(): void {
+    void this.store.putMeta('cut', Object.fromEntries(this.cut));
+  }
+
   /**
    * What a server that stopped left for this one: messages that were waiting, which are sent now,
    * and turns it cut off, which are taken up again when it stopped on purpose and not long ago.
+   * The others wait in `cut` for the user.
    */
   private carryOn(): void {
     if (this.stopping) return;
-    const cut = this.store.getMeta<string[]>('working') ?? [];
-    const stopped = this.store.getMeta<number>('stopped') ?? 0;
-    void this.store.putMeta('working', []);
-    void this.store.putMeta('stopped', 0);
-    const soon = Date.now() - stopped < CARRY_ON_WITHIN_MS;
     for (const p of this.openProjects()) {
       for (const t of this.store.listTabs(p.id)) {
         if (t.type !== 'claude') continue;
@@ -384,12 +429,11 @@ export class Manager {
           this.announceQueue(p.id, t.id);
         }
         try {
-          if (cut.includes(k) && t.sessionId) {
+          // (Not when the user has sent something, or dismissed it, in the moment since the start.)
+          if (this.cutJustNow.has(k) && this.cut.has(k)) {
             const who = this.kindOf(t).name;
-            if (soon) {
-              this.addEvent(p.id, t.id, { k: 'note', text: `lightshell was restarted while ${who} was working. ${who} was asked to carry on.` });
-              this.deliver(p.id, t.id, this.agent(p.id, t.id), CARRY_ON, []);
-            } else this.addEvent(p.id, t.id, { k: 'note', text: `The server stopped while ${who} was working, which cut its turn off. Send a message for it to carry on.` });
+            this.addEvent(p.id, t.id, { k: 'note', text: `lightshell was restarted while ${who} was working. ${who} was asked to carry on.` });
+            this.takeUp(p.id, t.id, CARRY_ON);
           }
         } catch (err) {
           this.addEvent(p.id, t.id, { k: 'error', text: `The turn that the restart cut off could not be taken up again: ${err instanceof Error ? err.message : String(err)}` });
@@ -397,11 +441,70 @@ export class Manager {
         if (waiting.length) this.drain(p.id, t.id);
       }
     }
+    this.cutJustNow.clear();
   }
 
-  /** Notes in the store whether an agent tab is in the middle of a turn. */
-  private mark(k: string, on: boolean): void {
-    if (this.stopping || this.working.has(k) === on) return;
+  /** Has an agent carry on with the turn that was cut off. */
+  private takeUp(proj: string, tab: string, text: string): void {
+    const k = key(proj, tab);
+    const at = this.cut.get(k);
+    const a = this.agent(proj, tab);
+    if (at !== undefined) this.resuming.set(k, at);
+    this.deliver(proj, tab, a, text, []);
+  }
+
+  /** Takes up the turns that were cut off in these tabs, or forgets that they were. */
+  resumeCut(tabs: { proj: string; tab: string }[], dismiss: boolean): void {
+    if (!Array.isArray(tabs)) throw new Error('tabs must be a list');
+    if (!dismiss && this.held) throw new Error('lightshell is about to restart. Resume them when it is back.');
+    const failed: string[] = [];
+    for (const { proj, tab } of tabs) {
+      const k = key(String(proj), String(tab));
+      // Another browser, or a message sent to it, was first.
+      if (!this.cut.has(k)) continue;
+      if (dismiss) {
+        this.cut.delete(k);
+        continue;
+      }
+      try {
+        this.takeUp(proj, tab, CARRY_ON_LATER);
+      } catch (err) {
+        failed.push(`“${this.store.getTab(proj, tab)?.title ?? tab}” could not be resumed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    this.keepCut();
+    this.announce();
+    if (failed.length) throw new Error(failed.join('\n'));
+  }
+
+  /** An agent's turn ended; `broke`: not by getting to its end. */
+  private turnEnded(k: string, broke: boolean): void {
+    const at = this.resuming.get(k);
+    this.resuming.delete(k);
+    broke &&= !this.halted.has(k);
+    if (at !== undefined && broke && !this.stopping) {
+      this.cut.set(k, at);
+      this.keepCut();
+    }
+    this.mark(k, false, broke);
+  }
+
+  /** Notes in the store whether an agent tab is in the middle of a turn. With `linger`, that it no longer is is noted a little later. */
+  private mark(k: string, on: boolean, linger = false): void {
+    if (this.stopping) return;
+    if (on || !linger) {
+      clearTimeout(this.lingering.get(k));
+      this.lingering.delete(k);
+    }
+    if (on) {
+      this.halted.delete(k);
+      if (this.cut.delete(k)) this.keepCut();
+    }
+    if (this.working.has(k) === on) return;
+    if (linger && !on) {
+      if (!this.lingering.has(k)) this.lingering.set(k, setTimeout(() => this.mark(k, false), LINGER_MS).unref());
+      return;
+    }
     if (on) this.working.add(k);
     else this.working.delete(k);
     void this.store.putMeta('working', [...this.working]);
@@ -483,7 +586,8 @@ export class Manager {
             const k = key(p.id, t.id);
             const bg = t.type === 'claude' ? this.agents.get(k)?.taskList?.filter((x) => x.status === 'running' && x.background).length : 0;
             const asks = t.type === 'claude' ? this.asksOf(k) : undefined;
-            return { ...t, busy: this.isBusy(k), ...(bg ? { bg } : {}), ...(asks ? { asks } : {}) };
+            const cut = this.cut.get(k);
+            return { ...t, busy: this.isBusy(k), ...(bg ? { bg } : {}), ...(asks ? { asks } : {}), ...(cut !== undefined ? { cut } : {}) };
           }),
         };
       });
@@ -1037,6 +1141,7 @@ export class Manager {
     this.running.delete(k);
     this.tabCache.delete(k);
     if (this.queue.delete(k)) void this.store.putMeta(`queue ${k}`, []);
+    this.resuming.delete(k);
     this.mark(k, false);
     this.contexts.delete(k);
     this.commands.delete(k);
@@ -3077,6 +3182,7 @@ export class Manager {
   }
 
   async claudeInterrupt(proj: string, tab: string): Promise<void> {
+    this.halted.add(key(proj, tab));
     await this.agents.get(key(proj, tab))?.interrupt();
   }
 
@@ -3281,7 +3387,7 @@ export class Manager {
       idle: () => {
         this.agentUsed.set(k, Date.now());
         this.live.delete(k);
-        this.mark(k, false);
+        this.turnEnded(k, this.turnOk.get(k) === false);
         this.announce();
         void this.afterTurn(proj, tab);
         this.heldCheck();
@@ -3328,7 +3434,7 @@ export class Manager {
         }
         this.live.delete(k);
         this.asides.delete(k);
-        this.mark(k, false);
+        this.turnEnded(k, true);
         setTimeout(() => this.heldCheck(), 0);
         // What it was handed and never read goes to the next session.
         if (this.queue.get(k)?.some((m) => m.handed)) {

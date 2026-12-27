@@ -465,6 +465,8 @@ async function handle(ws: WebSocket, viewer: Viewer, m: ClientMsg): Promise<void
       return manager.interrupt(m.proj, m.tab);
     case 'resize':
       return manager.resize(m.proj, m.tab, Number(m.cols), Number(m.rows));
+    case 'cutResume':
+      return manager.resumeCut(m.tabs, m.dismiss === true);
     case 'claudeSend':
       return manager.claudeSend(m.proj, m.tab, String(m.text ?? ''), m.images ?? [], m.wait === true);
     case 'claudeUnqueue':
@@ -675,6 +677,8 @@ async function stop(code = 0): Promise<void> {
 }
 process.on('SIGINT', () => void stop());
 process.on('SIGTERM', () => void stop());
+// The terminal it was started from is closing, which at a shutdown may come before anything else.
+process.on('SIGHUP', () => void stop());
 // Lets a parent process (the smoke test) ask for a clean stop on any platform.
 process.on('message', (m) => {
   if (m === 'stop') void stop();
