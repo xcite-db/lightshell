@@ -1367,11 +1367,11 @@ function BackendChip({ proj, dir, publishing, onPublish }: { proj: string; dir: 
     <>
       {st.connected && (
         <button
-          className={`ghost git-chip env${st.box ? '' : ' live'}`}
-          title={st.box ? `This checkout works in the sandbox ${st.box.name}${st.box.shared ? ', which it shares with another' : ''}. Nothing done here reaches live data.\nClick to look at its data, functions and rules` : 'This checkout has no sandbox: its app uses live data.\nClick to make one'}
+          className={`ghost git-chip env${st.box || st.own ? '' : ' live'}`}
+          title={st.own ? 'This app uses the keys in its own files.\nClick to see what is deployed, and to deploy' : st.box ? `This checkout works in the sandbox ${st.box.name}${st.box.shared ? ', which it shares with another' : ''}. Nothing done here reaches live data.\nClick to see what is deployed, and to deploy` : 'This checkout has no sandbox: its app uses live data.\nClick to make one'}
           onClick={() => hub.openBackend(undefined, dir)}
         >
-          {st.box ? 'Sandbox' : 'Live data'}
+          {st.own ? 'Backend' : st.box ? 'Sandbox' : 'Live data'}
         </button>
       )}
       {st.site && (

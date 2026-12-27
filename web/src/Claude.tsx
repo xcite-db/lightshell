@@ -1,8 +1,8 @@
 import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import type { ClaudeEvent, ClaudeTask, ImageData, ProjectView, QuotaWindow } from '../../server/src/protocol.ts';
+import type { ClaudeEvent, ClaudeTask, CpArea, ImageData, ProjectView, QuotaWindow } from '../../server/src/protocol.ts';
 import { conn, useConn, type ClaudeTabState } from './conn.ts';
 import { WorkStrip } from './Work.tsx';
-import { partOf } from './backendData.ts';
+import { KIND_WORD, partOf } from './backendData.ts';
 import { hub, type DraftNote } from './hub.ts';
 import { Markdown } from './markdown.tsx';
 import { PathContext } from './paths.tsx';
@@ -252,6 +252,7 @@ function wantsTo(name: string, input: unknown): string {
 }
 const BACKEND_DID: Record<string, string> = {
   status: 'Looked at the backend',
+  diff: 'Compared an element with a server',
   data: 'Read data',
   runs: 'Read a function’s log',
   check_access: 'Checked who can do what',
@@ -260,10 +261,9 @@ const BACKEND_DID: Record<string, string> = {
   try_function: 'Tried a function',
   view_as: 'Switched who the app is shown to',
 };
-const PART_TAB = { function: 'functions', rule: 'rules', job: 'functions' } as const;
 /** The functions and rules that these calls wrote, or tried, each once. */
-function backendParts(tools: ToolEvent[]): { kind: 'function' | 'rule' | 'job'; name: string }[] {
-  const out = new Map<string, { kind: 'function' | 'rule' | 'job'; name: string }>();
+function backendParts(tools: ToolEvent[]): { kind: CpArea; name: string }[] {
+  const out = new Map<string, { kind: CpArea; name: string }>();
   for (const e of tools) {
     if (e.isError || e.perm === 'deny' || e.perm === 'expired') continue;
     const i = (e.input ?? {}) as Record<string, unknown>;
@@ -272,15 +272,14 @@ function backendParts(tools: ToolEvent[]): { kind: 'function' | 'rule' | 'job'; 
   }
   return [...out.values()];
 }
-const PART_WORD = { function: 'Function', rule: 'Rule', job: 'Job' } as const;
 function BackendParts({ tools }: { tools: ToolEvent[] }) {
   const parts = backendParts(tools);
   if (!parts.length) return null;
   return (
     <div className="bk-parts">
       {parts.map((p) => (
-        <button key={p.kind + p.name} title={p.kind === 'function' ? 'Open it in the Backend tab, to try it or see how it ran' : 'Show it in the Backend tab'} onClick={() => hub.openBackend({ part: PART_TAB[p.kind], id: p.name })}>
-          <span className="muted">{PART_WORD[p.kind]}</span> {p.name}
+        <button key={p.kind + p.name} title={p.kind === 'function' ? 'Open it in the Backend tab, to change it, try it or see how it ran' : 'Show it in the Backend tab'} onClick={() => hub.openBackend({ id: `${p.kind}/${p.name}` })}>
+          <span className="muted">{KIND_WORD[p.kind]}</span> {p.name}
         </button>
       ))}
     </div>

@@ -5,7 +5,7 @@
 
 import { execFileSync, fork, type ChildProcess } from 'node:child_process';
 import { get as httpsGet } from 'node:https';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,7 +19,8 @@ import { commitPrompt, turnsOf, withIssue } from '../src/suggest.js';
 import { Lan, normalMac, parseProcArp, parseProcRoutes, subnetOf, type Found } from '../src/lan.js';
 import { isLoopback, isNearby, parseTrusted } from '../src/net.js';
 import type { Store } from '../src/store.js';
-import { FAKE_CLI, FakeXcite } from './fake-xcitedb.js';
+import { setValue } from '../src/jsontext.js';
+import { FAKE_CLIENT, FakeXcite } from './fake-xcitedb.js';
 import { selfSigned } from '../src/selfsign.js';
 import type { ClientMsg, CommandRec, ArchivedProject, ProjectView, ServerMsg } from '../src/protocol.js';
 
@@ -1253,34 +1254,75 @@ async function main(): Promise<void> {
           writeFileSync(join(app.root, 'xcitedb', 'control-plane', 'policies', `${policy_id}.json`), JSON.stringify({ policy_id, effect: 'allow', subjects: { type }, actions, resources: { identifiers: [{ match_start }] } }));
         };
         const client = join(app.root, 'node_modules', '@xcitedbs', 'client');
-        mkdirSync(join(client, 'dist'), { recursive: true });
-        writeFileSync(join(client, 'package.json'), '{"type":"commonjs"}');
-        writeFileSync(join(client, 'dist', 'cli.js'), FAKE_CLI);
+        mkdirSync(client, { recursive: true });
+        writeFileSync(join(client, 'package.json'), '{"type":"commonjs","main":"index.js","version":"0.0.1"}');
+        writeFileSync(join(client, 'index.js'), FAKE_CLIENT);
         writeFileSync(join(app.root, '.gitignore'), `${readFileSync(join(app.root, '.gitignore'), 'utf8')}\nnode_modules\ndist\n`);
         rule('posts', 'app_user', ['read', 'list'], '/posts/');
         rule('notes', 'anonymous_app_client', ['read', 'write'], '/notes/');
         a = await backend(app.proj, { q: 'changed' });
         check('changed rules are told in plain words', a.changes?.length === 2 && a.changes.some((x) => x.name === 'posts' && x.says === 'Signed-in people can read everything in /posts/.' && !x.risky) && a.changes.some((x) => x.name === 'notes' && x.risky), a);
-        a = await backend(app.proj, { q: 'apply' });
+        const stands = async (proj = app.proj) => {
+          const v = (await backend(proj, { q: 'compare' })).view!;
+          return { v, says: (['sandbox', 'live'] as const).map((w) => v.items.filter((i) => i[w]).map((i) => `${i.name} ${i[w]!.is}`).sort().join(', ')) };
+        };
+        let s = await stands();
+        check('what is not deployed is told, for the sandbox and for live', s.says.join(' | ') === 'notes new, posts new | notes new, posts new' && !s.v.problem, s);
+        a = await backend(app.proj, { q: 'deploy', where: 'live' });
+        check('live is not deployed to unseen', !a.ok && live.policies.length === 0, a);
+        a = await backend(app.proj, { q: 'deploy', where: 'sandbox' });
         check('they go to the sandbox and not to live', a.changes?.length === 2 && box.policies.length === 2 && live.policies.length === 0, a);
         a = await backend(app.proj, { q: 'check' });
         const notes = a.check?.rows.find((r) => r.path === '/notes/');
         check('the check finds what visitors can change, by trying', !!a.check?.bad.some((b) => /not signed in can change what is in \/notes\//.test(b)) && notes?.visitor === 'read, change' && !!a.check?.rows.some((r) => r.path === '/posts/' && r.visitor === 'nothing' && r.other === 'read'), a);
         check('and leaves nothing behind', box.docs.size === 0, [...box.docs.keys()]);
         rmSync(join(app.root, 'xcitedb', 'control-plane', 'policies', 'notes.json'));
-        box.policies = box.policies.filter((p) => p.policy_id !== 'notes');
+        s = await stands();
+        check('what is gone from the files is told', s.says[0] === 'notes gone, posts same', s);
+        a = await backend(app.proj, { q: 'deploy', where: 'sandbox' });
+        check('and goes from the sandbox with the next deploy', a.changes?.[0]?.how === 'removed' && box.policies.length === 1, a);
         a = await backend(app.proj, { q: 'check' });
         check('with the rule gone nothing is unsafe', a.check?.bad.length === 0 && a.check.rows.length === 2, a);
 
         box.docs.set('/posts/1', { title: 'One' });
-        a = await backend(app.proj, { q: 'view', where: 'sandbox' });
-        check('data, people, functions and rules are shown', a.view?.folders[0]?.path === '/posts' && a.view.people.every((p) => p.test) && a.view.functions.map((f) => f.name).join() === 'hello' && a.view.rules.length === 1, a);
-        a = await backend(app.proj, { q: 'doc', where: 'sandbox', path: '/posts/1' });
-        check('a document can be read', a.text === '{\n  "title": "One"\n}', a);
+        a = await backend(app.proj, { q: 'functions', where: 'sandbox' });
+        check('functions are shown, without those of XCiteDB itself', a.functions?.map((f) => f.name).join() === 'hello', a);
         a = await backend(app.proj, { q: 'try', name: 'hello', input: '{"name":"x"}', person: 'Alice' });
         check('a function is tried as a test person, with what it logged', a.ok && /"by": "Alice"/.test(a.text ?? '') && a.runs?.[0].ok === true && a.runs[0].logs[0]?.text === 'called', a);
         a = await backend(app.proj, { q: 'try', name: 'hello', input: '' });
         check('and says why it failed', a.ok && a.runs?.[0].ok === false && a.runs[0].error === 'no name', a);
+
+        // One element: read, changed in its file, and compared with a server that somebody changed.
+        const posts = 'xcitedb/control-plane/policies/posts.json';
+        const file = (await backend(app.proj, { q: 'part', id: 'policy/posts' })).part!.files[0];
+        a = await backend(app.proj, { q: 'savePart', path: posts, text: '{', hash: file.hash });
+        check('a file that would not read is not saved', !a.ok && /would not read/.test(a.error ?? '') && readFileSync(join(app.root, posts), 'utf8') === file.text, a);
+        a = await backend(app.proj, { q: 'savePart', path: posts, text: file.text, hash: 'old' });
+        check('nor is one that was changed meanwhile', !a.ok && /changed meanwhile/.test(a.error ?? ''), a);
+        a = await backend(app.proj, { q: 'savePart', path: 'xcitedb/control-plane/../../package.json', text: '{}', hash: '' });
+        check('and nothing outside the control plane is', !a.ok && !readFileSync(join(app.root, 'package.json'), 'utf8').startsWith('{}'), a);
+        const kept = { ...box.policies[0] };
+        box.policies = [{ ...kept, actions: ['read'] }, { policy_id: 'hand', effect: 'allow', subjects: { type: 'app_user' }, actions: ['read'], resources: { identifiers: [{ match_start: '/x/' }] } }];
+        s = await stands();
+        check('what was changed or made on the server is told', s.says[0] === 'hand only, posts theirs', s);
+        a = await backend(app.proj, { q: 'diff', id: 'policy/posts', where: 'sandbox' });
+        check('with what differs', a.diff?.take === true && /\+ {4}"list"/.test(a.diff.files[0]?.diff ?? ''), a);
+        a = await backend(app.proj, { q: 'take', id: 'policy/posts', where: 'sandbox' });
+        check('and it can be taken into the files, where only that changes', a.ok && readFileSync(join(app.root, posts), 'utf8') === file.text.replace('["read","list"]', '["read"]'), readFileSync(join(app.root, posts), 'utf8'));
+        a = await backend(app.proj, { q: 'take', id: 'policy/hand', where: 'sandbox' });
+        check('as can what has no file', a.ok && existsSync(join(app.root, 'xcitedb/control-plane/policies/hand.json')), a);
+        rmSync(join(app.root, 'xcitedb/control-plane/policies/hand.json'));
+        writeFileSync(join(app.root, posts), file.text.replace('"effect"', '"efect"'));
+        s = await stands();
+        const no = s.v.items.find((i) => i.name === 'posts')?.sandbox;
+        a = await backend(app.proj, { q: 'deploy', where: 'sandbox' });
+        check('what XCiteDB would refuse is told, and why', no?.is === 'blocked' && no.fix === 'effect is missing' && !a.ok && /posts: effect is missing/.test(a.error ?? ''), { no, a });
+        writeFileSync(join(app.root, posts), file.text);
+        box.policies = [kept];
+        a = await backend(app.proj, { q: 'setSecret', where: 'sandbox', id: 'email.api.key', value: 'abc-secret-1' });
+        check('a secret goes to the server only, and is not shown', a.secrets?.find((x) => x.id === 'email.api.key')?.sandbox === true && box.secrets.has('email.api.key') && !live.secrets.size && !JSON.stringify(a).includes('abc-secret'), a);
+        const [json, yaml] = ['{\n  "a": ["x", "y"],\n  "b": 1\n}\n', '# why\na: 1 # so\nb:\n  - x\n'];
+        check('a form changes one value of a file and leaves the rest', setValue(json, ['b'], undefined) === '{\n  "a": ["x", "y"]\n}\n' && setValue(json, ['c', 'd'], 2) === json.replace('1\n', '1,\n  "c": {\n    "d": 2\n  }\n') && setValue(json, ['a'], ['z']) === json.replace('"x", "y"', '"z"') && setValue(yaml, ['a'], 2, true) === yaml.replace('1', '2') && setValue(yaml, ['c'], true, true) === `${yaml}c: true\n`, setValue(json, ['c', 'd'], 2) + setValue(yaml, ['c'], true, true));
 
         // Another checkout gets a sandbox of its own, and takes it along when it goes.
         execFileSync('git', ['add', '-A'], { cwd: app.root });
@@ -1346,6 +1388,22 @@ async function main(): Promise<void> {
         a = await backend(old.proj, { q: 'box' });
         const now = readFileSync(old.env, 'utf8');
         check('an older connection gets a sandbox, and its live key leaves the file', a.ok && !!a.state?.box && now.startsWith('MINE=1\n') && !now.includes(deploy) && /^VITE_XCITEDB_PUBLIC_KEY=pk_test_/m.test(now), { a, now });
+
+        // One that its owner connected by hand, with names of their own.
+        const hand = await newProject('hand', { 'package.json': '{"scripts":{"deploy:xcitedb":"node x.js"}}', '.env.local': `XCITEDB_BASE_URL=${xcitedb.url}\nXCITEDB_SECRET_API_KEY=${deploy}\n` }, false);
+        mkdirSync(join(hand.root, 'node_modules', '@xcitedbs'), { recursive: true });
+        cpSync(client, join(hand.root, 'node_modules', '@xcitedbs', 'client'), { recursive: true });
+        mkdirSync(join(hand.root, 'services', 'xcitedb', 'control-plane', 'policies'), { recursive: true });
+        writeFileSync(join(hand.root, 'services', 'xcitedb', 'control-plane', 'policies', 'mine.json'), JSON.stringify({ effect: 'allow', subjects: { type: 'app_user' }, actions: ['read'], resources: { identifiers: [{ match_start: '/m/' }] } }));
+        const handEnv = readFileSync(hand.env, 'utf8');
+        a = await backend(hand.proj, { q: 'box' });
+        check('a project connected by hand gets a sandbox, and its keys file stays as it is', a.ok && a.state?.own === true && !!a.state.box && readFileSync(hand.env, 'utf8') === handEnv, a);
+        s = await stands(hand.proj);
+        check('its files are found and compared, and its own deploy command', s.says[0] === 'mine same' && /mine new/.test(s.says[1]) && s.v.base === join('services', 'xcitedb') && /deploy:xcitedb/.test(s.v.script ?? ''), s);
+        a = await backend(hand.proj, { q: 'deploy', where: 'live', planHash: 'old' });
+        check('a deploy to live that is not what was looked at is refused', !a.ok && /changed since you looked/.test(a.error ?? '') && !live.policies.some((x) => x.policy_id === 'mine'), a);
+        a = await backend(hand.proj, { q: 'deploy', where: 'live', planHash: s.v.live?.planHash });
+        check('one that is goes there', a.ok && live.policies.some((x) => x.policy_id === 'mine') && !JSON.stringify(a).includes('sk_live'), a);
 
         if (process.platform !== 'win32') {
           type Ev = Extract<ServerMsg, { type: 'claudeEvent' }>;

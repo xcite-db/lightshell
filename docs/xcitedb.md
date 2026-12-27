@@ -56,24 +56,72 @@ and takes the key for live data out of it.
 
 Click **Sandbox**, or use **+ → Backend**.
 
-| Part | What it shows |
+Functions, access rules, sign-in settings, agents, plugins and the rest are
+files in your project's `xcitedb` folder: the *control plane*. The Backend tab
+shows how these files compare with what runs in the sandbox and live, and is
+where you look at them, change them and deploy them. The data itself is not
+shown here; use XCiteDB's own site for that.
+
+### What is deployed
+
+The tab opens with everything that differs, for the sandbox and for live:
+
+| It says | Which means |
 |---|---|
-| **Data** | What the app saved, as folders and documents |
-| **People** | Who signed up. **See the app as Alice** opens the Browser tab signed in as her |
-| **Functions** | Each function's runs, errors and logs. **Try it** calls one in the sandbox |
-| **Rules** | Who may do what, in plain words |
+| **not deployed yet** | It is in your files only |
+| **the files differ** | You or an agent changed the file since it was deployed |
+| **changed on the server** | Somebody changed it there, not through your files |
+| **no longer in the files** | Its file was deleted; the server still has it |
+| **only on the server** | It was made there and never had a file |
+| **XCiteDB would refuse it** | With the reason, and how to put it right |
+| **the file does nothing** | XCiteDB does not read a file of this name |
 
-**Check who can do what** tries every place that has data or a rule, as a
-visitor and as another signed-in person, and lists what is unsafe. It is a
-help, not a proof: it does not look inside your functions or at rules that
-depend on what a document holds.
+Click one to see the lines that differ. For something that was changed or made
+on the server you choose: deploy your files over it, or press **Take what live
+has** (**Bring it into the files**) to have the server's version in your files.
 
-The switch on the right shows **Live** instead, to look at only.
+- **Deploy to sandbox** brings this checkout's files to its sandbox.
+- **Deploy to live…** first lists what would change, and asks. What only the
+  server has stays there unless you tick it. If the files or live changed since
+  you looked, nothing is deployed and you are shown the new list.
 
-Functions and rules are files in `./xcitedb`. **Update from files** brings them
-into the sandbox; agents do that themselves.
+Data is never touched by deploying. If XCiteDB refuses part of a deploy, the
+tab says what did go through and what did not.
 
-The rest is where you work already:
+### Looking around, and changing things
+
+The list on the left has all of the control plane, with a box to search it.
+Common settings, such as which sites may use the backend, how people sign in
+and what a function may reach, have a form; everything has its file to edit. Saving changes
+the file, and nothing else in it. It takes effect when you deploy.
+
+**Secrets** lists the passwords and keys your functions and plugins name, and
+whether they are set. A value you type goes straight to XCiteDB, never into a
+file, and cannot be read back.
+
+A function's page also has **Try it**, which calls it in the sandbox, and its
+latest runs with errors and logs.
+
+**Who can do what** tries every place that has data or a rule, as a visitor and
+as another signed-in person, and lists what is unsafe. It is a help, not a
+proof: it does not look inside your functions or at rules that depend on what a
+document holds.
+
+### Projects set up without lightshell
+
+A project that has an `xcitedb` folder and keys of its own works too, whatever
+its variables are called. lightshell leaves its key files as they are:
+
+- The app goes on using its own keys. A sandbox made in the Backend tab is for
+  deploying to and trying functions in; the Browser tab cannot show the app as
+  Alice there.
+- To compare with live, lightshell needs a live secret key. It uses the one in
+  the project's `.env` or `.env.local`, or asks you for one and keeps it in its
+  own folder.
+- If the project has a deploy command of its own, the tab names it. Deploying
+  from the tab does not run it.
+
+### Where you work already
 
 - **Browser tabs** can show the page as a test person. When a request or a
   function fails, a pill says so, with the reason and the function's log, and
@@ -81,7 +129,7 @@ The rest is where you work already:
 - **Changes tabs** and the review of a task say in plain words which functions
   and rules changed; a review also checks who can do what.
 - **Tasks** shows the published app, and functions that fail there.
-- **Ctrl+K** finds functions, rules, people and top folders of data.
+- **Ctrl+K** finds every part of the control plane.
 - **Claude and Codex** have [tools for all this](agents.md#tools-for-the-backend).
 
 ## Publish

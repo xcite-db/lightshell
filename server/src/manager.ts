@@ -42,12 +42,13 @@ import type {
   BackendAsk,
   BackendState,
 } from './protocol.js';
-import { applyToBox, checkAccess, cliOf, docOf, folderOf, hasBundle, liveErrors, runsOf, stateOf, tryOut, viewOf } from './backend.js';
+import { checkAccess, docOf, folderOf, functionsOf, liveErrors, runsOf, stateOf, tryOut } from './backend.js';
 import type { BackendApi } from './backendtools.js';
 import { health, isSite, look, publish, publishedOf, publishRun, undo } from './publish.js';
+import { applyToBox, compare, deploy, diff as cpDiff, hasBundle, part, savePart, secrets, setSecret, take } from './controlplane.js';
 import { boxOf, dropBox } from './xcitebox.js';
 import { changesOf } from './xciterules.js';
-import { giveBox, hasKeys, xciteCode, xciteConnect, xciteResend, xciteSignIn, xciteSignOut, xciteSignUp, xciteState } from './xcitedb.js';
+import { giveBox, giveLiveKey, hasKeys, xciteCode, xciteConnect, xciteResend, xciteSignIn, xciteSignOut, xciteSignUp, xciteState } from './xcitedb.js';
 import { complete, type Completion } from './complete.js';
 import {
   addWorktree,
@@ -2500,7 +2501,7 @@ export class Manager {
   private async giveBox(proj: string, dir: string): Promise<string | undefined> {
     const { root } = this.project(proj);
     let note = await giveBox(root, dir);
-    if (hasBundle(dir) && cliOf(root, dir)) await applyToBox(root, dir).catch((err: Error) => (note = `${note ? `${note} ` : ''}Its functions and rules were not brought there: ${err.message}`));
+    if (hasBundle(dir)) await applyToBox(root, dir).catch((err: Error) => (note = `${note ? `${note} ` : ''}Its functions and rules were not brought there: ${err.message}`));
     this.broadcast({ type: 'backendChanged', proj });
     return note;
   }
@@ -2517,7 +2518,11 @@ export class Manager {
     void here().then((d) => (dir = d), () => undefined);
     return {
       state: () => stateOf(root, dir),
-      view: async () => viewOf(root, (dir = await here()), 'sandbox'),
+      compare: async () => compare(root, (dir = await here())),
+      diff: async (id, where) => {
+        const d = await cpDiff(root, await here(), id, where);
+        return [...d.files.map((f) => `${f.name} (- what ${where} has, + the files)\n${f.diff}`), d.note].filter(Boolean).join('\n\n').slice(0, 60_000);
+      },
       data: async (path) => {
         const at = await here();
         const p = `/${path.replace(/^\/+|\/+$/g, '')}`;
@@ -2555,12 +2560,37 @@ export class Manager {
           const note = await this.giveBox(proj, dir);
           return answer({ note, state: this.backendState(root, dir) });
         }
-        case 'view':
-          return answer({ view: await viewOf(root, dir, from) });
-        case 'folder':
-          return answer({ folders: await folderOf(root, dir, from, String(ask.path)) });
-        case 'doc':
-          return answer({ text: await docOf(root, dir, from, String(ask.path)) });
+        case 'compare':
+          return answer({ view: await compare(root, dir) });
+        case 'functions':
+          return answer({ functions: await functionsOf(root, dir, from) });
+        case 'part':
+          return answer({ part: await part(root, dir, String(ask.id)) });
+        case 'diff':
+          return answer({ diff: await cpDiff(root, dir, String(ask.id), from) });
+        case 'savePart':
+          savePart(dir, String(ask.path), String(ask.text), String(ask.hash));
+          this.broadcast({ type: 'backendChanged', proj });
+          return answer({});
+        case 'take': {
+          const files = await take(root, dir, String(ask.id), from);
+          this.broadcast({ type: 'backendChanged', proj });
+          return answer({ note: `Changed ${files.join(' and ')}.` });
+        }
+        case 'deploy': {
+          const got = await (from === 'live' ? deploy(root, dir, 'live', { planHash: ask.planHash ? String(ask.planHash) : undefined, prune: ask.prune === true, secrets: ask.secrets === true }) : applyToBox(root, dir));
+          this.broadcast({ type: 'backendChanged', proj });
+          return answer({ changes: got.changes, note: got.refused.length ? `XCiteDB refused some of it:\n${got.refused.join('\n')}` : undefined });
+        }
+        case 'secrets':
+          return answer({ secrets: await secrets(root, dir) });
+        case 'setSecret':
+          await setSecret(root, dir, from, String(ask.id), ask.value === null ? null : String(ask.value));
+          return answer({ secrets: await secrets(root, dir) });
+        case 'liveKey':
+          await giveLiveKey(root, String(ask.key ?? ''), String(ask.url ?? ''));
+          this.broadcast({ type: 'backendChanged', proj });
+          return answer({ state: this.backendState(root, dir) });
         case 'runs':
           return answer({ runs: await runsOf(root, dir, from, String(ask.name)) });
         case 'try': {
@@ -2569,11 +2599,6 @@ export class Manager {
         }
         case 'check':
           return answer({ check: await checkAccess(dir) });
-        case 'apply': {
-          const changes = await applyToBox(root, dir);
-          this.broadcast({ type: 'backendChanged', proj });
-          return answer({ changes });
-        }
         case 'changed': {
           const files = Array.isArray(ask.files) ? ask.files.map((f) => ({ path: String(f?.path), status: String(f?.status ?? '') })) : undefined;
           const sum = await gitSummary(dir);
@@ -2957,6 +2982,7 @@ export class Manager {
   private async browserAs(proj: string, tab: string, dir: string, name: string | null): Promise<string> {
     const k = key(proj, tab);
     const box = boxOf(dir);
+    if (name !== null && stateOf(this.project(proj).root, dir).own) throw new Error('This app uses the keys in its own files, not the sandbox, so the test people cannot sign in to it.');
     const who = name === null ? undefined : box?.people.find((p) => p.name.toLowerCase() === name.toLowerCase());
     if (name !== null && !who) throw new Error(box ? `There is no test person called ${name}.` : 'There are no test people: this checkout has no sandbox.');
     // It has to be open for another to take its place.

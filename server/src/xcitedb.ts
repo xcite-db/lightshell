@@ -9,12 +9,14 @@ import { execFile } from 'node:child_process';
 import { appendFileSync, chmodSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import type { XciteMade, XciteOrg, XciteState } from './protocol.js';
-import { boxOf, keepLive, liveOf, makeBox, shareBox, type Box } from './xcitebox.js';
+import { ask, boxOf, keepLive, liveOf, makeBox, shareBox, type Box, type Live } from './xcitebox.js';
 
 export const XCITEDB_URL = (process.env.LIGHTSHELL_XCITEDB_URL?.trim() || 'https://xcitedb.net').replace(/\/+$/, '');
 const AUTH = '/api/v1/platform/auth';
 export const PACKAGE = '@xcitedbs/client';
 const ENV_FILE = '.env.local';
+/** Where projects keep their keys, the one that counts first. */
+const ENV_FILES = [ENV_FILE, '.env'];
 /** How often a sign-up is tried again when the server asks for another proof of work. */
 const SIGN_UP_TRIES = 4;
 
@@ -227,7 +229,7 @@ function append(file: string, add: string, mode?: number): void {
 }
 
 /** Whether the folder has XCiteDB keys. They are shown only once, so they are never written over. */
-export const hasKeys = (root: string): boolean => /^\s*(export\s+)?(VITE_)?XCITEDB_\w+\s*=/m.test(read(join(root, ENV_FILE)));
+export const hasKeys = (root: string): boolean => ENV_FILES.some((f) => /^\s*(export\s+)?([A-Z][A-Z0-9_]*_)?XCITEDB_\w+\s*=/m.test(read(join(root, f))));
 
 /** Runs a program in the folder; `code` is undefined when it could not be run at all. */
 export function run(cwd: string, program: string, args: string[], timeout = 20_000): Promise<{ code?: number; said: string }> {
@@ -306,7 +308,7 @@ const BOX_LINE = (box: Box) => `# The sandbox ${box.name}, a separate copy of th
 // ---------- the keys of a checkout ----------
 
 /** The settings of an env file. */
-function envOf(file: string): Map<string, string> {
+export function envOf(file: string): Map<string, string> {
   const out = new Map<string, string>();
   for (const l of read(file).split(/\r?\n/)) {
     const m = /^\s*(?:export\s+)?([A-Za-z_]\w*)\s*=\s*(.*?)\s*$/.exec(l);
@@ -318,6 +320,42 @@ function envOf(file: string): Map<string, string> {
 /** The XCiteDB project a folder belongs to, as its keys file says. */
 export function xciteProject(dir: string): string | undefined {
   return envOf(join(dir, ENV_FILE)).get('XCITEDB_PROJECT_ID') || undefined;
+}
+
+const xciteVars = (dir: string) => [...new Map(ENV_FILES.toReversed().flatMap((f) => [...envOf(join(dir, f))]))].filter(([k]) => /XCITEDB/i.test(k));
+/** The XCiteDB server that a project's own files name. */
+export function serverInFiles(dir: string): string {
+  const url = xciteVars(dir).find(([k, v]) => /URL$/i.test(k) && /^https?:\/\/[^/]+/.test(v))?.[1] ?? XCITEDB_URL;
+  return url.replace(/\/+$/, '').replace(/\/api\/v1$/, '');
+}
+
+/**
+ * How a project that was connected by hand reaches live data. Everybody names these variables in
+ * their own way, so a key is known by how it begins. It is read where it is, each time it is needed.
+ */
+function liveInFiles(dir: string): Live | undefined {
+  const about = xciteVars(dir);
+  const deploy = about.find(([, v]) => /^sk_live_/.test(v))?.[1];
+  if (!deploy) return undefined;
+  return { url: serverInFiles(dir), deploy, browser: about.find(([, v]) => /^pk_live_/.test(v))?.[1], own: true };
+}
+/** What a project without an id in its files is kept under. */
+const handle = (root: string): string => xciteProject(root) ?? `folder:${resolve(root)}`;
+/** What reaches live data for this project: the key kept here, or the one in the project's own files. */
+export function liveFor(root: string, dir: string): Live | undefined {
+  const had = liveOf(xciteProject(dir) ?? xciteProject(root)) ?? liveOf(handle(root));
+  if (had && !had.own) return had;
+  // Its owner may have put another key there since.
+  return liveInFiles(root) ?? liveInFiles(dir) ?? had;
+}
+/** Keeps a live key that the user gives for a project which has none in its files. */
+export async function giveLiveKey(root: string, key: string, url: string): Promise<void> {
+  key = key.trim();
+  url = (url.trim() || XCITEDB_URL).replace(/\/+$/, '');
+  if (!/^sk_live_[\w.-]+$/.test(key)) throw new Error('That is not a live secret key. Those begin with sk_live_.');
+  if (!/^https?:\/\/[^/]+$/.test(url)) throw new Error('That is not the address of an XCiteDB server.');
+  await ask({ url, key }, 'GET', '/admin/migrate/status');
+  keepLive(handle(root), { url, deploy: key, own: true });
 }
 
 /** The name of a variable that holds the public key. Every framework wants another beginning. */
@@ -359,7 +397,7 @@ function withBox(had: string, box: Box): string {
 }
 
 /** Keeps a new file of a worktree out of git without changing any file of the project. */
-async function excludeQuietly(dir: string): Promise<boolean> {
+export async function excludeQuietly(dir: string): Promise<boolean> {
   const ignored = async () => (await run(dir, 'git', ['check-ignore', '-q', ENV_FILE])).code === 0;
   if (await ignored()) return true;
   const where = (await run(dir, 'git', ['rev-parse', '--git-path', 'info/exclude'])).said.trim();
@@ -386,7 +424,11 @@ export async function giveBox(root: string, dir: string): Promise<string | undef
     const home = join(root, ENV_FILE);
     const file = join(dir, ENV_FILE);
     const env = envOf(home);
-    const project = env.get('XCITEDB_PROJECT_ID');
+    const mine = liveFor(root, dir);
+    // The project's owner set it up by hand: their files are left as they are.
+    const hand = !env.has('XCITEDB_DEPLOY_KEY') && !!mine?.own;
+    if (hand) keepLive(handle(root), mine);
+    const project = hand ? handle(root) : env.get('XCITEDB_PROJECT_ID');
     if (!project) throw new Error(`${ENV_FILE} does not say which XCiteDB project this is (XCITEDB_PROJECT_ID).`);
     if (!liveOf(project)) {
       const deploy = env.get('XCITEDB_DEPLOY_KEY');
@@ -405,6 +447,7 @@ export async function giveBox(root: string, dir: string): Promise<string | undef
         note = "XCiteDB has no room for another sandbox in this project, so this checkout uses the main one's: what is tried here is seen there too.";
       }
     }
+    if (hand) return [note, `Your app still uses the keys in its own files. The sandbox ${box.name} is for deploying to and trying functions in.`].filter(Boolean).join(' ');
     if (dir !== root && !(await excludeQuietly(dir))) throw new Error(`git would take ${ENV_FILE} in, so no keys were written to it.`);
     writeFileSync(file, withBox(read(existsSync(file) ? file : home), box), { mode: 0o600 });
     chmodSync(file, 0o600);
@@ -452,9 +495,10 @@ adding another database or a backend service, unless the user asks otherwise.
   \`./xcitedb\`, not in the web console. Bring them into the sandbox with the
   \`backend\` tools if you have them, or \`npx xcitedb bundle ensure\` (with \`XCITEDB_URL\` and
   \`XCITEDB_API_KEY\` in the environment).
-- **The \`backend\` tools**, when you have them, show what is in the sandbox: its
-  data, what functions logged, why a call was refused, and who can do what.
-  Check who can do what after changing a policy.
+- **The \`backend\` tools**, when you have them, show what is deployed and what
+  differs from the files (\`status\`, \`diff\`), the sandbox's data, what functions
+  logged, why a call was refused, and who can do what. Look at \`status\` before
+  and after bringing files in, and check who can do what after changing a policy.
 ${MARK_END}
 `;
 }

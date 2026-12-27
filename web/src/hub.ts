@@ -54,9 +54,10 @@ export interface WorkWant {
 
 /** What a Backend tab is asked to show. */
 export interface BackendWant {
-  part: 'data' | 'people' | 'functions' | 'rules';
-  /** A document's path, or the name of a function or rule. */
+  /** An element, such as function/hello; `secrets` or `check`; unset for how the deploys stand. */
   id?: string;
+  /** Of a function, how it ran. */
+  view?: 'runs';
   where?: 'sandbox' | 'live';
 }
 

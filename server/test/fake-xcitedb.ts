@@ -24,6 +24,49 @@ class Place {
   origins: string[] = [];
   strict: Json = { app_user_default_effect: 'allow', default_effect: 'allow', developer_bypass: true };
   spaces: Json = { enabled: false };
+  settings = new Map<string, unknown>();
+  secrets = new Set<string>();
+  /** What was deployed last, by its target, as it was then. */
+  deployed = new Map<string, string>();
+
+  has(): Map<string, unknown> {
+    return new Map([...this.policies.map((p): [string, unknown] => [`policy/${p.policy_id}`, p]), ...[...this.settings].map(([k, v]): [string, unknown] => [`settings.${k}/@`, v])]);
+  }
+  put(target: string, v: unknown): void {
+    const [area, name] = target.split('/');
+    if (area !== 'policy') return void (v === undefined ? this.settings.delete(area.slice(9)) : this.settings.set(area.slice(9), v));
+    this.policies = [...this.policies.filter((p) => p.policy_id !== name), ...(v ? [{ policy_id: name, ...(v as Json) }] : [])];
+  }
+  /** Compares what is sent with what is there, as the real one does: rules and settings only. */
+  plan(cp: Json, prune: boolean): Json {
+    const want = new Map([...Object.entries((cp.policies ?? {}) as Json).map(([k, v]): [string, unknown] => [`policy/${k}`, { policy_id: k, ...(v as Json) }]), ...Object.entries((cp.settings ?? {}) as Json).map(([k, v]): [string, unknown] => [`settings.${k}/@`, v])]);
+    const have = this.has();
+    const out = { applied: [] as Json[], converged: [] as Json[], foreign: [] as Json[], surfaced_red: [] as Json[] };
+    for (const target of new Set([...want.keys(), ...have.keys()])) {
+      const [domain, id] = target.split('/');
+      const item = { domain, id: id === '@' ? '' : id, target, provenance: 'engine', verdict: 'GREEN' };
+      const [now, next, last] = [JSON.stringify(have.get(target)), JSON.stringify(want.get(target)), this.deployed.get(target)];
+      if (next && domain === 'policy' && !(want.get(target) as Json).effect) out.surfaced_red.push({ ...item, op: 'update', kind: 'upsert', verdict: 'RED', code: 'policy_invalid', remediation: 'effect is missing' });
+      else if (next && now === next) out.converged.push({ ...item, op: 'noop', kind: 'noop' });
+      else if (next) out.applied.push({ ...item, op: !now ? 'install' : last === next ? 'drift_revert' : 'update', kind: !now || last !== next ? 'upsert' : 'drift_revert' });
+      else if (!last) out.foreign.push(item);
+      else if (prune) out.applied.push({ ...item, op: 'prune', kind: 'prune' });
+      else out.surfaced_red.push({ ...item, op: 'prune', kind: 'prune', verdict: 'RED' });
+    }
+    const invalid = out.surfaced_red.some((x) => x.op !== 'prune');
+    return { status: invalid ? 'invalid' : 'planned', ...out, plan_hash: `h${JSON.stringify([[...have], [...want]])}` };
+  }
+  apply(cp: Json, prune: boolean): Json {
+    const plan = this.plan(cp, prune);
+    if (plan.status === 'invalid') return { ...plan, applied: [], error: 'manifest_invalid' };
+    for (const x of plan.applied as Json[]) {
+      const [area, name] = String(x.target).split('/');
+      this.put(String(x.target), x.op === 'prune' ? undefined : ((area === 'policy' ? cp.policies : cp.settings) as Json)[area === 'policy' ? name : area.slice(9)]);
+    }
+    this.deployed = new Map([...this.has()].filter(([k]) => !(plan.foreign as Json[]).some((f) => f.target === k)).map(([k, v]) => [k, JSON.stringify(v)]));
+    for (const x of plan.surfaced_red as Json[]) this.deployed.delete(String(x.target));
+    return plan;
+  }
 }
 type Holder = { place: Place; secret: boolean; project: string };
 
@@ -187,7 +230,25 @@ export class FakeXcite {
       if (method === 'DELETE') return [200, { deleted: this.boxes.delete(box[1]) }];
       return [201, { api_key: this.key(to, b.key_type === 'secret', 'test', who.project) }];
     }
+    const named = /^\/app\/secrets\/([\w.-]+)$/.exec(path);
+    if (named) return method === 'PUT' ? (place.secrets.add(named[1]), [200, {}]) : (place.secrets.delete(named[1]), [200, {}]);
     switch (at) {
+      case 'GET /app/secrets':
+        return [200, { secrets: ['email.api.key', ...place.secrets].filter((n, i, l) => l.indexOf(n) === i).map((n) => ({ name: n, label: n, set: place.secrets.has(n), used_by: 'mail' })) }];
+      case 'POST /admin/migrate/plan':
+      case 'POST /admin/migrate': {
+        const cp = b.control_plane as Json;
+        const prune = (b.auto_apply as Json | undefined)?.prune === true;
+        const plan = place.plan(cp, prune);
+        if (path.endsWith('/plan')) return [plan.status === 'invalid' ? 422 : 200, plan];
+        if (b.plan_hash && b.plan_hash !== plan.plan_hash) return [409, { status: 'error', error: 'plan_hash_mismatch' }];
+        const done = place.apply(cp, prune);
+        return [done.error ? 422 : 200, done];
+      }
+      case 'GET /admin/migrate/status':
+        return [200, { elements: Object.fromEntries([...place.deployed.keys()].map((k) => [k, { domain: k.split('/')[0], last_applied: 1_700_000_000 }])) }];
+      case 'GET /admin/migrate/export':
+        return [200, { files: Object.fromEntries([...place.has()].map(([k, v]) => [k.startsWith('policy/') ? `control-plane/policies/${k.slice(7)}.json` : `control-plane/settings/${k.slice(9, -2)}.json`, v])) }];
       case 'GET /security/config':
         return [200, place.strict];
       case 'PUT /security/config':
@@ -246,25 +307,20 @@ export class FakeXcite {
   }
 }
 
-/** Stands in for the `xcitedb` program that comes with the client: it brings the rules of ./xcitedb where the key leads. */
-export const FAKE_CLI = `
-const { readdirSync, readFileSync } = require('fs');
-const [, , , does, ...rest] = process.argv;
-const ask = async (method, path, body) => {
-  const r = await fetch(process.env.XCITEDB_URL + '/api/v1' + path, { method, headers: { 'X-API-Key': process.env.XCITEDB_API_KEY }, body: body && JSON.stringify(body) });
-  if (!r.ok) throw new Error('refused ' + r.status);
-  return r.json();
+/** Stands in for the client in a project, as far as reading the rules and settings of ./xcitedb goes. */
+export const FAKE_CLIENT = `
+const { existsSync, readdirSync, readFileSync } = require('fs');
+exports.readBundle = async (root) => {
+  const all = (area) => {
+    const dir = root + '/control-plane/' + area + '/';
+    return existsSync(dir) ? Object.fromEntries(readdirSync(dir).filter((f) => f.endsWith('.json')).map((f) => [f.slice(0, -5), JSON.parse(readFileSync(dir + f, 'utf8'))])) : {};
+  };
+  const shared = root + '/control-plane/shared-secrets.json';
+  return {
+    body: { control_plane: { policies: all('policies'), settings: all('settings') } },
+    sharedSecrets: existsSync(shared) ? JSON.parse(readFileSync(shared, 'utf8')).map((s) => ({ name: s.name, envVar: s.from.slice(11) })) : [],
+  };
 };
-(async () => {
-  const dir = 'xcitedb/control-plane/policies/';
-  const files = readdirSync(dir).map((f) => JSON.parse(readFileSync(dir + f, 'utf8')));
-  const have = (await ask('GET', '/security/policies')).policies.map((p) => JSON.stringify(p));
-  const applied = files.map((p) => ({ domain: 'policy', id: p.policy_id, op: have.includes(JSON.stringify(p)) ? 'noop' : 'install' }));
-  const plan_hash = 'h' + JSON.stringify([have, files]).length;
-  if (does === 'apply' && rest[rest.indexOf('--plan-hash') + 1] !== plan_hash) throw new Error('the plan changed');
-  if (does !== 'plan') for (const p of files) await ask('POST', '/security/policies', p);
-  console.log(JSON.stringify({ applied, plan_hash, surfaced_red: [] }));
-})().catch((e) => { console.log(JSON.stringify({ error: { message: e.message } })); process.exit(1); });
 `;
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

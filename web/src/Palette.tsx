@@ -1,8 +1,8 @@
 // The quick switcher (Ctrl+K): type a few letters to get to a tab, a file, a branch or an issue.
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { BackendView, GhIssue, GitBranch, ProjectView, TabType } from '../../server/src/protocol.ts';
-import { askBackend, useBackend } from './backendData.ts';
+import type { CpView, GhIssue, GitBranch, ProjectView, TabType } from '../../server/src/protocol.ts';
+import { askBackend, KIND_WORD, useBackend } from './backendData.ts';
 import { conn, useConn } from './conn.ts';
 import { hub, mayDisturb } from './hub.ts';
 import { tabGlyph } from './NewTab.tsx';
@@ -59,16 +59,15 @@ export function Palette({
   const list = useRef<HTMLUListElement>(null);
   const proj = project?.id;
   const backend = useBackend(proj, project?.root);
-  const [view, setView] = useState<BackendView | null>(null);
-  const box = backend?.box?.name;
+  const [view, setView] = useState<CpView | null>(null);
   useEffect(() => {
-    if (!proj || !box) return;
+    if (!proj || !backend?.connected) return;
     let gone = false;
-    void askBackend(proj, undefined, { q: 'view', where: 'sandbox' }).then((r) => !gone && r.view && setView(r.view));
+    void askBackend(proj, undefined, { q: 'compare' }).then((r) => !gone && r.view && setView(r.view));
     return () => {
       gone = true;
     };
-  }, [proj, box]);
+  }, [proj, backend?.connected]);
 
   useEffect(() => {
     if (!proj) return;
@@ -116,10 +115,10 @@ export function Palette({
     }
     if (proj && backend?.connected) {
       const dir = project?.root;
-      for (const f of view?.functions ?? []) out.push({ kind: 'Function', label: f.name, sub: f.about, also: 'backend', run: () => hub.openBackend({ part: 'functions', id: f.name }, dir) });
-      for (const p of view?.people ?? []) if (p.test) out.push({ kind: 'Person', label: `See the app as ${p.name}`, sub: p.email, also: 'view as test user', run: () => hub.showAs(p.name) });
-      for (const f of view?.folders ?? []) out.push({ kind: 'Data', label: f.path, also: 'backend document', run: () => hub.openBackend({ part: 'data', id: f.doc ? f.path : undefined }, dir) });
-      for (const r of view?.rules ?? []) if (!r.builtIn) out.push({ kind: 'Rule', label: r.id, sub: r.says, also: `access ${r.says}`, run: () => hub.openBackend({ part: 'rules', id: r.id }, dir) });
+      out.push({ kind: 'Backend', label: 'What is deployed', sub: 'the files, the sandbox and live', also: 'backend deploy status control plane', run: () => hub.openBackend({}, dir) });
+      for (const i of view?.items ?? []) if (i.file || i.live || i.sandbox || i.area === 'setting') out.push({ kind: KIND_WORD[i.area], label: i.name, sub: i.says, also: `backend ${i.says ?? ''}`, run: () => hub.openBackend({ id: i.id }, dir) });
+      if (view) out.push({ kind: 'Backend', label: 'Secrets', sub: 'which are set, and setting them', also: 'api key password', run: () => hub.openBackend({ id: 'secrets' }, dir) });
+      if (!backend.own) for (const p of backend.box?.people ?? []) out.push({ kind: 'Person', label: `See the app as ${p.name}`, sub: p.email, also: 'view as test user', run: () => hub.showAs(p.name) });
     }
     if (proj) out.push({ kind: 'Project', label: 'Publish…', sub: backend?.published?.url ?? 'put this app on the web', also: 'deploy vercel live', run: () => hub.publish() });
     if (proj && !backend?.connected) out.push({ kind: 'Project', label: 'Connect to XCiteDB…', sub: project?.name, also: 'database backend', run: () => onXcite(proj) });

@@ -28,6 +28,7 @@ import { Auth, readNewPassword } from './auth.js';
 import { BrowserHost } from './browser.js';
 import { listDir, receiveUpload, serveFile } from './files.js';
 import { openPublished } from './publish.js';
+import { openSources } from './controlplane.js';
 import { openKeys } from './xcitebox.js';
 import { Manager, type Viewer } from './manager.js';
 import { askYesNo, identify, Lan, type Found } from './lan.js';
@@ -168,6 +169,7 @@ try {
   process.exit(2);
 }
 openKeys(dataDir);
+openSources(dataDir);
 openPublished(dataDir);
 const manager = new Manager(store, shell, broadcast, new BrowserHost(join(dataDir, 'browser-profile')));
 const updater = new Updater(dataDir, VERSION, broadcast, (code) => void stop(code));

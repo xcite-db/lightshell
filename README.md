@@ -77,7 +77,7 @@ last week.
 | **Files** | Look through folders, preview pictures and documents, and edit text |
 | **Browser** | See the web page or app you are building; your agent can click through it too |
 | **Issues** | Work with a project's issues, pull requests and automatic checks on GitHub |
-| **Backend** | See and try the data, sign-ins and functions of an app on [XCiteDB](docs/xcitedb.md), if you use it |
+| **Backend** | See what is deployed, change functions, rules and settings, and deploy them, for an app on [XCiteDB](docs/xcitedb.md), if you use it |
 | **Display** | Use programs with windows from another computer (Linux only) |
 
 When your site is ready, **Publish** puts it on the web through your own Vercel

@@ -17,7 +17,9 @@ const BUTTONS = ['left', 'middle', 'right'] as const;
 
 /** Whose eyes the page is seen with: the ordinary browser, or one that belongs to a test person. */
 function ViewAs({ proj, tab, dir, person }: { proj: string; tab: string; dir: string; person?: string }) {
-  const people = useBackend(proj, dir)?.box?.people;
+  const st = useBackend(proj, dir);
+  // They exist in the sandbox, so they are of no use to an app that does not work against it.
+  const people = st?.own ? undefined : st?.box?.people;
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<string | null>(null);
@@ -110,7 +112,7 @@ function Problems({ proj, tab, dir, count, url }: { proj: string; tab: string; d
                   {busy ? '…' : 'Fix this'}
                 </button>
                 {p.fn && (
-                  <button type="button" className="ghost small" onClick={() => hub.openBackend({ part: 'functions', id: p.fn }, dir)}>
+                  <button type="button" className="ghost small" onClick={() => hub.openBackend({ id: `function/${p.fn}`, view: 'runs' }, dir)}>
                     Open in Backend
                   </button>
                 )}

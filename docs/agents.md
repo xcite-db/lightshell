@@ -105,11 +105,12 @@ What is different:
 ## Tools for the backend
 
 In a project on [XCiteDB](xcitedb.md), Claude and Codex can look at the
-backend of the checkout they work in: its data, functions, rules and logs, and
-who can do what. They can bring the functions and rules of the project's files
-into the sandbox, call a function as a test person, and show the Browser tab as
-one. All of it is in the sandbox. Of the live app they are told only which
-functions failed in the last day. Publishing is yours alone.
+backend of the checkout they work in: what is deployed and what differs from the
+files, data, functions, rules and logs, and who can do what. They can deploy the
+project's files to the sandbox, call a function as a test person, and show the
+Browser tab as one. They change only the sandbox. Of live they can see how it
+differs from the files, and which functions failed in the last day. Deploying to
+live and publishing are yours alone.
 
 ## Other agents
 

@@ -36,6 +36,8 @@ export interface Live {
   url: string;
   deploy: string;
   browser?: string;
+  /** The project was connected by hand, and its files are its owner's to change. */
+  own?: boolean;
 }
 interface Kept {
   /** By XCiteDB project id. */
@@ -117,7 +119,7 @@ export async function ask<T = Json>(at: { url: string; key: string; headers?: Re
   }
   if (!res.ok) {
     const o = (data && typeof data === 'object' ? data : {}) as Json;
-    throw new Refused((str(o.detail) || str(o.message) || `XCiteDB answered with an error (${res.status}).`).slice(0, 600), res.status, str(o.reason) || str(o.error), str(o.fix).slice(0, 1000));
+    throw new Refused((str(o.detail) || str(o.message) || (str(o.error) && `${str(o.error)} (${res.status})`) || `XCiteDB answered with an error (${res.status}).`).slice(0, 600), res.status, str(o.reason) || str(o.error), str(o.fix).slice(0, 1000));
   }
   return data as T;
 }

@@ -3,23 +3,24 @@
 
 import { tool } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
-import type { BackendChange, BackendCheck, BackendRun, BackendState, BackendView } from './protocol.js';
+import type { BackendChange, BackendCheck, BackendRun, BackendState, BackendWhere, CpView } from './protocol.js';
 import { failed, text, type ToolSet } from './toolset.js';
 
 export const BACKEND_SERVER = 'backend';
 const name = (t: string) => `mcp__${BACKEND_SERVER}__${t}`;
 /** These look, or change only the sandbox by what is in the project's files already. */
-export const BACKEND_FREE = new Set(['status', 'data', 'runs', 'check_access', 'live_errors', 'apply'].map(name));
+export const BACKEND_FREE = new Set(['status', 'diff', 'data', 'runs', 'check_access', 'live_errors', 'apply'].map(name));
 
 /** What the tools do their work with; bound to one agent tab. */
 export interface BackendApi {
   state(): BackendState;
-  view(): Promise<BackendView>;
+  compare(): Promise<CpView>;
+  diff(id: string, where: BackendWhere): Promise<string>;
   data(path: string): Promise<string>;
   runs(fn: string): Promise<BackendRun[]>;
   tryOut(fn: string, input: string, person?: string): Promise<{ text: string; run: BackendRun }>;
   check(): Promise<BackendCheck>;
-  apply(): Promise<BackendChange[]>;
+  apply(): Promise<{ changes: BackendChange[]; refused: string[] }>;
   viewAs(person: string | null): Promise<string>;
   liveErrors(): Promise<{ fn: string; text: string; at: number }[]>;
 }
@@ -37,6 +38,28 @@ export const checkText = (c: BackendCheck): string =>
   ].join('\n');
 const changeText = (c: BackendChange) => `- ${c.kind} ${c.name}: ${c.how}${c.says ? ` (${c.says})` : ''}${c.risky ? ' — RISKY: open to people who are not signed in' : ''}`;
 
+const STANDS: Record<string, string> = { new: 'not deployed yet', changed: 'the files differ', theirs: 'was CHANGED ON THE SERVER since it was deployed', gone: 'deployed, but no longer in the files', only: 'on the server only, not in the files', blocked: 'XCiteDB would REFUSE it', unused: 'its file does nothing' };
+export function statusText(s: BackendState, v: CpView): string {
+  const out: string[] = [];
+  if (!s.connected) return 'This project is not connected to XCiteDB.';
+  out.push(s.box ? `Sandbox: ${s.box.name}${s.box.shared ? ' (shared with another checkout)' : ''}. Test people: ${s.box.people.map((p) => `${p.name} <${p.email}>`).join(', ')}` : 'This checkout has no sandbox yet. The user can make one in the Backend tab.');
+  if (s.own) out.push('The app itself uses the keys in the project’s own files, not the sandbox.');
+  if (!v.base) out.push('There is no ./xcitedb folder yet.');
+  if (v.problem) out.push(`Not compared: ${v.problem}`);
+  for (const [where, name] of [['sandbox', 'The sandbox'], ['live', 'Live']] as const) {
+    if (!v[where]) continue;
+    if (v[where].error) out.push(`${name} could not be compared: ${v[where].error}`);
+    else if (!v.problem) {
+      const off = v.items.filter((i) => i[where] && i[where].is !== 'same');
+      out.push(off.length ? `${name}, against the files:` : `${name} has what the files say.`);
+      for (const i of off) out.push(`- ${i.id}: ${STANDS[i[where]!.is]}.${[i[where]!.why, i[where]!.fix].filter(Boolean).map((t) => ` ${t}`).join('')}`);
+    }
+  }
+  const files = v.items.filter((i) => i.file);
+  out.push(`In the files:${files.length ? '' : ' nothing'}`, ...files.map((i) => `- ${i.id}${i.says ? `: ${i.says}` : ''}${i.risky ? ' RISKY: open to people who are not signed in' : ''}`));
+  return out.join('\n');
+}
+
 const READS = { annotations: { readOnlyHint: true } };
 
 export function backendTools(b: BackendApi): ToolSet {
@@ -45,33 +68,22 @@ export function backendTools(b: BackendApi): ToolSet {
     name: BACKEND_SERVER,
     version: '1.0.0',
     instructions: [
-      "These tools show and try the project's backend on XCiteDB: data, people, functions and access rules, in the sandbox that belongs to this checkout. Nothing here reaches live data; the user publishes with a button of their own.",
-      'Functions and rules are files under ./xcitedb. After changing them call apply, then try_function or check_access to see that they do what was meant.',
+      "These tools show and try the project's backend on XCiteDB, in the sandbox that belongs to this checkout. status also compares with live. Nothing here changes live: the user deploys there with a button of their own.",
+      'Functions, access rules and settings are files under ./xcitedb. After changing them call apply, then try_function or check_access to see that they do what was meant.',
       'When a call was refused or a function failed, look at runs first: it has the error and what the function logged.',
       'The sandbox has made-up people to try things as. The Browser tab can be shown as one of them with view_as.',
     ].join(' '),
     tools: [
-      tool('status', 'Show the backend of this checkout: its sandbox, test people, functions, access rules in plain words, and the top folders of its data.', {}, () =>
-        go(async () => {
-          const s = b.state();
-          if (!s.box) return 'This checkout has no sandbox yet. The user can make one in the Backend tab.';
-          const v = await b.view();
-          return [
-            `Sandbox: ${s.box.name}${s.box.shared ? ' (shared with another checkout)' : ''}`,
-            `Test people: ${s.box.people.map((p) => `${p.name} <${p.email}>`).join(', ')}`,
-            `Data: ${v.folders.map((f) => f.path).join(', ') || 'none yet'}`,
-            `Functions:${v.functions.length ? '' : ' none'}`,
-            ...v.functions.map((f) => `- ${f.name}${f.about ? `: ${f.about}` : ''} (${f.runs} recent runs, ${f.failed} failed)`),
-            `Rules of the project:${v.rules.some((r) => !r.builtIn) ? '' : ' none'}`,
-            ...v.rules.filter((r) => !r.builtIn).map((r) => `- ${r.id}: ${r.says}${r.risky ? ' RISKY' : ''}`),
-            `Built in: ${v.rules.filter((r) => r.builtIn).length} rules that keep people's own space private.`,
-          ].join('\n');
-        }), READS),
+      tool('status', "Show how the backend's functions, access rules and settings in ./xcitedb stand against this checkout's sandbox and against live: what is not deployed yet, what was changed on a server, and what XCiteDB would refuse and why.", {}, () => go(async () => statusText(b.state(), await b.compare())), READS),
+      tool('diff', 'Show what differs between the files of one element and what a server has.', { id: z.string().describe('As status lists it, such as function/createInvoice or policy/editors.'), where: z.enum(['sandbox', 'live']) }, ({ id, where }) => go(() => b.diff(id, where)), READS),
       tool('data', 'Read data in the sandbox: the document at a path, or what is in a folder.', { path: z.string().describe('Such as /posts or /posts/1. / lists the top folders.') }, ({ path }) => go(() => b.data(path)), READS),
       tool('runs', 'Show the latest runs of a function in the sandbox: who called it, the error if it failed, and what it logged.', { function: z.string() }, (a) => go(async () => (await b.runs(a.function)).slice(0, 10).map(runText).join('\n') || 'It has not run yet.'), READS),
       tool('check_access', 'Find out who can read, change and delete what in the sandbox, by trying it as somebody who is not signed in and as another signed-in person. Do this after changing a rule.', {}, () => go(async () => checkText(await b.check())), READS),
       tool('live_errors', 'Show which functions failed on the published app in the last day.', {}, () => go(async () => (await b.liveErrors()).map((e) => `${when(e.at)} ${e.fn}: ${e.text}`).join('\n') || 'None failed.'), READS),
-      tool('apply', "Bring the functions, rules, triggers and settings of the checkout's ./xcitedb folder into its sandbox.", {}, () => go(async () => (await b.apply()).map(changeText).join('\n') || 'The sandbox has everything already.')),
+      tool('apply', "Deploy the checkout's ./xcitedb folder to its sandbox: functions, rules, triggers, settings and the rest. What is no longer in the files is removed there.", {}, () => go(async () => {
+        const got = await b.apply();
+        return [got.changes.map(changeText).join('\n') || (got.refused.length ? '' : 'The sandbox has everything already.'), got.refused.length ? `XCiteDB REFUSED:\n${got.refused.map((r) => `- ${r}`).join('\n')}` : ''].filter(Boolean).join('\n');
+      })),
       tool(
         'try_function',
         'Call a function in the sandbox as the app would, with the access rules on.',

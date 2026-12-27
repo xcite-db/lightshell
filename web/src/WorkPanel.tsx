@@ -177,7 +177,7 @@ function BackendReview({ proj, root, files }: { proj: string; root: string; file
       if (off || !r.changes?.length) return;
       setChanges(r.changes);
       // The rules that are checked are those in the files.
-      void askBackend(proj, root, { q: 'apply' })
+      void askBackend(proj, root, { q: 'deploy', where: 'sandbox' })
         .then((a) => (a.ok ? askBackend(proj, root, { q: 'check' }) : a))
         .then((x) => {
           if (off) return;
