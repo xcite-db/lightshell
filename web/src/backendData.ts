@@ -1,7 +1,7 @@
 // What the app knows of each checkout's backend on XCiteDB, shared by all that show some of it.
 
 import { useEffect } from 'react';
-import type { BackendAnswer, BackendAsk, BackendChange, BackendRun, BackendState, PageProblem } from '../../server/src/protocol.ts';
+import type { BackendAnswer, BackendAsk, BackendChange, BackendRun, BackendState, CpArea, PageProblem } from '../../server/src/protocol.ts';
 import { conn, useConn } from './conn.ts';
 
 export type Backend = BackendState;
@@ -72,7 +72,24 @@ export function useHealth(proj: string, on: boolean): NonNullable<BackendAnswer[
 }
 export const forgetHealth = (proj: string): void => void healths.delete(proj);
 
-export const KIND_WORD: Record<BackendChange['kind'], string> = { function: 'Function', rule: 'Rule', job: 'Automatic job', setting: 'Setting' };
+export const KIND_WORD: Record<CpArea, string> = {
+  function: 'Function',
+  helper: 'Helper',
+  agent: 'Agent',
+  plugin: 'Plugin',
+  binding: 'Binding',
+  policy: 'Rule',
+  trigger: 'Trigger',
+  profile: 'Profile',
+  setting: 'Setting',
+  security: 'Security setting',
+  index: 'Index',
+  child: 'Template',
+  key: 'API key',
+  secret: 'Secret',
+};
+/** For the kinds whose plural is not simply with an s. */
+export const MANY_WORD: Partial<Record<CpArea, string>> = { index: 'indexes', policy: 'rules', key: 'API keys' };
 export const HOW_WORD: Record<BackendChange['how'], string> = { new: 'new', changed: 'changed', removed: 'removed' };
 
 const fence = '```';
@@ -92,7 +109,7 @@ export const problemNote = (p: PageProblem): string =>
 /** A run of a function that failed, as an agent needs it. */
 export const runNote = (name: string, r: BackendRun, input?: string): string =>
   [
-    `The function ${name} failed${r.who ? ` when ${r.who} called it` : ''}.`,
+    `The function ${name} failed${r.who ? ` when ${r.who.includes('@') ? 'a signed-in person' : r.who} called it` : ''}.`,
     input ? `Input:\n${fence}json\n${input}\n${fence}` : '',
     r.error ? `Error:\n${fence}\n${r.error}\n${fence}` : '',
     r.logs.length ? `It logged:\n${fence}\n${r.logs.map((l) => `[${l.level}] ${l.text}`).join('\n')}\n${fence}` : 'It logged nothing.',
@@ -100,9 +117,10 @@ export const runNote = (name: string, r: BackendRun, input?: string): string =>
     .filter(Boolean)
     .join('\n');
 
-/** The function, rule or job that a file of the backend is about. */
-export function partOf(path: string): { kind: 'function' | 'rule' | 'job'; name: string } | undefined {
-  const m = /(?:^|[\\/])xcitedb[\\/]control-plane[\\/](functions|policies|triggers)[\\/]([^\\/]+)/.exec(path);
-  if (!m) return undefined;
-  return { kind: m[1] === 'functions' ? 'function' : m[1] === 'policies' ? 'rule' : 'job', name: m[2].replace(/\.(json|ya?ml)$/, '') };
+const AREA_OF: Record<string, CpArea> = { functions: 'function', helpers: 'helper', agents: 'agent', plugins: 'plugin', policies: 'policy', triggers: 'trigger', profiles: 'profile', settings: 'setting' };
+/** The part of the backend that a file is about. */
+export function partOf(path: string): { kind: CpArea; name: string } | undefined {
+  const m = /(?:^|[\\/])xcitedb[\\/]control-plane[\\/]([\w-]+)[\\/]([^\\/]+)/.exec(path);
+  const kind = m && AREA_OF[m[1]];
+  return kind ? { kind, name: m[2].replace(/\.(json|ya?ml|[jt]s)$/, '') } : undefined;
 }

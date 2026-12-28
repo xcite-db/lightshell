@@ -5,7 +5,7 @@
 
 import { execFileSync, fork, type ChildProcess } from 'node:child_process';
 import { get as httpsGet } from 'node:https';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,7 +19,8 @@ import { commitPrompt, turnsOf, withIssue } from '../src/suggest.js';
 import { Lan, normalMac, parseProcArp, parseProcRoutes, subnetOf, type Found } from '../src/lan.js';
 import { isLoopback, isNearby, parseTrusted } from '../src/net.js';
 import type { Store } from '../src/store.js';
-import { FAKE_CLI, FakeXcite } from './fake-xcitedb.js';
+import { setValue } from '../src/jsontext.js';
+import { FAKE_CLIENT, FakeXcite } from './fake-xcitedb.js';
 import { selfSigned } from '../src/selfsign.js';
 import type { ClientMsg, CommandRec, ArchivedProject, ProjectView, ServerMsg } from '../src/protocol.js';
 
@@ -1253,34 +1254,146 @@ async function main(): Promise<void> {
           writeFileSync(join(app.root, 'xcitedb', 'control-plane', 'policies', `${policy_id}.json`), JSON.stringify({ policy_id, effect: 'allow', subjects: { type }, actions, resources: { identifiers: [{ match_start }] } }));
         };
         const client = join(app.root, 'node_modules', '@xcitedbs', 'client');
-        mkdirSync(join(client, 'dist'), { recursive: true });
-        writeFileSync(join(client, 'package.json'), '{"type":"commonjs"}');
-        writeFileSync(join(client, 'dist', 'cli.js'), FAKE_CLI);
+        mkdirSync(client, { recursive: true });
+        writeFileSync(join(client, 'package.json'), '{"type":"commonjs","main":"index.js","version":"0.0.1"}');
+        writeFileSync(join(client, 'index.js'), FAKE_CLIENT);
         writeFileSync(join(app.root, '.gitignore'), `${readFileSync(join(app.root, '.gitignore'), 'utf8')}\nnode_modules\ndist\n`);
         rule('posts', 'app_user', ['read', 'list'], '/posts/');
         rule('notes', 'anonymous_app_client', ['read', 'write'], '/notes/');
         a = await backend(app.proj, { q: 'changed' });
         check('changed rules are told in plain words', a.changes?.length === 2 && a.changes.some((x) => x.name === 'posts' && x.says === 'Signed-in people can read everything in /posts/.' && !x.risky) && a.changes.some((x) => x.name === 'notes' && x.risky), a);
-        a = await backend(app.proj, { q: 'apply' });
+        const stands = async (proj = app.proj) => {
+          const v = (await backend(proj, { q: 'compare' })).view!;
+          return { v, says: (['sandbox', 'live'] as const).map((w) => v.items.filter((i) => i[w]).map((i) => `${i.name} ${i[w]!.is}`).sort().join(', ')) };
+        };
+        let s = await stands();
+        check('what is not deployed is told, for the sandbox and for live', s.says.join(' | ') === 'notes new, posts new | notes new, posts new' && !s.v.problem, s);
+        a = await backend(app.proj, { q: 'deploy', where: 'live' });
+        check('live is not deployed to unseen', !a.ok && live.policies.length === 0, a);
+        a = await backend(app.proj, { q: 'deploy', where: 'sandbox' });
         check('they go to the sandbox and not to live', a.changes?.length === 2 && box.policies.length === 2 && live.policies.length === 0, a);
         a = await backend(app.proj, { q: 'check' });
         const notes = a.check?.rows.find((r) => r.path === '/notes/');
         check('the check finds what visitors can change, by trying', !!a.check?.bad.some((b) => /not signed in can change what is in \/notes\//.test(b)) && notes?.visitor === 'read, change' && !!a.check?.rows.some((r) => r.path === '/posts/' && r.visitor === 'nothing' && r.other === 'read'), a);
         check('and leaves nothing behind', box.docs.size === 0, [...box.docs.keys()]);
         rmSync(join(app.root, 'xcitedb', 'control-plane', 'policies', 'notes.json'));
-        box.policies = box.policies.filter((p) => p.policy_id !== 'notes');
+        s = await stands();
+        check('what is gone from the files is told', s.says[0] === 'notes gone, posts same', s);
+        a = await backend(app.proj, { q: 'deploy', where: 'sandbox' });
+        check('and goes from the sandbox with the next deploy', a.changes?.[0]?.how === 'removed' && box.policies.length === 1, a);
         a = await backend(app.proj, { q: 'check' });
         check('with the rule gone nothing is unsafe', a.check?.bad.length === 0 && a.check.rows.length === 2, a);
 
         box.docs.set('/posts/1', { title: 'One' });
-        a = await backend(app.proj, { q: 'view', where: 'sandbox' });
-        check('data, people, functions and rules are shown', a.view?.folders[0]?.path === '/posts' && a.view.people.every((p) => p.test) && a.view.functions.map((f) => f.name).join() === 'hello' && a.view.rules.length === 1, a);
-        a = await backend(app.proj, { q: 'doc', where: 'sandbox', path: '/posts/1' });
-        check('a document can be read', a.text === '{\n  "title": "One"\n}', a);
+        a = await backend(app.proj, { q: 'functions', where: 'sandbox' });
+        check('functions are shown, without those of XCiteDB itself', a.functions?.map((f) => f.name).join() === 'hello', a);
         a = await backend(app.proj, { q: 'try', name: 'hello', input: '{"name":"x"}', person: 'Alice' });
         check('a function is tried as a test person, with what it logged', a.ok && /"by": "Alice"/.test(a.text ?? '') && a.runs?.[0].ok === true && a.runs[0].logs[0]?.text === 'called', a);
         a = await backend(app.proj, { q: 'try', name: 'hello', input: '' });
         check('and says why it failed', a.ok && a.runs?.[0].ok === false && a.runs[0].error === 'no name', a);
+
+        // ---- finding out what went wrong ----
+        const alice = box.people[0].user_id;
+        a = await backend(app.proj, { q: 'wrong', where: 'sandbox' });
+        check('what failed is told with its input and its log', a.wrong?.length === 1 && a.wrong[0].fn === 'hello' && a.wrong[0].input === '' && a.wrong[0].logs.length === 1, a);
+        const knock = (path: string) => fetch(`${xcitedb.url}/api/v1/json-documents?identifier=${path}`, { headers: { 'X-API-Key': /^VITE_XCITEDB_PUBLIC_KEY=(.+)$/m.exec(readFileSync(app.env, 'utf8'))![1], 'X-Test-Auth': 'required' } });
+        await knock('/private/1');
+        await knock('/private/1');
+        a = await backend(app.proj, { q: 'why', where: 'sandbox', path: '/private/1', action: 'read' });
+        check('a refusal is explained', a.why?.allowed === false && /not signed in may not read \/private\/1\. No rule allows it/.test(a.why.says), a);
+        a = await backend(app.proj, { q: 'wrong', where: 'sandbox' });
+        const no403 = a.wrong?.filter((w) => w.kind === 'refused') ?? [];
+        check('and listed once, without what was tried to explain it', no403.length === 1 && a.wrong?.length === 2 && no403[0].count === 2 && no403[0].path === '/private/1', a);
+        a = await backend(app.proj, { q: 'why', where: 'sandbox', person: 'Alice', path: '/posts/1', action: 'read' });
+        check('what is allowed names the rule', a.why?.allowed === true || /posts/.test(a.why?.says ?? ''), a);
+        box.spaces = { ...box.spaces, enforce_user_spaces: true };
+        box.policies.push({ policy_id: 'w', effect: 'allow', subjects: { type: 'app_user' }, actions: ['write'], resources: { identifiers: [{ match_start: '/w/' }] } });
+        a = await backend(app.proj, { q: 'why', where: 'sandbox', person: 'Alice', path: '/w/1', action: 'write' });
+        check('private spaces stand above a rule that would allow it', a.why?.allowed === false && a.why.id === 'security/isolation', a);
+        a = await backend(app.proj, { q: 'why', where: 'sandbox', person: 'Alice', path: '/w/1', action: 'delete' });
+        box.policies.pop();
+        box.spaces = { enabled: true, namespace_pattern: '/users/${user.id}' };
+
+        // ---- a call again on a copy of live ----
+        live.people.push({ user_id: 'u9', email: 'al@example.invalid', password: 'theirs', display_name: 'Al' });
+        a = await backend(app.proj, { q: 'tryCopy', name: 'hello', input: '{"name":"y","save":"/copy"}', person: 'al@example.invalid', code: 'live' });
+        check('a function runs in a copy of live as somebody who uses the app', a.ok && /"by": "Al"/.test(a.text ?? '') && xcitedb.asked.at(-1)?.overlay === true && xcitedb.asked.at(-1)?.effects_policy === 'log', a);
+        check('and nothing of it stays, nor is anything changed for them', xcitedb.sessions.size === 0 && !live.docs.has('/copy') && !live.runs.length && live.people[0].password === 'theirs');
+        a = await backend(app.proj, { q: 'tryCopy', name: 'hello', input: '{"name":"y"}', person: 'nobody@example.invalid', code: 'live' });
+        check('somebody who is not there is said to be', !a.ok && /Nobody here is called/.test(a.error ?? ''), a);
+        live.people.pop();
+
+        // ---- versions ----
+        a = await backend(app.proj, { q: 'versions', where: 'sandbox', name: 'hello' });
+        check('the versions of a function are shown', a.versions?.map((v) => `${v.n}${v.active ? '*' : ''}`).join() === '2*,1', a);
+        a = await backend(app.proj, { q: 'goBack', where: 'sandbox', name: 'hello', n: 1 });
+        check('and one can be gone back to', a.versions?.find((v) => v.active)?.n === 1 && live.active === 2, a);
+        a = await backend(app.proj, { q: 'goBack', where: 'sandbox', name: 'hello', n: 7 });
+        check('but not to one that is gone', !a.ok && box.active === 1, a);
+
+        // ---- calls kept as tests ----
+        const callFile = join(app.root, 'xcitedb', 'calls', 'hello.json');
+        a = await backend(app.proj, { q: 'keepCall', name: 'Greets', fn: 'hello', person: 'Alice', input: '{"name":"x","save":"/posts/2"}', needs: ['/posts/1'], expect: 'answer' });
+        type Kept = { calls: { before: unknown; expect: { answer: Record<string, unknown> }; data?: unknown }[] };
+        const calls = JSON.parse(readFileSync(callFile, 'utf8')) as Kept;
+        check('a call is kept with the data it needs, and without what differs each time', a.ok && JSON.stringify(calls.calls[0].before) === '{"/posts/1":{"title":"One"}}' && JSON.stringify(calls.calls[0].expect.answer) === '{"hello":"x","by":"Alice","id":"{{Alice}}"}' && !readFileSync(callFile, 'utf8').includes(alice), calls);
+        a = await backend(app.proj, { q: 'keepCall', name: 'Broken', fn: 'hello', input: '{}', needs: [], expect: 'answer' });
+        check('one that fails is not kept as one that works', !a.ok && /it fails: no name/.test(a.error ?? '') && (JSON.parse(readFileSync(callFile, 'utf8')) as Kept).calls.length === 1, a);
+        a = await backend(app.proj, { q: 'keepCall', name: 'Wants a name', fn: 'hello', input: '{}', needs: [], expect: 'fails' });
+        const good = JSON.parse(readFileSync(callFile, 'utf8')) as Kept;
+        good.calls[0].data = { '/posts/2': { name: 'x' }, '/posts/3': null };
+        writeFileSync(callFile, JSON.stringify(good));
+        const goodText = readFileSync(callFile, 'utf8');
+        a = await backend(app.proj, { q: 'runCalls' });
+        check('the kept calls run in sessions of their own, which are gone afterwards', a.results?.length === 2 && a.results.every((r) => r.ok) && xcitedb.sessions.size === 0 && !box.docs.has('/posts/2') && !live.docs.size, a);
+        good.calls[0].data = { '/posts/2': { name: 'z' } };
+        writeFileSync(callFile, JSON.stringify(good));
+        a = await backend(app.proj, { q: 'runCalls', ids: ['hello/Greets'] });
+        check('and say what is not as expected', a.results?.[0].ok === false && a.results[0].why === '/posts/2.name is x instead of z.', a);
+        writeFileSync(callFile, goodText);
+        const made = 'xcitedb/control-plane/profiles/made-up.json';
+        a = await backend(app.proj, { q: 'savePart', path: made, text: '{"outbound":{"*":{"mode":"deny"}}}', hash: '' });
+        a = await backend(app.proj, { q: 'keepCall', name: 'Outside', fn: 'hello', input: '{"name":"o"}', needs: [], outside: 'made-up', expect: 'works' });
+        check('made-up answers have to be on live first', !a.ok, a);
+        a = await backend(app.proj, { q: 'putProfile', name: 'made-up' });
+        check('where they can be put by themselves', a.calls?.profiles[0]?.live === 'same' && live.profiles.size === 1 && !live.policies.length, a);
+        a = await backend(app.proj, { q: 'keepCall', name: 'Outside', fn: 'hello', input: '{"name":"o"}', needs: [], outside: 'made-up', expect: 'works' });
+        check('and a call can then go by them', a.ok && xcitedb.asked.at(-1)?.profile === 'made-up' && !xcitedb.asked.at(-1)?.inherit_secrets, a);
+        a = await backend(app.proj, { q: 'dropCall', id: 'hello/Outside' });
+        check('a kept call can be dropped', a.calls?.calls.map((x) => x.name).join() === 'Greets,Wants a name', a);
+        rmSync(join(app.root, made));
+
+        // One element: read, changed in its file, and compared with a server that somebody changed.
+        const posts = 'xcitedb/control-plane/policies/posts.json';
+        const file = (await backend(app.proj, { q: 'part', id: 'policy/posts' })).part!.files[0];
+        a = await backend(app.proj, { q: 'savePart', path: posts, text: '{', hash: file.hash });
+        check('a file that would not read is not saved', !a.ok && /would not read/.test(a.error ?? '') && readFileSync(join(app.root, posts), 'utf8') === file.text, a);
+        a = await backend(app.proj, { q: 'savePart', path: posts, text: file.text, hash: 'old' });
+        check('nor is one that was changed meanwhile', !a.ok && /changed meanwhile/.test(a.error ?? ''), a);
+        a = await backend(app.proj, { q: 'savePart', path: 'xcitedb/control-plane/../../package.json', text: '{}', hash: '' });
+        check('and nothing outside the control plane is', !a.ok && !readFileSync(join(app.root, 'package.json'), 'utf8').startsWith('{}'), a);
+        const kept = { ...box.policies[0] };
+        box.policies = [{ ...kept, actions: ['read'] }, { policy_id: 'hand', effect: 'allow', subjects: { type: 'app_user' }, actions: ['read'], resources: { identifiers: [{ match_start: '/x/' }] } }];
+        s = await stands();
+        check('what was changed or made on the server is told', s.says[0] === 'hand only, posts theirs', s);
+        a = await backend(app.proj, { q: 'diff', id: 'policy/posts', where: 'sandbox' });
+        check('with what differs', a.diff?.take === true && /\+ {4}"list"/.test(a.diff.files[0]?.diff ?? ''), a);
+        a = await backend(app.proj, { q: 'take', id: 'policy/posts', where: 'sandbox' });
+        check('and it can be taken into the files, where only that changes', a.ok && readFileSync(join(app.root, posts), 'utf8') === file.text.replace('["read","list"]', '["read"]'), readFileSync(join(app.root, posts), 'utf8'));
+        a = await backend(app.proj, { q: 'take', id: 'policy/hand', where: 'sandbox' });
+        check('as can what has no file', a.ok && existsSync(join(app.root, 'xcitedb/control-plane/policies/hand.json')), a);
+        rmSync(join(app.root, 'xcitedb/control-plane/policies/hand.json'));
+        writeFileSync(join(app.root, posts), file.text.replace('"effect"', '"efect"'));
+        s = await stands();
+        const no = s.v.items.find((i) => i.name === 'posts')?.sandbox;
+        a = await backend(app.proj, { q: 'deploy', where: 'sandbox' });
+        check('what XCiteDB would refuse is told, and why', no?.is === 'blocked' && no.fix === 'effect is missing' && !a.ok && /posts: effect is missing/.test(a.error ?? ''), { no, a });
+        writeFileSync(join(app.root, posts), file.text);
+        box.policies = [kept];
+        a = await backend(app.proj, { q: 'setSecret', where: 'sandbox', id: 'email.api.key', value: 'abc-secret-1' });
+        check('a secret goes to the server only, and is not shown', a.secrets?.find((x) => x.id === 'email.api.key')?.sandbox === true && box.secrets.has('email.api.key') && !live.secrets.size && !JSON.stringify(a).includes('abc-secret'), a);
+        const [json, yaml] = ['{\n  "a": ["x", "y"],\n  "b": 1\n}\n', '# why\na: 1 # so\nb:\n  - x\n'];
+        check('a form changes one value of a file and leaves the rest', setValue(json, ['b'], undefined) === '{\n  "a": ["x", "y"]\n}\n' && setValue(json, ['c', 'd'], 2) === json.replace('1\n', '1,\n  "c": {\n    "d": 2\n  }\n') && setValue(json, ['a'], ['z']) === json.replace('"x", "y"', '"z"') && setValue(yaml, ['a'], 2, true) === yaml.replace('1', '2') && setValue(yaml, ['c'], true, true) === `${yaml}c: true\n`, setValue(json, ['c', 'd'], 2) + setValue(yaml, ['c'], true, true));
 
         // Another checkout gets a sandbox of its own, and takes it along when it goes.
         execFileSync('git', ['add', '-A'], { cwd: app.root });
@@ -1316,6 +1429,11 @@ async function main(): Promise<void> {
           check('what would be published is shown first', p.look.account === 'tester' && !p.look.linked && p.look.backend?.changes[0]?.name === 'posts', p.look);
           check('a site with a secret key in it is not published', p.run.state === 'failed' && /secret key/.test(p.run.error ?? '') && live.policies.length === 0 && !vercel().asked.some((x) => /^(link|deploy)/.test(x)), p.run);
           pack('process.env.VITE_XCITEDB_PUBLIC_KEY');
+          const kept = readFileSync(callFile, 'utf8');
+          writeFileSync(callFile, kept.replace('"hello": "x"', '"hello": "q"'));
+          p = await publish();
+          check('nor is anything when a kept call gives something else', p.run.state === 'failed' && /hello: Greets\. The answer\.hello is x instead of q/.test(p.run.error ?? '') && live.policies.length === 0, p.run);
+          writeFileSync(callFile, kept);
           p = await publish({ name: 'taken' });
           check('the name of another site is refused', p.run.state === 'failed' && /already/.test(p.run.error ?? ''), p.run);
           p = await publish();
@@ -1347,6 +1465,22 @@ async function main(): Promise<void> {
         const now = readFileSync(old.env, 'utf8');
         check('an older connection gets a sandbox, and its live key leaves the file', a.ok && !!a.state?.box && now.startsWith('MINE=1\n') && !now.includes(deploy) && /^VITE_XCITEDB_PUBLIC_KEY=pk_test_/m.test(now), { a, now });
 
+        // One that its owner connected by hand, with names of their own.
+        const hand = await newProject('hand', { 'package.json': '{"scripts":{"deploy:xcitedb":"node x.js"}}', '.env.local': `XCITEDB_BASE_URL=${xcitedb.url}\nXCITEDB_SECRET_API_KEY=${deploy}\n` }, false);
+        mkdirSync(join(hand.root, 'node_modules', '@xcitedbs'), { recursive: true });
+        cpSync(client, join(hand.root, 'node_modules', '@xcitedbs', 'client'), { recursive: true });
+        mkdirSync(join(hand.root, 'services', 'xcitedb', 'control-plane', 'policies'), { recursive: true });
+        writeFileSync(join(hand.root, 'services', 'xcitedb', 'control-plane', 'policies', 'mine.json'), JSON.stringify({ effect: 'allow', subjects: { type: 'app_user' }, actions: ['read'], resources: { identifiers: [{ match_start: '/m/' }] } }));
+        const handEnv = readFileSync(hand.env, 'utf8');
+        a = await backend(hand.proj, { q: 'box' });
+        check('a project connected by hand gets a sandbox, and its keys file stays as it is', a.ok && a.state?.own === true && !!a.state.box && readFileSync(hand.env, 'utf8') === handEnv, a);
+        s = await stands(hand.proj);
+        check('its files are found and compared, and its own deploy command', s.says[0] === 'mine same' && /mine new/.test(s.says[1]) && s.v.base === join('services', 'xcitedb') && /deploy:xcitedb/.test(s.v.script ?? ''), s);
+        a = await backend(hand.proj, { q: 'deploy', where: 'live', planHash: 'old' });
+        check('a deploy to live that is not what was looked at is refused', !a.ok && /changed since you looked/.test(a.error ?? '') && !live.policies.some((x) => x.policy_id === 'mine'), a);
+        a = await backend(hand.proj, { q: 'deploy', where: 'live', planHash: s.v.live?.planHash });
+        check('one that is goes there', a.ok && live.policies.some((x) => x.policy_id === 'mine') && !JSON.stringify(a).includes('sk_live'), a);
+
         if (process.platform !== 'win32') {
           type Ev = Extract<ServerMsg, { type: 'claudeEvent' }>;
           c.send({ type: 'createTab', proj: app.proj, kind: 'claude', agent: 'codex' });
@@ -1366,7 +1500,7 @@ async function main(): Promise<void> {
           c.send({ type: 'claudeMode', proj: app.proj, tab, mode: 'read' });
           await c.wait((m) => m.type === 'projects' && m.projects.find((q) => q.id === app.proj)?.tabs.find((x) => x.id === tab)?.mode === 'read');
           const look = await say('tools again');
-          check('when it may only read, it gets the tools that read', /backend: .*check_access/.test(look) && !/try_function|apply|view_as/.test(look), look);
+          check('when it may only read, it gets the tools that read', /backend: .*check_access/.test(look) && /run_tests/.test(look) && /what_failed/.test(look) && !/try_function|apply|view_as/.test(look), look);
           c.send({ type: 'closeTab', proj: app.proj, tab });
         }
       }
@@ -2436,6 +2570,67 @@ async function main(): Promise<void> {
     const later = at((e) => e.k === 'user' && e.text === 'later');
     check('a turn cut off by a restart is taken up again', note >= 0 && asked > note && went > asked, said);
     check('and a message that was waiting is sent after it', later > went && at((e) => e.k === 'text' && e.text.endsWith(': later')) > later, said);
+
+    // After a stop nobody asked for, what was cut off waits in a list, through restarts, for the user.
+    const cutOf = () => mine().tabs.find((t) => t.id === lt)?.cut;
+    const lasting = (test: (t: ProjectView['tabs'][number]) => boolean) => c.wait((m) => m.type === 'projects' && !!m.projects.find((p) => p.id === lp)?.tabs.some((t) => t.id === lt && test(t)));
+    const rejoin = async () => {
+      server = await startServer();
+      await c.connect(server.token);
+      // What is said in a tab goes only to those who have opened it.
+      c.send({ type: 'openTab', proj: lp, tab: lt });
+    };
+    const workAndStop = async (how: NodeJS.Signals) => {
+      const busy = lasting((t) => t.busy);
+      c.send({ type: 'claudeSend', proj: lp, tab: lt, text: 'slow again' });
+      await busy;
+      await new Promise((r) => setTimeout(r, 300));
+      c.close();
+      await new Promise<void>((done) => {
+        server.proc.removeAllListeners('exit');
+        server.proc.once('exit', () => done());
+        server.proc.kill(how);
+      });
+      await rejoin();
+    };
+    check('nothing is left in the list of what was cut off', cutOf() === undefined, cutOf());
+    await workAndStop('SIGKILL');
+    await new Promise((r) => setTimeout(r, 2000));
+    const since = cutOf();
+    check('a turn that a crash cut off is listed and not taken up by itself', since !== undefined && !mine().tabs.some((t) => t.busy), mine().tabs);
+    c.close();
+    await stopServer(server);
+    await rejoin();
+    await new Promise((r) => setTimeout(r, 2000));
+    check('it is still listed after another restart', cutOf() === since && !mine().tabs.some((t) => t.busy), [since, cutOf()]);
+    const back = c.wait<Extract<ServerMsg, { type: 'claudeEvent' }>>((m) => m.type === 'claudeEvent' && m.tab === lt && m.event.k === 'text' && m.event.text.includes('the user now asks you to carry on'));
+    c.send({ type: 'cutResume', tabs: [{ proj: lp, tab: lt }] });
+    await back;
+    check('resuming it has the agent carry on, and takes it off the list', cutOf() === undefined, cutOf());
+    await workAndStop('SIGKILL');
+    const gone = lasting((t) => t.cut === undefined);
+    const listed = cutOf() !== undefined;
+    c.send({ type: 'cutResume', tabs: [{ proj: lp, tab: lt }], dismiss: true });
+    await gone;
+    check('and it can be dismissed instead', listed && !mine().tabs.some((t) => t.busy));
+    // An agent that dies just before the server is told to stop was cut off as well.
+    const died = lasting((t) => !t.busy && t.cut === undefined);
+    c.send({ type: 'claudeSend', proj: lp, tab: lt, text: 'die' });
+    await lasting((t) => t.busy);
+    await died;
+    await new Promise((r) => setTimeout(r, 300));
+    const again = () => c.wait<Extract<ServerMsg, { type: 'claudeEvent' }>>((m) => m.type === 'claudeEvent' && m.tab === lt && m.event.k === 'text' && m.event.text.includes('was restarted while you were working'));
+    c.close();
+    await stopServer(server);
+    await rejoin();
+    await again();
+    check('an agent that died just before a stop is taken up again', true);
+    if (process.platform !== 'win32') {
+      await lasting((t) => !t.busy);
+      await workAndStop('SIGHUP');
+      await again();
+      check('closing the terminal is a stop like any other', true);
+    }
     c.send({ type: 'deleteProject', proj: lp });
     await c.wait((m) => m.type === 'projects' && !m.projects.some((p) => p.id === lp));
   }

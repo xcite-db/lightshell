@@ -1,27 +1,33 @@
-// What a checkout's backend on XCiteDB holds and does: its data, people, functions and rules, what
-// functions logged, and who can do what. Live is only ever read here; publish.ts changes it.
+// What goes on in a checkout's backend on XCiteDB: its data and people, how functions ran and what
+// they logged, and who can do what. Live is only ever read here. What the backend is made of, and
+// changing it, is in controlplane.ts.
 
-import { existsSync } from 'node:fs';
-import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
-import type { BackendChange, BackendCheck, BackendFolder, BackendRun, BackendState, BackendView, BackendWhere } from './protocol.js';
-import { ask, boxOf, isShared, list, liveOf, Refused, RULES_ON, str, type Box, type Json, type Person } from './xcitebox.js';
-import { hasKeys, PACKAGE, xciteProject } from './xcitedb.js';
-import { isRisky, jobSays, readPart, ruleSays, toRule } from './xciterules.js';
+import type { BackendCheck, BackendFn, BackendRun, BackendState, BackendWhere } from './protocol.js';
+import { ask, boxOf, isShared, list, Refused, RULES_ON, str, type Box, type Json, type Person } from './xcitebox.js';
+import { hasKeys, liveFor, serverInFiles, xciteProject } from './xcitedb.js';
+import { isRisky, ruleSays } from './xciterules.js';
 
-type At = { url: string; key: string; headers?: Record<string, string> };
+/** Something in the data: a document, a folder, or both. */
+interface BackendFolder {
+  path: string;
+  doc: boolean;
+  kids: boolean;
+}
+export type At = { url: string; key: string; headers?: Record<string, string> };
 
 export function stateOf(root: string, dir: string): BackendState {
   const project = xciteProject(dir) ?? xciteProject(root);
   const box = boxOf(dir);
-  const live = liveOf(project);
+  const live = liveFor(root, dir);
+  const connected = hasKeys(root) || hasKeys(dir);
   return {
-    connected: hasKeys(root) || hasKeys(dir),
+    connected,
     project,
-    server: live?.url,
+    server: live?.url ?? (connected ? serverInFiles(root) : undefined),
     dir,
     live: !!live,
+    own: live ? live.own : (connected && !project) || undefined,
     box: box && { name: box.name, people: box.people.map(({ name, email }) => ({ name, email })), shared: isShared(dir) || undefined },
   };
 }
@@ -31,18 +37,18 @@ function boxAt(dir: string): Box & { url: string } {
   if (!b) throw new Error('This checkout has no sandbox yet.');
   return b;
 }
-function at(root: string, dir: string, where: BackendWhere): At {
+export function at(root: string, dir: string, where: BackendWhere): At {
   if (where !== 'live') {
     const b = boxAt(dir);
     return { url: b.url, key: b.secret };
   }
-  const live = liveOf(xciteProject(root) ?? xciteProject(dir));
+  const live = liveFor(root, dir);
   if (!live) throw new Error('lightshell does not have the key that reads live data of this project.');
   return { url: live.url, key: live.deploy };
 }
 
 /** A part a project may not have, such as functions on a server without them. */
-const orNone = async (p: Promise<Json>): Promise<Json> =>
+export const orNone = async (p: Promise<Json>): Promise<Json> =>
   p.catch((err: unknown) => {
     if (err instanceof Refused && [403, 404, 501, 503].includes(err.status)) return {};
     throw err;
@@ -64,39 +70,25 @@ async function pages(a: At, path: string, name: string): Promise<Json[]> {
 async function kids(a: At, path: string): Promise<BackendFolder[]> {
   const r = await ask(a, 'GET', `/documents/identifier-children?parent_path=${encodeURIComponent(path)}&limit=500`);
   return list(r.children)
-    .map((c) => ({ path: str(c.full_path), name: str(c.segment), doc: c.is_identifier === true, kids: c.has_children === true }))
+    .map((c) => ({ path: str(c.full_path), doc: c.is_identifier === true, kids: c.has_children === true }))
     .filter((c) => c.path && !/^\/_xcitedb(\/|$)/.test(c.path));
 }
 
-const at0 = (v: unknown): number => Number(v) || 0;
-const failed = (e: Json): boolean => at0(e.http_status) >= 400 || (!!e.status && e.status !== 'success');
+export const at0 = (v: unknown): number => Number(v) || 0;
+export const failed = (e: Json): boolean => at0(e.http_status) >= 400 || (!!e.status && e.status !== 'success');
 
-export async function viewOf(root: string, dir: string, where: BackendWhere): Promise<BackendView> {
+/** The functions that are there, and how they did lately. */
+export async function functionsOf(root: string, dir: string, where: BackendWhere): Promise<BackendFn[]> {
   const a = at(root, dir, where);
-  const [folders, people, fns, runs, rules, jobs] = await Promise.all([
-    kids(a, '/'),
-    pages(a, '/app/users', 'users'),
-    orNone(ask(a, 'GET', '/functions')),
-    orNone(ask(a, 'GET', '/functions/invocations?limit=200')),
-    pages(a, '/security/policies', 'policies'),
-    orNone(ask(a, 'GET', '/triggers')),
-  ]);
-  const testers = new Set(where === 'sandbox' ? boxAt(dir).people.map((p) => p.id) : []);
+  const [fns, runs] = await Promise.all([orNone(ask(a, 'GET', '/functions')), orNone(ask(a, 'GET', '/functions/invocations?limit=200'))]);
   const ran = list(runs.events);
-  return {
-    where,
-    folders,
-    people: people.map((u) => ({ id: str(u.user_id), name: str(u.display_name) || str(u.email), email: str(u.email), seen: str(u.last_seen_at) || undefined, test: testers.has(str(u.user_id)) || undefined })),
-    // XCiteDB brings functions of its own, which are not the app's.
-    functions: list(fns.functions)
-      .filter((f) => f.native !== true && !/^xcite__/.test(str(f.name)))
-      .map((f) => {
-        const mine = ran.filter((e) => e.function_name === f.name);
-        return { name: str(f.name), about: str(f.description) || undefined, version: at0(f.version) || undefined, runs: mine.length, failed: mine.filter(failed).length, last: mine.length ? Math.max(...mine.map((e) => at0(e.ts_ms))) : undefined };
-      }),
-    rules: rules.map(toRule).sort((x, y) => Number(!!x.builtIn) - Number(!!y.builtIn)),
-    jobs: list(jobs.triggers).map((t) => ({ id: str(t.trigger_id) || str(t.name) || str(t.id), says: jobSays((t.definition as Json) ?? t) })),
-  };
+  // XCiteDB brings functions of its own, which are not the app's.
+  return list(fns.functions)
+    .filter((f) => f.native !== true && !/^xcite__/.test(str(f.name)))
+    .map((f) => {
+      const mine = ran.filter((e) => e.function_name === f.name);
+      return { name: str(f.name), about: str(f.description) || undefined, version: at0(f.version) || undefined, runs: mine.length, failed: mine.filter(failed).length, last: mine.length ? Math.max(...mine.map((e) => at0(e.ts_ms))) : undefined };
+    });
 }
 
 export const folderOf = (root: string, dir: string, where: BackendWhere, path: string): Promise<BackendFolder[]> => kids(at(root, dir, where), path);
@@ -119,8 +111,17 @@ export async function docOf(root: string, dir: string, where: BackendWhere, path
   return text.length > DOC_CHARS ? `${text.slice(0, DOC_CHARS)}\n… (cut: it has ${text.length} characters)` : text;
 }
 
+/** What functions were called with from here, by request: XCiteDB does not keep it, and a call can only be made again with it. */
+const inputs = new Map<string, string>();
+export function rememberInput(request: string, input: string): void {
+  if (input.length > 20_000) return;
+  inputs.set(request, input);
+  if (inputs.size > 300) inputs.delete(inputs.keys().next().value!);
+}
+export const inputOf = (request: string): string | undefined => inputs.get(request);
+
 const LEVELS = ['info', 'debug', 'info', 'warn', 'error'];
-const toLog = (l: Json): BackendRun['logs'][number] => {
+export const toLog = (l: Json): BackendRun['logs'][number] => {
   const fields = str(l.fields);
   return { at: at0(l.ts_ms), level: typeof l.level === 'string' ? l.level : (LEVELS[at0(l.level)] ?? 'info'), text: `${str(l.message)}${fields && fields !== '{}' ? ` ${fields}` : ''}` };
 };
@@ -133,6 +134,8 @@ export async function runsOf(root: string, dir: string, where: BackendWhere, nam
     ok: !failed(e),
     ms: e.wall_ms === undefined ? undefined : at0(e.wall_ms),
     who: people.find((p) => p.id === e.user_id)?.name,
+    whoId: str(e.user_id) || undefined,
+    input: inputOf(str(e.request_id)),
     error: failed(e) ? (str(e.detail) || str(e.status) || `error ${at0(e.http_status)}`).slice(0, 2000) : undefined,
     logs: list(e.logs).map(toLog),
   }));
@@ -146,7 +149,7 @@ export async function logsOf(box: { url: string; secret: string }, request: stri
 }
 
 /** Signs a test person in, for a request made as them. */
-async function signedIn(b: Box & { url: string }, name: string): Promise<At> {
+export async function signedIn(b: Box & { url: string }, name: string): Promise<At> {
   const p = b.people.find((x) => x.name.toLowerCase() === name.toLowerCase());
   if (!p) throw new Error(`There is no test person called ${name}. There are ${b.people.map((x) => x.name).join(' and ')}.`);
   const r = await ask({ url: b.url, key: b.browser }, 'POST', '/app/auth/login', { email: p.email, password: p.password });
@@ -156,19 +159,26 @@ async function signedIn(b: Box & { url: string }, name: string): Promise<At> {
 /** Calls a function in the sandbox as the app in a browser would, with the access rules on. */
 export async function tryOut(dir: string, name: string, input: string, person?: string): Promise<{ text: string; run: BackendRun }> {
   const b = boxAt(dir);
+  return callAs(person ? await signedIn(b, person) : { url: b.url, key: b.browser, headers: { ...RULES_ON } }, { url: b.url, key: b.secret }, name, input, person);
+}
+
+/** Calls a function as `a`, and reads what it logged as `own`. */
+export async function callAs(a: At, own: At, name: string, input: string, person?: string): Promise<{ text: string; run: BackendRun; answer?: unknown }> {
   let body: unknown;
   try {
     body = input.trim() ? JSON.parse(input) : {};
   } catch {
     throw new Error('The input is not valid JSON.');
   }
-  const a = person ? await signedIn(b, person) : { url: b.url, key: b.browser, headers: { ...RULES_ON } };
   const id = `lightshell-${randomUUID()}`;
+  rememberInput(id, input);
   const from = Date.now();
   let text = '';
+  let answer: unknown;
   let error: string | undefined;
   try {
     const out = await ask<unknown>({ ...a, headers: { ...a.headers, 'X-Request-Id': id } }, 'POST', `/functions/${encodeURIComponent(name)}/invoke`, body);
+    answer = out;
     text = typeof out === 'string' ? out : JSON.stringify(out, null, 2);
   } catch (err) {
     if (!(err instanceof Refused)) throw err;
@@ -177,24 +187,36 @@ export async function tryOut(dir: string, name: string, input: string, person?: 
   const ms = Date.now() - from;
   // The log is written just after the answer.
   await new Promise((r) => setTimeout(r, 300));
-  const all = await ask({ url: b.url, key: b.secret }, 'GET', '/functions/logs?scope=session&limit=200').catch((): Json => ({}));
+  const all = await ask(own, 'GET', '/functions/logs?scope=session&limit=200').catch((): Json => ({}));
   const logs = list(all.events).filter((e) => e.request_id === id).map(toLog).sort((x, y) => x.at - y.at);
-  return { text: text.slice(0, DOC_CHARS), run: { at: from, ok: !error, ms, who: person, error, logs } };
+  return { text: text.slice(0, DOC_CHARS), run: { at: from, ok: !error, ms, who: person, input, error, logs }, answer };
 }
 
 // ---------- who can do what ----------
 
 const PROBE = 'lightshell-check';
+/** Begins the id of requests that are made only to see whether they are refused, so that they are not taken for trouble. */
+export const ASKING = 'lightshell-asks-';
 const says = (read: boolean, write: boolean, del: boolean): string => {
   const l = [read && 'read', write && 'change', del && 'delete'].filter(Boolean) as string[];
   return l.length === 3 ? 'everything' : l.length ? l.join(', ') : 'nothing';
 };
 
+/**
+ * Whether the setting that keeps people in their private space stops somebody from changing a place.
+ * XCiteDB's own check only tells what the rules say, and this setting stands above them.
+ */
+export function walled(iso: Json, person: string, path: string): boolean {
+  if (iso.enabled !== true || iso.enforce_user_spaces !== true) return false;
+  const open = [(str(iso.namespace_pattern) || '/users/${user.id}').replace(/\$\{\s*user\.id\s*\}/g, person), ...(Array.isArray(iso.shared_write_paths) ? iso.shared_write_paths.map(String) : [])];
+  return !open.some((o) => path === o || path.startsWith(o.endsWith('/') ? o : `${o}/`));
+}
+
 /** Asks the sandbox what a visitor and a signed-in person may do in every place that matters. */
 export async function checkAccess(dir: string): Promise<BackendCheck> {
   const b = boxAt(dir);
   const own = { url: b.url, key: b.secret };
-  const visitor = { url: b.url, key: b.browser, headers: { ...RULES_ON } };
+  const visitor = { url: b.url, key: b.browser, headers: { ...RULES_ON, 'X-Request-Id': `${ASKING}${randomUUID()}` } };
   const [top, policies, iso] = await Promise.all([kids(own, '/'), pages(own, '/security/policies', 'policies'), ask(own, 'GET', '/security/user-isolation')]);
   const [alice, bob] = b.people;
 
@@ -231,7 +253,7 @@ export async function checkAccess(dir: string): Promise<BackendCheck> {
     const [vr, vd] = await Promise.all([open(ask(visitor, 'GET', `/json-documents?identifier=${id}`)), open(ask(visitor, 'DELETE', `/json-documents?identifier=${id}`))]);
     const vw = await open(ask(visitor, 'POST', '/json-documents', { identifier: p.at, data: { check: true } }));
     if (vw) await ask(own, 'DELETE', `/json-documents?identifier=${id}`).catch(() => undefined);
-    const may = async (action: string) => !!bob && (await ask(own, 'POST', '/security/check', { subject: { type: 'app_user', user_id: bob.id }, identifier: p.at, action })).effect === 'allow';
+    const may = async (action: string) => !!bob && (action === 'read' || !walled(iso, bob.id, p.at)) && (await ask(own, 'POST', '/security/check', { subject: { type: 'app_user', user_id: bob.id }, identifier: p.at, action })).effect === 'allow';
     const [or, ow, od] = await Promise.all([may('read'), may('write'), may('delete')]);
     rows.push({ path: p.path, visitor: says(vr, vw, vd), other: says(or, ow, od) });
     if (vw || vd) bad.push(`Visitors who are not signed in can ${vw && vd ? 'change and delete' : vw ? 'change' : 'delete'} what is in ${p.path}`);
@@ -243,76 +265,6 @@ export async function checkAccess(dir: string): Promise<BackendCheck> {
   // What was tried is what holds; such a rule waits for the day the setting that stops it is turned off.
   if (!bad.length) for (const p of mine) if (isRisky(p)) look.push(`One rule says: “${ruleSays(p)}” Only the setting that gives everybody a private space keeps that from working. Take the rule out if it is not meant so.`);
   return { at: Date.now(), rows, bad, look };
-}
-
-// ---------- the bundle ----------
-
-/** XCiteDB's own program, which comes with its client: the checkout's, or the main folder's. */
-export function cliOf(root: string, dir: string): string | undefined {
-  return [dir, root].map((d) => join(d, 'node_modules', PACKAGE, 'dist', 'cli.js')).find((f) => existsSync(f));
-}
-export const hasBundle = (dir: string): boolean => existsSync(join(dir, 'xcitedb'));
-
-/** Runs it over the checkout's bundle. The key goes in the environment, where other users of the computer do not see it. */
-export function bundle(root: string, dir: string, a: { url: string; key: string }, args: string[]): Promise<Json> {
-  const cli = cliOf(root, dir);
-  if (!cli) return Promise.reject(new Error(`${PACKAGE} is not installed here. Run npm install in this checkout first.`));
-  const env = { ...process.env, XCITEDB_URL: a.url, XCITEDB_API_KEY: a.key };
-  return new Promise((resolve, reject) => {
-    execFile(process.execPath, [cli, 'bundle', ...args, '--json'], { cwd: dir, env, timeout: 180_000, maxBuffer: 32 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
-      let out: Json | undefined;
-      try {
-        out = JSON.parse(stdout) as Json;
-      } catch {
-        /* it did not get as far as answering */
-      }
-      if (!err && out) return resolve(out);
-      const inner = (out?.error && typeof out.error === 'object' ? out.error : out) as Json | undefined;
-      const why = str(inner?.message) || str(inner?.detail) || str(out?.error) || stderr.trim().split('\n').slice(-6).join('\n') || err?.message || 'no answer';
-      reject(new Error(why.replaceAll(a.key, '…').slice(0, 2000)));
-    });
-  });
-}
-
-const KINDS: Record<string, BackendChange['kind']> = { function: 'function', function_source: 'function', policy: 'rule', trigger: 'job' };
-/** What a plan or an applied bundle says it does, in words. */
-export function planChanges(dir: string, plan: Json): BackendChange[] {
-  const out = new Map<string, BackendChange>();
-  const base = join(dir, 'xcitedb', 'control-plane');
-  const part = (area: string, name: string) => readPart(join(base, area, `${name}.json`)) ?? readPart(join(base, area, `${name}.yaml`));
-  for (const x of list(plan.applied)) {
-    const op = str(x.op);
-    if (!op || op === 'noop') continue;
-    const kind = KINDS[str(x.domain)] ?? 'setting';
-    const name = kind === 'setting' ? (str(x.domain) || str(x.id)).replace(/^settings\./, '').replace(/_/g, ' ') : str(x.id);
-    const how = /install|create/.test(op) ? 'new' : /delete|remove|uninstall|prune/.test(op) ? 'removed' : 'changed';
-    // A function's code is listed beside the function itself.
-    const had = out.get(`${kind} ${name}`);
-    if (had) continue;
-    const p = kind === 'rule' ? part('policies', name) : kind === 'job' ? part('triggers', name) : kind === 'function' ? part(`functions/${name}`, 'manifest') : undefined;
-    out.set(`${kind} ${name}`, {
-      kind,
-      name,
-      how,
-      says: p && (kind === 'rule' ? ruleSays(p) : kind === 'job' ? jobSays(p) : str(p.description) || undefined),
-      risky: (kind === 'rule' && how !== 'removed' && !!p && isRisky(p)) || undefined,
-    });
-  }
-  return [...out.values()];
-}
-
-const applying = new Map<string, Promise<BackendChange[]>>();
-/** Brings the checkout's functions and rules into its sandbox. */
-export function applyToBox(root: string, dir: string): Promise<BackendChange[]> {
-  const going = applying.get(dir);
-  if (going) return going;
-  const go = (async () => {
-    const b = boxAt(dir);
-    if (!hasBundle(dir)) throw new Error('This checkout has no ./xcitedb folder with functions or rules yet.');
-    return planChanges(dir, await bundle(root, dir, { url: b.url, key: b.secret }, ['ensure']));
-  })().finally(() => applying.delete(dir));
-  applying.set(dir, go);
-  return go;
 }
 
 /** Runs of live functions that failed in the last day. */

@@ -36,6 +36,8 @@ export interface Live {
   url: string;
   deploy: string;
   browser?: string;
+  /** The project was connected by hand, and its files are its owner's to change. */
+  own?: boolean;
 }
 interface Kept {
   /** By XCiteDB project id. */
@@ -88,6 +90,8 @@ export class Refused extends Error {
     readonly status: number,
     readonly reason: string,
     readonly fix: string,
+    /** The rule that decided, when it was one. */
+    readonly rule = '',
   ) {
     super(message);
   }
@@ -117,7 +121,7 @@ export async function ask<T = Json>(at: { url: string; key: string; headers?: Re
   }
   if (!res.ok) {
     const o = (data && typeof data === 'object' ? data : {}) as Json;
-    throw new Refused((str(o.detail) || str(o.message) || `XCiteDB answered with an error (${res.status}).`).slice(0, 600), res.status, str(o.reason) || str(o.error), str(o.fix).slice(0, 1000));
+    throw new Refused((str(o.detail) || str(o.message) || (str(o.error) && `${str(o.error)} (${res.status})`) || `XCiteDB answered with an error (${res.status}).`).slice(0, 600), res.status, str(o.reason) || str(o.error), str(o.fix).slice(0, 1000), str(o.policy_id));
   }
   return data as T;
 }
@@ -132,7 +136,7 @@ function boxName(dir: string, n: number): string {
 }
 
 /** Makes the sandbox as strict as the live project. */
-async function likeLive(live: Live, box: { url: string; key: string }): Promise<void> {
+export async function likeLive(live: Live, box: { url: string; key: string }): Promise<void> {
   const from = { url: live.url, key: live.deploy };
   const sec = await ask(from, 'GET', '/security/config');
   const iso = await ask(from, 'GET', '/security/user-isolation');
@@ -143,7 +147,7 @@ async function likeLive(live: Live, box: { url: string; key: string }): Promise<
 }
 
 /** People to try the app as. Their passwords are worth nothing outside the sandbox. */
-async function makePeople(box: { url: string; key: string }): Promise<Person[]> {
+export async function makePeople(box: { url: string; key: string }): Promise<Person[]> {
   const out: Person[] = [];
   for (const name of ['Alice', 'Bob']) {
     const p = { name, email: `${name.toLowerCase()}@example.com`, password: `Try-${randomBytes(6).toString('hex')}` };

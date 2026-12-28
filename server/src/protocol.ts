@@ -626,19 +626,12 @@ export interface BackendState {
   box?: { name: string; people: BackendPerson[]; /** It is the main checkout's: there was no room for another. */ shared?: boolean };
   /** lightshell has the key it needs to look at live data and to publish. */
   live: boolean;
+  /** The project was connected by hand: its app uses the keys in its own files, with a sandbox or without. */
+  own?: boolean;
   /** The project can be published: it looks like a web app, or was published before. */
   site?: boolean;
   /** Where it was published. */
   published?: { url: string; at: number };
-}
-
-export interface BackendFolder {
-  path: string;
-  /** The last part of the path. */
-  name: string;
-  /** Something can be read at the path itself. */
-  doc: boolean;
-  kids: boolean;
 }
 
 export interface BackendFn {
@@ -651,27 +644,104 @@ export interface BackendFn {
   last?: number;
 }
 
-export interface BackendRule {
-  id: string;
-  /** What it means, in a sentence. */
-  says: string;
-  /** Made by XCiteDB itself, not by the project. */
-  builtIn?: boolean;
-  /** Lets people who are not signed in change something. */
-  risky?: boolean;
-  /** The rule as it is stored. */
-  detail: string;
-}
-
 export type BackendWhere = 'sandbox' | 'live';
 
-export interface BackendView {
-  where: BackendWhere;
-  folders: BackendFolder[];
-  people: { id: string; name: string; email: string; seen?: string; test?: boolean }[];
-  functions: BackendFn[];
-  rules: BackendRule[];
-  jobs: { id: string; says: string }[];
+/** What a project's control plane is made of: each is a file or a folder under xcitedb/control-plane. */
+export type CpArea = 'function' | 'helper' | 'agent' | 'plugin' | 'binding' | 'policy' | 'trigger' | 'profile' | 'setting' | 'security' | 'index' | 'child' | 'key' | 'secret';
+
+/** How an element on a server stands against the checkout's files. */
+export interface CpStand {
+  /**
+   * same; new: only in the files; changed: the files differ; theirs: it was changed on the server
+   * since it was deployed; gone: it was deployed and is no longer in the files; only: it is on the
+   * server alone; blocked: XCiteDB would refuse it; unused: the file is there, and does nothing.
+   */
+  is: 'same' | 'new' | 'changed' | 'theirs' | 'gone' | 'only' | 'blocked' | 'unused';
+  why?: string;
+  fix?: string;
+  /** Something to know that stops nothing. */
+  note?: string;
+  /** When it was last deployed. */
+  at?: number;
+}
+
+export interface CpItem {
+  /** The area and the name. */
+  id: string;
+  area: CpArea;
+  name: string;
+  /** Its main file, from the checkout's folder; unset when it is only on a server. */
+  file?: string;
+  /** What it does, in a sentence. */
+  says?: string;
+  /** Lets people who are not signed in change something. */
+  risky?: boolean;
+  /** Why its file cannot be read. */
+  problem?: string;
+  sandbox?: CpStand;
+  live?: CpStand;
+}
+
+/** A server as a whole, against the files. */
+export interface CpTarget {
+  /** Why it could not be compared. */
+  error?: string;
+  /** Holds what was looked at: a deploy with it is refused when the files or the server changed since. */
+  planHash?: string;
+  /** The last deploy. */
+  at?: number;
+}
+
+/** The control plane of a checkout: its files, and how the sandbox and live stand against them. */
+export interface CpView {
+  /** The folder it is in, from the checkout's folder; unset when there is none yet. */
+  base?: string;
+  items: CpItem[];
+  sandbox?: CpTarget;
+  live?: CpTarget;
+  /** What kept it from being compared at all. */
+  problem?: string;
+  /** The project's own command for deploying, when it has one. */
+  script?: string;
+}
+
+/** A file of an element. `hash` says what it was when read, so that nobody's change is written over. */
+export interface CpFile {
+  path: string;
+  text: string;
+  hash: string;
+}
+
+/** An element, to look at or to change. */
+export interface CpPart {
+  files: CpFile[];
+  /** Where a file for it would be, when it has none. */
+  at?: string;
+  /** What each server has, for a setting without a file. */
+  sandbox?: unknown;
+  live?: unknown;
+}
+
+/** What differs between a server and the files. */
+export interface CpDiff {
+  files: { name: string; diff: string }[];
+  /** What cannot be shown, and why. */
+  note?: string;
+  /** The server's version can be brought into the files. */
+  take: boolean;
+}
+
+/** The name of a secret. No answer has a value. */
+export interface CpSecret {
+  id: string;
+  label: string;
+  used: string;
+  /** The variable that a deploy takes its value from, and whether this checkout has it. */
+  from?: string;
+  have?: boolean;
+  /** Whether it is set; unset when that is not known. */
+  sandbox?: boolean;
+  live?: boolean;
 }
 
 export interface BackendRun {
@@ -679,8 +749,93 @@ export interface BackendRun {
   ok: boolean;
   ms?: number;
   who?: string;
+  /** Who it was, as XCiteDB knows them, when it was somebody signed in. */
+  whoId?: string;
+  /** What it was called with, when it was called from here: XCiteDB does not keep that. */
+  input?: string;
   error?: string;
   logs: { at: number; level: string; text: string }[];
+}
+
+/** Something that went wrong in the backend. The same thing again and again is one. */
+export interface BackendWrong {
+  key: string;
+  kind: 'run' | 'refused' | 'error';
+  /** When it was last, and how many times it was. */
+  at: number;
+  count: number;
+  /** The function that failed, or what was asked for. */
+  what: string;
+  fn?: string;
+  text: string;
+  /** XCiteDB's own word for the reason, and what it says would help. */
+  reason?: string;
+  fix?: string;
+  who?: string;
+  whoId?: string;
+  /** Of what was refused: the data it was about, when that is known. */
+  path?: string;
+  action?: BackendAct;
+  input?: string;
+  logs: BackendRun['logs'];
+}
+export type BackendAct = 'read' | 'write' | 'delete' | 'list';
+
+/** Why somebody may or may not do something. */
+export interface BackendWhy {
+  allowed: boolean;
+  says: string;
+  /** The element that decides, when it is one. */
+  id?: string;
+  name?: string;
+  /** What that rule says. */
+  rule?: string;
+}
+
+/** The versions of a function's code that a server keeps. */
+export interface BackendVersion {
+  n: number;
+  active: boolean;
+  /** It is what the files have. */
+  mine: boolean;
+  /** When this code was first deployed from here. */
+  at?: number;
+}
+
+/** A call that is kept as a test. It is run in a session of its own, which has what the files say and nothing else. */
+export interface BackendCall {
+  /** The file it is in, and which it is there. */
+  id: string;
+  file: string;
+  name: string;
+  fn: string;
+  /** Alice or Bob; unset for somebody who is not signed in. */
+  as?: string;
+  input: string;
+  /** What should come of it, in words. */
+  expects: string;
+  /** The profile that answers for other services. */
+  outside?: string;
+  /** Why it cannot be read. */
+  problem?: string;
+}
+export interface BackendCallResult {
+  id: string;
+  ok: boolean;
+  why?: string;
+  /** What it answered. */
+  got: string;
+  ms: number;
+  logs: BackendRun['logs'];
+}
+export interface BackendCalls {
+  calls: BackendCall[];
+  /** The profiles in the files, and whether live has them as they are there: sessions take them from it. */
+  profiles: { name: string; live: 'same' | 'other' | 'none' | 'unknown' }[];
+  /** The hosts that functions may reach. */
+  hosts: string[];
+  /** Plugins, and how many of their answers are recorded. */
+  recorded: { plugin: string; count: number }[];
 }
 
 /** Who can do what, found by asking XCiteDB as each of them. */
@@ -695,7 +850,7 @@ export interface BackendCheck {
 
 /** One thing of the backend that differs, in words. */
 export interface BackendChange {
-  kind: 'function' | 'rule' | 'job' | 'setting';
+  kind: CpArea;
   name: string;
   how: 'new' | 'changed' | 'removed';
   says?: string;
@@ -752,15 +907,44 @@ export type BackendAsk =
   | { q: 'state' }
   /** Makes the checkout a sandbox and gives its app the sandbox's keys. */
   | { q: 'box' }
-  | { q: 'view'; where: BackendWhere }
-  | { q: 'folder'; where: BackendWhere; path: string }
-  | { q: 'doc'; where: BackendWhere; path: string }
+  /** The control plane, compared with the sandbox and with live; and the functions as they ran. */
+  | { q: 'compare' }
+  | { q: 'functions'; where: BackendWhere }
+  | { q: 'part'; id: string }
+  | { q: 'diff'; id: string; where: BackendWhere }
+  /** Writes a file of the control plane. An empty `hash` makes a new one. */
+  | { q: 'savePart'; path: string; text: string; hash: string }
+  /** Brings what a server has into the files. */
+  | { q: 'take'; id: string; where: BackendWhere }
+  /** Brings the files to a server. Live needs the plan that was looked at. */
+  | { q: 'deploy'; where: BackendWhere; planHash?: string; prune?: boolean; secrets?: boolean }
+  | { q: 'secrets' }
+  /** Sets a secret on a server, or clears it (null). It is written nowhere else. */
+  | { q: 'setSecret'; where: BackendWhere; id: string; value: string | null }
+  /** A key for live, for a project that has none in its files. It is kept in lightshell's own folder. */
+  | { q: 'liveKey'; key: string; url: string }
   | { q: 'runs'; where: BackendWhere; name: string }
   /** Calls a function in the sandbox, as a test person when one is named. */
   | { q: 'try'; name: string; input: string; person?: string }
+  /** Calls a function in a throwaway copy of live, as the person given: nothing it does is kept, or leaves the copy. */
+  | { q: 'tryCopy'; name: string; input: string; person?: string; code: 'live' | 'files' }
+  /** What failed and what was refused lately. */
+  | { q: 'wrong'; where: BackendWhere }
+  /** Which rule decides whether somebody may do something. `reason` is what XCiteDB said when it was refused. */
+  | { q: 'why'; where: BackendWhere; person?: string; path: string; action: BackendAct; reason?: string }
+  /** The versions of a function; what differs between one and what runs; and going back to one. */
+  | { q: 'versions'; where: BackendWhere; name: string }
+  | { q: 'versionDiff'; where: BackendWhere; name: string; n: number }
+  | { q: 'goBack'; where: BackendWhere; name: string; n: number }
+  /** The calls kept as tests, running them, keeping one, and dropping one. */
+  | { q: 'calls' }
+  | { q: 'runCalls'; ids?: string[]; record?: boolean }
+  | { q: 'keepCall'; name: string; fn: string; person?: string; input: string; needs: string[]; outside?: string; expect: 'answer' | 'works' | 'fails' }
+  | { q: 'dropCall'; id: string }
+  | { q: 'forgetAnswers' }
+  /** Brings one profile to live, where it does nothing until a session asks for it. */
+  | { q: 'putProfile'; name: string }
   | { q: 'check' }
-  /** Brings the functions and rules of the checkout's files into its sandbox. */
-  | { q: 'apply' }
   /** What of the backend is among the changed files: those given, or the checkout's uncommitted ones. */
   | { q: 'changed'; files?: { path: string; status: string }[] }
   /** What went wrong on a Browser tab's page, and showing it as a test person (null: the ordinary browser). */
@@ -782,8 +966,16 @@ export interface BackendAnswer {
   ok: boolean;
   error?: string;
   state?: BackendState;
-  view?: BackendView;
-  folders?: BackendFolder[];
+  view?: CpView;
+  functions?: BackendFn[];
+  part?: CpPart;
+  diff?: CpDiff;
+  secrets?: CpSecret[];
+  wrong?: BackendWrong[];
+  why?: BackendWhy;
+  versions?: BackendVersion[];
+  calls?: BackendCalls;
+  results?: BackendCallResult[];
   text?: string;
   runs?: BackendRun[];
   check?: BackendCheck;
@@ -928,9 +1120,10 @@ export type ClaudeEvent = ClaudeEventBody & { seq: number; ts: number };
 export interface ProjectView extends ProjectMeta {
   /**
    * `bg`: Claude tabs, the number of background tasks still running. `asks`: agent tabs, what the
-   * agent waits for the user to allow or answer, in a few words.
+   * agent waits for the user to allow or answer, in a few words. `cut`: agent tabs, when a stop of
+   * the server cut the agent's turn off, until it is taken up again or dismissed.
    */
-  tabs: (TabMeta & { busy: boolean; bg?: number; asks?: string })[];
+  tabs: (TabMeta & { busy: boolean; bg?: number; asks?: string; cut?: number })[];
 }
 
 export interface ServerInfo {
@@ -1314,6 +1507,8 @@ export type ClientMsg =
   | { type: 'complete'; proj: string; tab: string; id: number; text: string; pos: number }
   | { type: 'interrupt'; proj: string; tab: string }
   | { type: 'resize'; proj: string; tab: string; cols: number; rows: number }
+  /** Has the agents in these tabs carry on with the turns that a stop of the server cut off; with `dismiss`, only takes them off the list. */
+  | { type: 'cutResume'; tabs: { proj: string; tab: string }[]; dismiss?: boolean }
   /** Sent while the agent is working, the message is read at its next step, or when the turn ends if the agent cannot take it sooner or `wait` asks for that. */
   | { type: 'claudeSend'; proj: string; tab: string; text: string; images?: ImageData[]; wait?: boolean }
   | { type: 'claudeUnqueue'; proj: string; tab: string; id: number }

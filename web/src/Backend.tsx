@@ -1,71 +1,101 @@
-// The Backend tab: what the project keeps on XCiteDB, in the sandbox of a checkout or live. Live is
-// only looked at; what changes it is Publish. Functions and rules are files that agents write, so
-// this shows and tries them, and leaves changing them to where that is done.
+// The Backend tab: what the project's backend on XCiteDB is made of, and what of it is deployed. The
+// files of the checkout are what counts; the sandbox and live are shown as they stand against them.
+// What is changed here is changed in the files, and a deploy brings them to a server.
 
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import type { BackendChange, BackendCheck, BackendFolder, BackendFn, BackendRun, BackendView, BackendWhere, ProjectView } from '../../server/src/protocol.ts';
-import { askBackend, backendVersion, HOW_WORD, KIND_WORD, runNote, useBackend, type Backend } from './backendData.ts';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import type { BackendChange, BackendCheck, BackendWhere, CpArea, CpItem, CpStand, CpView, ProjectView } from '../../server/src/protocol.ts';
+import { askAgent, OnePart, Problem, Secrets, STAND, unsaved, type PartProps } from './BackendPart.tsx';
+import { AskWhy, Tests, Wrong } from './BackendDebug.tsx';
+import { askBackend, backendVersion, HOW_WORD, KIND_WORD, useBackend } from './backendData.ts';
 import { ago } from './Changes.tsx';
 import { conn, useConn } from './conn.ts';
 import { hub, useWant, type BackendWant } from './hub.ts';
 
 type TabView = ProjectView['tabs'][number];
-type Part = BackendWant['part'];
-const PARTS: [Part, string][] = [
-  ['data', 'Data'],
-  ['people', 'People'],
-  ['functions', 'Functions'],
-  ['rules', 'Rules'],
-];
-/** What each tab shows, kept while other tabs are on screen. */
-const kept = new Map<string, { part: Part; where: BackendWhere; pick: Partial<Record<Part, string>> }>();
+/** What each tab shows, kept while other tabs are on screen. `id` is an element, or one of the pages below. */
+interface At {
+  id?: string;
+  view?: BackendWant['view'];
+  where?: BackendWhere;
+  /** Goes up with each request, so that asking for the same again shows it again. */
+  n: number;
+  /** Looking at what a deploy to live would do. */
+  live?: boolean;
+}
+const kept = new Map<string, At>();
+const views = new Map<string, CpView>();
 
+const GROUPS: [CpArea, string][] = [
+  ['function', 'Functions'],
+  ['helper', 'Helpers'],
+  ['trigger', 'Triggers'],
+  ['agent', 'Agents'],
+  ['plugin', 'Plugins'],
+  ['binding', 'Plugin bindings'],
+  ['policy', 'Access rules'],
+  ['security', 'Security'],
+  ['setting', 'Settings'],
+  ['profile', 'Profiles'],
+  ['index', 'Indexes'],
+  ['child', 'Child projects'],
+  ['key', 'API keys'],
+];
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const Empty = ({ children }: { children: ReactNode }) => <div className="bk-empty">{children}</div>;
-const Problem = ({ text }: { text: string }) => (
-  <div className="msg error" role="alert">
-    {text}
-  </div>
-);
+const wheresOf = (v: CpView) => (['sandbox', 'live'] as const).filter((w) => v[w]);
+const off = (i: CpItem, w?: BackendWhere): boolean => (w ? [w] : (['sandbox', 'live'] as const)).some((x) => i[x] && i[x].is !== 'same');
+
+/** How a server stands, in a few words. */
+function sumUp(v: CpView, w: BackendWhere): { text: string; cls: string } {
+  if (v[w]?.error) return { text: 'could not be compared', cls: 'bad' };
+  if (v.problem) return { text: 'not compared', cls: 'bad' };
+  const n = (...is: CpStand['is'][]) => v.items.filter((i) => i[w] && is.includes(i[w].is)).length;
+  const [todo, theirs, gone, only, blocked] = [n('new', 'changed'), n('theirs'), n('gone'), n('only'), n('blocked')];
+  const said = [blocked && `${blocked} refused`, todo && `${todo} to deploy`, theirs && `${theirs} changed on the server`, gone && `${gone} to remove`, only && `${only} not in your files`].filter(Boolean);
+  return said.length ? { text: said.join(', '), cls: blocked ? 'bad' : theirs || gone ? 'warn' : todo ? 'todo' : '' } : { text: 'up to date', cls: 'ok' };
+}
 
 export function BackendPane({ proj, tab, onConnect }: { proj: string; tab: TabView; onConnect: () => void }) {
   const c = useConn();
   const dir = tab.cwd;
   const key = `${proj}#${tab.id}`;
   const st = useBackend(proj, dir);
-  const [at, setAt] = useState(() => kept.get(key) ?? { part: 'data' as Part, where: 'sandbox' as BackendWhere, pick: {} });
-  const go = (next: Partial<typeof at>) => {
-    const v = { ...at, ...next };
-    kept.set(key, v);
-    setAt(v);
-  };
-  useWant<BackendWant>(key, (w) => go({ part: w.part, where: w.where ?? 'sandbox', pick: { ...at.pick, [w.part]: w.id } }));
-  const [view, setView] = useState<BackendView | null>(null);
+  const [at, setAt] = useState<At>(() => kept.get(key) ?? { n: 0 });
+  const go = useCallback(
+    (next: Omit<At, 'n'>) =>
+      setAt((had) => {
+        const v = { ...next, n: had.n + 1 };
+        kept.set(key, v);
+        return v;
+      }),
+    [key],
+  );
+  useWant<BackendWant>(key, (w) => go({ id: w.id, view: w.view, where: w.where }));
+  const [view, setView] = useState<CpView | null>(views.get(`${proj}@${dir}`) ?? null);
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
-  const box = st?.box?.name;
-  const where: BackendWhere = at.where === 'live' && st?.live ? 'live' : 'sandbox';
-  const can = where === 'live' || !!box;
+  const [find, setFind] = useState('');
+  const [onlyOff, setOnlyOff] = useState(false);
   const asked = useRef(0);
+  const version = backendVersion(proj);
+  const connected = !!st?.connected;
   const load = useCallback(async () => {
     const n = ++asked.current;
-    const r = await askBackend(proj, dir, { q: 'view', where });
+    const r = await askBackend(proj, dir, { q: 'compare' });
     if (n !== asked.current) return;
-    setProblem(r.ok ? null : (r.error ?? 'XCiteDB did not answer.'));
-    if (r.view) setView(r.view);
-  }, [proj, dir, where]);
-  const version = backendVersion(proj);
+    if (!r.view) return setProblem(r.error ?? 'The backend could not be looked at.');
+    views.set(`${proj}@${dir}`, r.view);
+    setView(r.view);
+  }, [proj, dir]);
+  useEffect(() => setView(views.get(`${proj}@${dir}`) ?? null), [proj, dir]);
   useEffect(() => {
-    setView(null);
-    setProblem(null);
-  }, [where, dir, box]);
-  useEffect(() => {
-    if (!can || c.status !== 'online') return;
+    if (!connected || c.status !== 'online') return;
     void load();
     const again = () => void load();
     window.addEventListener('focus', again);
     return () => window.removeEventListener('focus', again);
-  }, [load, can, box, version, c.status]);
+  }, [load, connected, st?.box?.name, st?.live, version, c.status]);
 
   const make = async () => {
     setBusy('box');
@@ -75,14 +105,25 @@ export function BackendPane({ proj, tab, onConnect }: { proj: string; tab: TabVi
     if (!r.ok) setProblem(r.error ?? 'The sandbox could not be made.');
     setNote(r.note ?? null);
   };
-  const apply = async () => {
-    setBusy('apply');
-    const r = await askBackend(proj, dir, { q: 'apply' });
+  const deploy = async (where: BackendWhere, o: { planHash?: string; prune?: boolean; secrets?: boolean } = {}) => {
+    setBusy(where);
+    setProblem(null);
+    setNote(null);
+    const r = await askBackend(proj, dir, { q: 'deploy', where, ...o });
     setBusy(null);
-    if (!r.ok) return setProblem(r.error ?? 'The files could not be brought to the sandbox.');
+    void load();
+    if (!r.ok) return setProblem(r.error ?? 'It could not be deployed.');
     const n = r.changes?.length ?? 0;
-    setNote(n ? `Brought ${n} ${n === 1 ? 'change' : 'changes'} from the files.` : 'The sandbox has everything in the files already.');
+    const to = where === 'live' ? 'live' : 'the sandbox';
+    setNote(n ? `Deployed ${plural(n, 'change')} to ${to}.` : r.note ? null : `${where === 'live' ? 'Live' : 'The sandbox'} had everything already.`);
+    if (r.note) setProblem(r.note);
+    if (where === 'live') go({ id: at.id });
   };
+
+  const items = useMemo(() => {
+    const words = find.toLowerCase().split(/\s+/).filter(Boolean);
+    return (view?.items ?? []).filter((i) => (!onlyOff || off(i)) && words.every((w) => `${i.name} ${i.id} ${i.says ?? ''} ${KIND_WORD[i.area]}`.toLowerCase().includes(w)));
+  }, [view, find, onlyOff]);
 
   if (!st) return <div className="bk"><Empty>Looking at the backend…</Empty></div>;
   if (!st.connected)
@@ -97,298 +138,407 @@ export function BackendPane({ proj, tab, onConnect }: { proj: string; tab: TabVi
         </Empty>
       </div>
     );
-  if (!can)
-    return (
-      <div className="bk">
-        <Empty>
-          <h2>Make a safe place to try things</h2>
-          <p>
-            A sandbox is a separate, empty copy of the backend for this checkout, with two made-up people in it. Nothing you or an agent do there reaches live data.
-          </p>
-          <p className="muted">The key that can change live data moves from the project's files to lightshell's own folder.</p>
-          {problem && <Problem text={problem} />}
-          <button className="primary" disabled={!!busy} onClick={() => void make()}>
-            {busy ? 'Making it…' : 'Make a sandbox'}
-          </button>
-          {st.live && (
-            <button className="link" onClick={() => go({ where: 'live' })}>
-              Look at live data
-            </button>
-          )}
-        </Empty>
-      </div>
-    );
+  if (!view) return <div className="bk">{problem ? <Empty><Problem text={problem} /></Empty> : <Empty>Comparing your files with what is deployed…</Empty>}</div>;
 
-  const pick = at.pick[at.part];
-  const choose = (id: string | undefined) => go({ pick: { ...at.pick, [at.part]: id } });
-  const common = { proj, dir, where, st };
+  const p: PartProps = { proj, dir, st, version, back: () => go({}) };
+  const item = view.items.find((i) => i.id === at.id);
+  const wheres = wheresOf(view);
+  const nOff = view.items.filter((i) => off(i)).length;
+  const page = at.live && st.live ? 'live' : item ? 'item' : at.id === 'secrets' || at.id === 'check' || at.id === 'wrong' || at.id === 'tests' ? at.id : 'status';
+  const node = (id: string | undefined, label: ReactNode, title?: string) => (
+    <button className={`bk-node${(id ?? '') === (page === 'status' ? '' : page === 'live' ? ' ' : (at.id ?? '')) ? ' current' : ''}`} title={title} onClick={() => go({ id })}>
+      {label}
+    </button>
+  );
   return (
     <div className="bk">
       <div className="bk-bar">
-        <div className="seg" role="tablist" aria-label="Parts of the backend">
-          {PARTS.map(([id, label]) => (
-            <button key={id} role="tab" aria-selected={at.part === id} aria-pressed={at.part === id} onClick={() => go({ part: id })}>
-              {label}
-            </button>
-          ))}
-        </div>
-        <span className="grow" />
-        {where === 'sandbox' && (at.part === 'functions' || at.part === 'rules') && (
-          <button className="ghost small" disabled={!!busy} title="Brings the functions and rules in this checkout's files to the sandbox" onClick={() => void apply()}>
-            {busy === 'apply' ? 'Updating…' : 'Update from files'}
-          </button>
-        )}
-        <button className="ghost small" title="Read it again" aria-label="Read it again" onClick={() => void load()}>
-          ↻
-        </button>
-        {st.live && (
-          <div className="seg" role="group" aria-label="Which data">
-            <button aria-pressed={where === 'sandbox'} onClick={() => go({ where: 'sandbox' })}>
-              Sandbox
-            </button>
-            <button className="live" aria-pressed={where === 'live'} title="The published app's data. It can be looked at here, not changed." onClick={() => go({ where: 'live' })}>
-              Live
-            </button>
-          </div>
-        )}
-      </div>
-      {where === 'live' && <div className="bk-live">Live data, to look at only. Publish is what changes functions and rules here.</div>}
-      {st.box?.shared && where === 'sandbox' && <div className="bk-live quiet">This sandbox is shared with another checkout.</div>}
-      {(problem || note) && (
-        <div className="bk-said">
-          {problem ? <Problem text={problem} /> : <span className="muted">{note}</span>}
-          <button className="x" aria-label="Dismiss" onClick={() => (setProblem(null), setNote(null))}>
-            ×
-          </button>
-        </div>
-      )}
-      {!view ? (
-        !problem && <Empty>Reading…</Empty>
-      ) : at.part === 'data' ? (
-        <Data key={where + box + version} {...common} view={view} pick={pick} choose={choose} />
-      ) : at.part === 'people' ? (
-        <People {...common} view={view} />
-      ) : at.part === 'functions' ? (
-        <Functions {...common} view={view} pick={pick} choose={choose} reload={load} />
-      ) : (
-        <Rules {...common} view={view} pick={pick} version={version} />
-      )}
-    </div>
-  );
-}
-
-interface Common {
-  proj: string;
-  dir: string;
-  where: BackendWhere;
-  st: Backend;
-  view: BackendView;
-}
-
-/** Asking for something to be made: the way everything here comes to be. */
-const ask = (dir: string, text: string, title: string, notes?: { title: string; text: string }[]) => hub.askClaude(text, { cwd: dir, title, notes });
-
-// ---------- data ----------
-
-function Folder({ f, depth, pick, choose, kids, open, toggle }: { f: BackendFolder; depth: number; pick?: string; choose: (id: string) => void; kids: Map<string, BackendFolder[]>; open: Set<string>; toggle: (f: BackendFolder) => void }) {
-  const shown = open.has(f.path);
-  return (
-    <li>
-      <button
-        className={`bk-node${pick === f.path ? ' current' : ''}`}
-        style={{ paddingLeft: 10 + depth * 14 }}
-        aria-expanded={f.kids ? shown : undefined}
-        onClick={() => {
-          if (f.doc) choose(f.path);
-          if (f.kids && (!f.doc || pick === f.path || !shown)) toggle(f);
-        }}
-      >
-        <span className="caret" aria-hidden="true">
-          {f.kids ? (shown ? '▾' : '▸') : ''}
-        </span>
-        {f.name}
-      </button>
-      {shown && (
-        <ul>
-          {(kids.get(f.path) ?? []).map((k) => (
-            <Folder key={k.path} f={k} depth={depth + 1} pick={pick} choose={choose} kids={kids} open={open} toggle={toggle} />
-          ))}
-          {!kids.has(f.path) && <li className="muted bk-node">…</li>}
-        </ul>
-      )}
-    </li>
-  );
-}
-
-function Data({ proj, dir, where, view, pick, choose }: Common & { pick?: string; choose: (id: string | undefined) => void }) {
-  const [kids, setKids] = useState(() => new Map<string, BackendFolder[]>());
-  const [open, setOpen] = useState(() => new Set<string>());
-  const [doc, setDoc] = useState<{ path: string; text?: string; error?: string } | null>(null);
-  const read = async (path: string) => {
-    const r = await askBackend(proj, dir, { q: 'folder', where, path });
-    if (!r.ok) conn.fail(r.error ?? 'That folder could not be read.');
-    setKids((m) => new Map(m).set(path, r.folders ?? []));
-  };
-  const toggle = (f: BackendFolder) => {
-    const next = new Set(open);
-    if (next.has(f.path)) next.delete(f.path);
-    else {
-      next.add(f.path);
-      void read(f.path);
-    }
-    setOpen(next);
-  };
-  // The folders on the way to the document that is shown are open.
-  useEffect(() => {
-    if (!pick) return setDoc(null);
-    const up = pick.split('/').slice(1, -1).map((_, i, all) => `/${all.slice(0, i + 1).join('/')}`);
-    setOpen((o) => new Set([...o, ...up]));
-    for (const p of up) if (!kids.has(p)) void read(p);
-    let off = false;
-    setDoc({ path: pick });
-    void askBackend(proj, dir, { q: 'doc', where, path: pick }).then((r) => !off && setDoc({ path: pick, text: r.text, error: r.ok ? undefined : r.error }));
-    return () => {
-      off = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pick, where]);
-  if (!view.folders.length)
-    return (
-      <Empty>
-        <h2>No data yet</h2>
-        <p>What your app saves shows up here.</p>
-        {where === 'sandbox' && (
-          <button className="ghost bordered" onClick={() => ask(dir, 'Add a few realistic examples of the data this app works with to the sandbox, so that I can see its pages filled.', 'Add example data')}>
-            Ask for example data
-          </button>
-        )}
-      </Empty>
-    );
-  return (
-    <div className={`bk-two${pick ? ' picked' : ''}`}>
-      <ul className="bk-list" aria-label="Data">
-        {view.folders.map((f) => (
-          <Folder key={f.path} f={f} depth={0} pick={pick} choose={choose} kids={kids} open={open} toggle={toggle} />
-        ))}
-      </ul>
-      <div className="bk-one">
-        {!doc ? (
-          <Empty>Pick something on the left to see it.</Empty>
-        ) : (
-          <>
-            <div className="bk-head">
-              <button className="ghost small bk-back" onClick={() => choose(undefined)}>
-                ← All
+        {(['sandbox', 'live'] as const).map((w) => {
+          const s = view[w] && sumUp(view, w);
+          return (
+            <div key={w} className="bk-target">
+              <button className="bk-sum" title="Shows everything that differs" onClick={() => go({})}>
+                <b>{w === 'live' ? 'Live' : 'Sandbox'}</b> <span className={s?.cls ?? 'muted'}>{s ? s.text : w === 'live' ? 'no key' : 'none yet'}</span>
               </button>
-              <h2>{doc.path}</h2>
-              <span className="grow" />
-              {doc.text !== undefined && where === 'sandbox' && (
-                <button className="ghost bordered small" title="Writes a message about it for an agent, for you to finish and send" onClick={() => ask(dir, 'What I want: ', 'About some data', [{ title: doc.path, text: `The document ${doc.path} in the sandbox:\n\`\`\`json\n${doc.text!.slice(0, 8000)}\n\`\`\`` }])}>
-                  Ask about this
+              {w === 'sandbox' && st.box && view.base && (
+                <button className="ghost bordered small" disabled={!!busy || !!view.problem} title="Brings this checkout's files to its sandbox. Live is not touched" onClick={() => void deploy('sandbox')}>
+                  {busy === 'sandbox' ? 'Deploying…' : 'Deploy to sandbox'}
+                </button>
+              )}
+              {w === 'live' && st.live && view.base && (
+                <button className="ghost bordered small" disabled={!!busy || !!view.problem || !!view.live?.error} title="Shows what would change on live first" onClick={() => go({ id: at.id, live: true })}>
+                  {busy === 'live' ? 'Deploying…' : 'Deploy to live…'}
                 </button>
               )}
             </div>
-            {doc.error ? <Problem text={doc.error} /> : <pre className="bk-doc">{doc.text ?? 'Reading…'}</pre>}
-          </>
+          );
+        })}
+        <span className="grow" />
+        <button className="ghost small" title="Compare again" aria-label="Compare again" onClick={() => void load()}>
+          ↻
+        </button>
+      </div>
+      {(problem || view.problem || note) && (
+        <div className="bk-said" aria-live="polite">
+          {problem || view.problem ? <Problem text={problem ?? view.problem!} /> : <span className="muted">{note}</span>}
+          {(problem || note) && (
+            <button className="x" aria-label="Dismiss" onClick={() => (setProblem(null), setNote(null))}>
+              ×
+            </button>
+          )}
+        </div>
+      )}
+      <div className={`bk-two${page === 'status' ? '' : ' picked'}`}>
+        <div className="bk-side">
+          <div className="bk-find-bar">
+            <input type="search" value={find} placeholder="Find" aria-label="Find in the backend" onChange={(e) => setFind(e.target.value)} />
+            {nOff > 0 && (
+              <button className="ghost small" aria-pressed={onlyOff} title="Only what is not the same everywhere" onClick={() => setOnlyOff(!onlyOff)}>
+                Differs ({nOff})
+              </button>
+            )}
+          </div>
+          <div className="bk-list" role="navigation" aria-label="The backend">
+            {!find && !onlyOff && (
+              <>
+                {node(undefined, 'What is deployed')}
+                {node('secrets', 'Secrets')}
+                {(st.box || st.live) && node('check', 'Who can do what')}
+                {(st.box || st.live) && node('wrong', 'What went wrong')}
+                {(st.box || st.live) && node('tests', 'Tests')}
+              </>
+            )}
+            {GROUPS.map(([area, title]) => {
+              const own = items.filter((i) => i.area === area && (i.file || i.sandbox || i.live));
+              const unset = onlyOff ? [] : items.filter((i) => i.area === area && !own.includes(i));
+              if (!own.length && !unset.length) return null;
+              const list = [...own, ...(find ? unset : [])];
+              return (
+                <details key={area} open={!!find || onlyOff || own.length <= 40 || own.some((i) => i === item) || undefined}>
+                  <summary>
+                    {title} <span className="muted">{own.length || ''}</span>
+                  </summary>
+                  <ul>
+                    {list.map((i) => (
+                      <Row key={i.id} i={i} wheres={wheres} current={i === item && page === 'item'} dirty={unsaved(dir, i.id)} pick={() => go({ id: i.id })} />
+                    ))}
+                  </ul>
+                  {!find && unset.length > 0 && (
+                    <details className="bk-unset" open={unset.some((i) => i === item) || undefined}>
+                      <summary className="muted">{own.length ? `${unset.length} more that can be set` : `${unset.length} that can be set`}</summary>
+                      <ul>
+                        {unset.map((i) => (
+                          <Row key={i.id} i={i} wheres={[]} current={i === item && page === 'item'} dirty={unsaved(dir, i.id)} pick={() => go({ id: i.id })} />
+                        ))}
+                      </ul>
+                    </details>
+                  )}
+                </details>
+              );
+            })}
+            {!items.length && <div className="bk-sub">{find ? 'Nothing is called that.' : 'Nothing yet.'}</div>}
+          </div>
+        </div>
+        {page === 'live' ? (
+          <ToLive key={at.n} {...p} back={() => go({ id: at.id })} view={view} busy={busy === 'live'} deploy={(o) => void deploy('live', o)} open={(id) => go({ id })} />
+        ) : page === 'item' ? (
+          <OnePart key={`${item!.id} ${at.n}`} {...p} item={item!} view={at.view} busy={!!busy} deploy={() => void deploy('sandbox')} onLive={() => go({ id: item!.id, live: true })} onCheck={() => go({ id: 'check' })} />
+        ) : page === 'secrets' ? (
+          <Secrets {...p} />
+        ) : page === 'check' ? (
+          <Check {...p} open={go} />
+        ) : page === 'wrong' ? (
+          <Wrong key={at.n} {...p} where={at.where} open={go} />
+        ) : page === 'tests' ? (
+          <Tests {...p} base={view.base} open={go} />
+        ) : (
+          <Status {...p} view={view} busy={busy} make={() => void make()} open={(id) => go({ id })} />
         )}
       </div>
     </div>
   );
 }
 
-// ---------- people ----------
-
-function People({ view, where, st }: Common) {
-  const mine = (p: BackendView['people'][number]) => where === 'sandbox' && st.box?.people.some((x) => x.email === p.email);
-  if (!view.people.length) return <Empty>{where === 'live' ? 'Nobody has signed up yet.' : 'Nobody is here.'}</Empty>;
+function Row({ i, wheres, current, dirty, pick }: { i: CpItem; wheres: BackendWhere[]; current: boolean; dirty: boolean; pick: () => void }) {
   return (
-    <div className="bk-page">
-      {where === 'sandbox' && <p className="muted">Made-up people to see the app as. They exist only in this sandbox.</p>}
-      <ul className="bk-rows">
-        {view.people.map((p) => (
-          <li key={p.id}>
-            <span className="bk-face" aria-hidden="true">
-              {(p.name || '?')[0].toUpperCase()}
-            </span>
-            <div>
-              <b>{p.name}</b>
-              <span className="muted">
-                {p.email}
-                {p.seen ? ` · seen ${ago(Date.parse(p.seen))}` : ''}
-              </span>
-            </div>
-            {mine(p) && (
-              <button className="ghost bordered small" title={`Shows the Browser tab as ${p.name}, in a browser of their own`} onClick={() => hub.showAs(p.name)}>
-                See the app as {p.name}
-              </button>
-            )}
-          </li>
+    <li>
+      <button className={`bk-node${current ? ' current' : ''}`} title={i.says} onClick={pick}>
+        <span className="bk-name">
+          {i.name}
+          {dirty && <span title="Not saved"> •</span>}
+        </span>
+        {i.problem && <span className="bk-mark bad" title={i.problem}>✕</span>}
+        {wheres.map((w) => (
+          <span key={w} className={`bk-mark ${i[w] ? STAND[i[w].is].cls : ''}`} title={i[w] ? `${w === 'live' ? 'Live' : 'Sandbox'}: ${STAND[i[w].is].word}` : undefined}>
+            {i[w] ? STAND[i[w].is].mark : ''}
+          </span>
         ))}
-      </ul>
-    </div>
-  );
-}
-
-// ---------- functions ----------
-
-function RunLine({ r, name, dir, input, fresh }: { r: BackendRun; name: string; dir: string; input?: string; fresh?: boolean }) {
-  const [open, setOpen] = useState(!!fresh);
-  return (
-    <li className={r.ok ? '' : 'bad'}>
-      <button className="bk-run" aria-expanded={open} onClick={() => setOpen(!open)}>
-        <span className="caret" aria-hidden="true">
-          {open ? '▾' : '▸'}
-        </span>
-        <b>{r.ok ? 'Worked' : 'Failed'}</b>
-        <span className="muted">
-          {[ago(r.at), r.who && `as ${r.who}`, r.ms !== undefined && `${r.ms} ms`].filter(Boolean).join(' · ')}
-          {!open && r.error ? ` · ${r.error.split('\n')[0]}` : ''}
-        </span>
       </button>
-      {open && (
-        <div className="bk-run-body">
-          {r.error && <pre className="err">{r.error}</pre>}
-          {r.logs.length > 0 ? (
-            <pre>{r.logs.map((l) => `${new Date(l.at).toLocaleTimeString()}  ${l.level === 'info' ? '' : `${l.level}: `}${l.text}`).join('\n')}</pre>
-          ) : (
-            <span className="muted">It logged nothing.</span>
-          )}
-          {!r.ok && (
-            <button className="ghost bordered small" title="Writes a message for an agent with the error and the log; nothing is sent until you send it" onClick={() => ask(dir, 'Find out why this fails and fix the cause.', `Fix ${name}`, [{ title: `${name} failed`, text: runNote(name, r, input) }])}>
-              Fix this
-            </button>
-          )}
-        </div>
-      )}
     </li>
   );
 }
 
-const inputs = new Map<string, string>();
+// ---------- what is deployed ----------
 
-function OneFunction({ proj, dir, where, st, f, back, reload }: Omit<Common, 'view'> & { f: BackendFn; back: () => void; reload: () => Promise<void> }) {
-  const [runs, setRuns] = useState<BackendRun[] | null>(null);
-  const [problem, setProblem] = useState<string | null>(null);
-  const [trying, setTrying] = useState(false);
-  const [input, setInput] = useState(inputs.get(f.name) ?? '{}');
-  const [person, setPerson] = useState(st.box?.people[0]?.name ?? '');
-  const [got, setGot] = useState<{ text: string; run: BackendRun; input: string } | null>(null);
+const KINDS: { is: CpStand['is'][]; title: string; about?: string }[] = [
+  { is: ['blocked'], title: 'XCiteDB would refuse' },
+  { is: ['theirs'], title: 'Changed on the server since it was deployed', about: 'A deploy puts your files in place of it. Open one to see what was changed, and to take it into your files instead.' },
+  { is: ['new'], title: 'Not deployed yet' },
+  { is: ['changed'], title: 'Changed in your files' },
+  { is: ['gone'], title: 'Deployed, and no longer in your files' },
+  { is: ['only'], title: 'On the server, not in your files', about: 'Made there by hand, or left from before. A deploy leaves it alone. Open one to bring it into your files.' },
+  { is: ['unused'], title: 'Files that do nothing' },
+];
+
+/** The elements in one state, each a way to it. Of many, first how many there are of each kind. */
+function Those({ items, where, open }: { items: CpItem[]; where: BackendWhere; open: (id: string) => void }) {
+  const one = (i: CpItem) => (
+    <li key={i.id}>
+      <button className="link" onClick={() => open(i.id)}>
+        {KIND_WORD[i.area]} {i.name}
+      </button>
+      {i.risky && <span className="badge bad">open to everybody</span>}
+      {i[where]!.why || i[where]!.fix ? <span className="muted"> {[i[where]!.why, i[where]!.fix].filter(Boolean).join(' ')}</span> : null}
+    </li>
+  );
+  if (items.length <= 12) return <ul>{items.map(one)}</ul>;
+  return (
+    <ul>
+      {GROUPS.map(([a, title]) => [title, items.filter((i) => i.area === a)] as const)
+        .filter(([, l]) => l.length)
+        .map(([title, l]) =>
+          l.length <= 3 ? (
+            l.map(one)
+          ) : (
+            <li key={title}>
+              <details>
+                <summary>
+                  {l.length} {title.toLowerCase()}
+                </summary>
+                <ul>{l.map(one)}</ul>
+              </details>
+            </li>
+          ),
+        )}
+    </ul>
+  );
+}
+function Differing({ view, where, open, skip = [] }: { view: CpView; where: BackendWhere; open: (id: string) => void; skip?: CpStand['is'][] }) {
+  return (
+    <>
+      {KINDS.filter((k) => !k.is.some((x) => skip.includes(x))).map((k) => {
+        const items = view.items.filter((i) => i[where] && k.is.includes(i[where].is));
+        return items.length ? (
+          <div key={k.title} className="bk-kind">
+            <h4>{k.title}</h4>
+            {k.about && <p className="muted">{k.about}</p>}
+            <Those items={items} where={where} open={open} />
+          </div>
+        ) : null;
+      })}
+    </>
+  );
+}
+
+function Status({ proj, dir, st, view, busy, make, open }: PartProps & { view: CpView; busy: string | null; make: () => void; open: (id: string) => void }) {
+  const nothing = !view.items.some((i) => i.file || i.sandbox || i.live);
+  const section = (w: BackendWhere) => {
+    const t = view[w];
+    if (!t) return null;
+    const s = sumUp(view, w);
+    return (
+      <>
+        <p>
+          {t.error || view.problem ? null : s.cls === 'ok' ? (nothing ? 'Nothing is there yet.' : 'It has what your files say.') : null}
+          {t.at && !t.error && !view.problem ? <span className="muted"> Last deployed {ago(t.at)}.</span> : null}
+        </p>
+        {t.error && <Problem text={t.error} />}
+        {!t.error && <Differing view={view} where={w} open={open} />}
+      </>
+    );
+  };
+  return (
+    <div className="bk-one bk-status">
+      {nothing && (
+        <section>
+          <h2>Nothing in it yet</h2>
+          <p>Functions, access rules and settings of the backend are files in an xcitedb folder. An agent writes them, or you start with a setting on the left.</p>
+          <div className="wk-row">
+            <button className="ghost bordered small" onClick={() => askAgent(dir, 'Add a backend function that ', 'Add a function')}>
+              Ask for a function
+            </button>
+          </div>
+        </section>
+      )}
+      <section>
+        <h2>
+          Sandbox {st.box && <small className="muted">{st.box.name}</small>}
+        </h2>
+        {st.box ? (
+          <>
+            {st.box.shared && <p className="muted">It is shared with another checkout.</p>}
+            {st.own && <p className="muted">Your app uses the keys in its own files, not this sandbox. It is for deploying to and trying functions in.</p>}
+            {section('sandbox')}
+          </>
+        ) : (
+          <>
+            <p>
+              A separate, empty copy of the backend for this checkout, with two made-up people in it. Deploy there first and try things, with nothing reaching live.
+              {!st.own && st.connected && ' The app here then uses it too, and the key that can change live moves out of the project’s files.'}
+            </p>
+            {st.own && !st.live ? (
+              <p className="muted">lightshell needs the live key below to make one.</p>
+            ) : (
+              <button className="primary small" disabled={!!busy} onClick={make}>
+                {busy === 'box' ? 'Making it…' : 'Make a sandbox'}
+              </button>
+            )}
+          </>
+        )}
+      </section>
+      <section>
+        <h2>
+          Live {st.live && st.server && <small className="muted">{st.server.replace(/^https?:\/\//, '')}</small>}
+        </h2>
+        {st.live ? section('live') : <LiveKey proj={proj} dir={dir} server={st.server} />}
+      </section>
+    </div>
+  );
+}
+
+/** For a project whose files have no key that reaches live. */
+function LiveKey({ proj, dir, server }: { proj: string; dir: string; server?: string }) {
+  const [key, setKey] = useState('');
+  const [url, setUrl] = useState(server ?? 'https://xcitedb.net');
   const [busy, setBusy] = useState(false);
-  const read = useCallback(async () => {
-    const r = await askBackend(proj, dir, { q: 'runs', where, name: f.name });
-    if (r.ok) setRuns(r.runs ?? []);
-    else setProblem(r.error ?? null);
-  }, [proj, dir, where, f.name]);
-  useEffect(() => void read(), [read, f.last, f.runs]);
+  const [problem, setProblem] = useState<string | null>(null);
+  return (
+    <form
+      className="bk-key"
+      onSubmit={(e) => {
+        e.preventDefault();
+        setBusy(true);
+        void askBackend(proj, dir, { q: 'liveKey', key, url }).then((r) => {
+          setBusy(false);
+          setProblem(r.ok ? null : (r.error ?? 'It did not work.'));
+        });
+      }}
+    >
+      <p>The files of this project have no live secret key, so what is deployed there cannot be compared. You can give lightshell one: it is kept in lightshell's own folder, out of reach of the project and its agents.</p>
+      <label>
+        Live secret key
+        <input type="password" autoComplete="off" value={key} placeholder="sk_live_…" onChange={(e) => setKey(e.target.value)} />
+      </label>
+      <label>
+        XCiteDB server
+        <input value={url} spellCheck={false} onChange={(e) => setUrl(e.target.value)} />
+      </label>
+      {problem && <Problem text={problem} />}
+      <button className="ghost bordered small" disabled={busy || !key.trim()}>
+        {busy ? 'Trying it…' : 'Use this key'}
+      </button>
+    </form>
+  );
+}
+
+// ---------- to live ----------
+
+function ToLive({ proj, dir, back, view, busy, deploy, open }: PartProps & { view: CpView; busy: boolean; deploy: (o: { planHash?: string; prune?: boolean; secrets?: boolean }) => void; open: (id: string) => void }) {
+  const [prune, setPrune] = useState(false);
+  const [names, setNames] = useState<{ set: string[]; again: string[] } | null>(null);
+  const [send, setSend] = useState(false);
+  // What was looked at is what is deployed, even if the list behind it is read again meanwhile.
+  const [seen, setSeen] = useState(view);
+  useEffect(() => {
+    void askBackend(proj, dir, { q: 'secrets' }).then((r) => {
+      const have = (r.secrets ?? []).filter((s) => s.from && s.have);
+      const set = have.filter((s) => !s.live).map((s) => s.label);
+      setNames({ set, again: have.filter((s) => s.live).map((s) => s.label) });
+      setSend(set.length > 0);
+    });
+  }, [proj, dir]);
+  const stale = view.live?.planHash !== seen.live?.planHash;
+  const n = (...is: CpStand['is'][]) => seen.items.filter((i) => i.live && is.includes(i.live.is));
+  const todo = n('new', 'changed', 'theirs');
+  const gone = n('gone');
+  const behind = seen.sandbox && !seen.sandbox.error ? seen.items.filter((i) => i.live && ['new', 'changed', 'theirs'].includes(i.live.is) && i.sandbox && i.sandbox.is !== 'same') : [];
+  const files = [...(names?.set ?? []), ...(names?.again ?? [])];
+  return (
+    <div className="bk-one bk-status">
+      <div className="bk-head">
+        <button className="ghost small" onClick={back}>
+          ← Back
+        </button>
+        <h2>Deploy to live</h2>
+      </div>
+      {todo.length || gone.length || n('blocked').length ? (
+        <p>This changes the backend that people use now. Data stays as it is.</p>
+      ) : (
+        <p>Live has everything that is in your files.</p>
+      )}
+      {behind.length > 0 && <p className="bk-warn">{behind.length === 1 ? `${behind[0].name} is` : `${behind.length} of these are`} not deployed to the sandbox as they are now, so nobody has tried them there.</p>}
+      <Differing view={seen} where="live" open={open} skip={['only', 'unused']} />
+      {gone.length > 0 && (
+        <label className="bk-tick">
+          <input type="checkbox" checked={prune} onChange={(e) => setPrune(e.target.checked)} />
+          <span>
+            Remove from live what is no longer in the files
+            <small className="muted">Left unticked, it stays there and is counted as made by hand from then on.</small>
+          </span>
+        </label>
+      )}
+      {files.length > 0 && (
+        <label className="bk-tick">
+          <input type="checkbox" checked={send} onChange={(e) => setSend(e.target.checked)} />
+          <span>
+            Set the secrets that this checkout has values for: {files.join(', ')}
+            {names!.again.length > 0 && <small className="muted">This replaces the live value of {names!.again.join(', ')}.</small>}
+          </span>
+        </label>
+      )}
+      {stale ? (
+        <div className="wk-row">
+          <span className="bk-warn">The files or live changed since you opened this.</span>
+          <button className="primary small" onClick={() => setSeen(view)}>
+            Look again
+          </button>
+        </div>
+      ) : (
+        (todo.length > 0 || gone.length > 0 || n('blocked').length > 0 || send) && (
+          <div className="wk-row">
+            <button className="primary" disabled={busy || !names || !seen.live?.planHash} onClick={() => deploy({ planHash: seen.live!.planHash, prune, secrets: send })}>
+              {busy ? 'Deploying to live…' : 'Deploy to live'}
+            </button>
+          </div>
+        )
+      )}
+      {view.script && (
+        <p className="muted">
+          This project has a deploy command of its own, <code>{view.script}</code>, which may do more, such as building functions first.{' '}
+          <button className="link" title="Puts it in the command line of a shell tab, for you to run" onClick={() => conn.send({ type: 'shellReveal', proj, text: view.script! })}>
+            Put it in a shell tab
+          </button>
+        </p>
+      )}
+    </div>
+  );
+}
+
+// ---------- who can do what ----------
+
+function Check({ open, ...p }: PartProps & { open: (to: BackendWant) => void }) {
+  const { proj, dir, st, version, back } = p;
+  const [check, setCheck] = useState<BackendCheck | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  // What was found before the rules changed says nothing any more.
+  useEffect(() => setCheck(null), [version, dir]);
   const run = async () => {
     setBusy(true);
-    setProblem(null);
-    const r = await askBackend(proj, dir, { q: 'try', name: f.name, input, person: person || undefined });
+    const r = await askBackend(proj, dir, { q: 'check' });
     setBusy(false);
-    if (!r.ok || !r.runs) return setProblem(r.error ?? 'It could not be called.');
-    setGot({ text: r.text ?? '', run: r.runs[0], input });
-    void read();
-    void reload();
+    setProblem(r.ok ? null : (r.error ?? 'It could not be checked.'));
+    if (r.check) setCheck(r.check);
   };
   return (
     <div className="bk-one">
@@ -396,118 +546,22 @@ function OneFunction({ proj, dir, where, st, f, back, reload }: Omit<Common, 'vi
         <button className="ghost small bk-back" onClick={back}>
           ← All
         </button>
-        <h2>{f.name}</h2>
+        <h2>Who can do what</h2>
         <span className="grow" />
-        <button className="ghost small" onClick={() => conn.send({ type: 'fsReveal', proj, path: `xcitedb/control-plane/functions/${f.name}`, base: dir })}>
-          Open its files
-        </button>
-        {where === 'sandbox' && !trying && (
-          <button className="primary small" onClick={() => setTrying(true)}>
-            Try it
+        {st.box && (
+          <button className={`${check ? 'ghost bordered' : 'primary'} small`} disabled={busy} onClick={() => void run()}>
+            {busy ? 'Trying…' : check ? 'Check again' : 'Check it in the sandbox'}
           </button>
         )}
       </div>
-      {f.about && <p>{f.about}</p>}
-      {trying && (
-        <form
-          className="bk-try"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void run();
-          }}
-        >
-          <label>
-            Input, as JSON
-            <textarea
-              rows={Math.min(10, Math.max(3, input.split('\n').length))}
-              value={input}
-              spellCheck={false}
-              onChange={(e) => {
-                setInput(e.target.value);
-                inputs.set(f.name, e.target.value);
-              }}
-            />
-          </label>
-          <div className="wk-row">
-            <label className="bk-as">
-              as{' '}
-              <select value={person} onChange={(e) => setPerson(e.target.value)}>
-                {st.box?.people.map((p) => <option key={p.name}>{p.name}</option>)}
-                <option value="">somebody not signed in</option>
-              </select>
-            </label>
-            <span className="grow" />
-            <button className="primary small" disabled={busy}>
-              {busy ? 'Running…' : 'Run'}
-            </button>
-          </div>
-          {got && (
-            <div aria-live="polite">
-              {got.run.ok ? <pre className="bk-doc">{got.text || '(no answer)'}</pre> : null}
-              <ul className="bk-runs">
-                <RunLine key={got.run.at} r={got.run} name={f.name} dir={dir} input={got.input} fresh />
-              </ul>
-            </div>
-          )}
-        </form>
-      )}
+      {st.box && <p className="muted">Tries to read, change and delete data in the sandbox as somebody who is not signed in, and as one person with another's data. The sandbox follows the rules that were deployed to it.</p>}
       {problem && <Problem text={problem} />}
-      <h3>Latest runs</h3>
-      {!runs ? (
-        !problem && <div className="muted">Reading…</div>
-      ) : runs.length ? (
-        <ul className="bk-runs">
-          {runs.map((r, i) => (
-            <RunLine key={`${r.at}-${i}`} r={r} name={f.name} dir={dir} />
-          ))}
-        </ul>
-      ) : (
-        <div className="muted">It has not run yet.</div>
-      )}
+      {check && <Access check={check} dir={dir} />}
+      <AskWhy {...p} open={open} />
     </div>
   );
 }
 
-function Functions({ view, pick, choose, reload, ...rest }: Common & { pick?: string; choose: (id: string | undefined) => void; reload: () => Promise<void> }) {
-  const f = view.functions.find((x) => x.name === pick);
-  if (!view.functions.length && !view.jobs.length)
-    return (
-      <Empty>
-        <h2>No functions yet</h2>
-        <p>A function is code that runs on the backend: to check something, to work with data people may not touch themselves, or to call another service.</p>
-        {rest.where === 'sandbox' && (
-          <button className="ghost bordered" onClick={() => ask(rest.dir, 'Add a backend function that ', 'Add a function')}>
-            Ask for one
-          </button>
-        )}
-      </Empty>
-    );
-  return (
-    <div className={`bk-two${f ? ' picked' : ''}`}>
-      <ul className="bk-list" aria-label="Functions">
-        {view.functions.map((x) => (
-          <li key={x.name}>
-            <button className={`bk-node tall${x === f ? ' current' : ''}`} onClick={() => choose(x.name)}>
-              <span>{x.name}</span>
-              <span className={x.failed ? 'bad' : 'muted'}>{x.failed ? `${x.failed} of ${x.runs} runs failed` : x.last ? `ran ${ago(x.last)}` : 'not run yet'}</span>
-            </button>
-          </li>
-        ))}
-        {view.jobs.length > 0 && <li className="bk-sub">Runs by itself</li>}
-        {view.jobs.map((j) => (
-          <li key={j.id} className="bk-job">
-            {j.says}
-          </li>
-        ))}
-      </ul>
-      {f ? <OneFunction key={f.name + rest.where} {...rest} f={f} back={() => choose(undefined)} reload={reload} /> : <div className="bk-one"><Empty>Pick a function to try it, or to see how its runs went.</Empty></div>}
-    </div>
-  );
-}
-
-// ---------- rules ----------
-
-const TAB_OF: Partial<Record<BackendChange['kind'], Part>> = { function: 'functions', rule: 'rules', job: 'functions' };
 /** What of the backend is among changed files, in words, above the files themselves. */
 export function BackendChanges({ changes, dir }: { changes: BackendChange[]; dir?: string }) {
   if (!changes.length) return null;
@@ -517,8 +571,8 @@ export function BackendChanges({ changes, dir }: { changes: BackendChange[]; dir
       <ul>
         {changes.map((x) => (
           <li key={x.kind + x.name}>
-            <button className="link" title="Show it in the Backend tab" disabled={!TAB_OF[x.kind] || x.how === 'removed'} onClick={() => hub.openBackend({ part: TAB_OF[x.kind]!, id: x.name }, dir)}>
-              {x.kind === 'setting' && x.name === 'settings' ? 'Settings' : `${KIND_WORD[x.kind]} ${x.name}`}
+            <button className="link" title="Show it in the Backend tab" onClick={() => hub.openBackend({ id: `${x.kind}/${x.name}` }, dir)}>
+              {KIND_WORD[x.kind]} {x.name}
             </button>{' '}
             <span className="muted">
               {HOW_WORD[x.how]}
@@ -560,7 +614,7 @@ export function Access({ check, dir, brief }: { check: BackendCheck; dir: string
           </button>
         )}
         {troubles.length > 0 && (
-          <button className="ghost bordered small" onClick={() => ask(dir, 'Correct the access rules so that only the right people can reach this. Then check again who can do what.', 'Fix the access rules', [{ title: 'What the access check found', text: troubles.map((t) => `- ${t}`).join('\n') }])}>
+          <button className="ghost bordered small" onClick={() => askAgent(dir, 'Correct the access rules so that only the right people can reach this. Then check again who can do what.', 'Fix the access rules', [{ title: 'What the access check found', text: troubles.map((t) => `- ${t}`).join('\n') }])}>
             Fix this
           </button>
         )}
@@ -586,72 +640,6 @@ export function Access({ check, dir, brief }: { check: BackendCheck; dir: string
             ))}
           </tbody>
         </table>
-      )}
-    </div>
-  );
-}
-
-function Rules({ proj, dir, where, view, pick, version }: Common & { pick?: string; version: number }) {
-  const [check, setCheck] = useState<BackendCheck | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [problem, setProblem] = useState<string | null>(null);
-  // What was found before the rules changed says nothing any more.
-  useEffect(() => setCheck(null), [version, where, dir]);
-  const at = useRef<HTMLLIElement>(null);
-  useEffect(() => at.current?.scrollIntoView({ block: 'center' }), [pick]);
-  const run = async () => {
-    setBusy(true);
-    const r = await askBackend(proj, dir, { q: 'check' });
-    setBusy(false);
-    setProblem(r.ok ? null : (r.error ?? 'It could not be checked.'));
-    if (r.check) setCheck(r.check);
-  };
-  const own = view.rules.filter((r) => !r.builtIn);
-  const rest = view.rules.filter((r) => r.builtIn);
-  const line = (r: BackendView['rules'][number]) => (
-    <li key={r.id} ref={r.id === pick ? at : undefined} className={r.id === pick ? 'current' : ''}>
-      <details>
-        <summary>
-          {r.says}
-          {r.risky && <span className="badge bad">open to everybody</span>}
-        </summary>
-        <div className="muted">{r.id}</div>
-        <pre className="bk-doc">{r.detail}</pre>
-      </details>
-    </li>
-  );
-  return (
-    <div className="bk-page">
-      {where === 'sandbox' && (
-        <section>
-          <div className="wk-row">
-            <h3>Is it safe?</h3>
-            <span className="grow" />
-            <button className={`${check ? 'ghost bordered' : 'primary'} small`} disabled={busy} title="Tries to read, change and delete data as somebody who is not signed in and as another person" onClick={() => void run()}>
-              {busy ? 'Checking…' : check ? 'Check again' : 'Check who can do what'}
-            </button>
-          </div>
-          {problem && <Problem text={problem} />}
-          {check && <Access check={check} dir={dir} />}
-        </section>
-      )}
-      <section>
-        <div className="wk-row">
-          <h3>Rules of this app</h3>
-          <span className="grow" />
-          {where === 'sandbox' && (
-            <button className="ghost small" title="Writes a message for an agent, for you to finish and send" onClick={() => ask(dir, 'Change the access rules so that ', 'Change the access rules')}>
-              Ask for a change
-            </button>
-          )}
-        </div>
-        {own.length ? <ul className="bk-rules">{own.map(line)}</ul> : <p className="muted">None yet. Until there are, signed-in people reach only their own private space.</p>}
-      </section>
-      {rest.length > 0 && (
-        <details open={rest.some((r) => r.id === pick) || undefined}>
-          <summary className="muted">{rest.length} rules built into XCiteDB</summary>
-          <ul className="bk-rules">{rest.map(line)}</ul>
-        </details>
       )}
     </div>
   );

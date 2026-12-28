@@ -1,7 +1,7 @@
 // What goes wrong on a page: requests that failed and errors nobody caught. A request that XCiteDB
 // refused is told with its reasons, which is what it takes to fix it.
 
-import { logsOf } from './backend.js';
+import { logsOf, rememberInput } from './backend.js';
 import type { PageProblem } from './protocol.js';
 import { boxOfKey, boxServers, RULES_ON, str, type Json } from './xcitebox.js';
 
@@ -13,6 +13,8 @@ interface Going {
   url: string;
   kind: string;
   key?: string;
+  /** What a function was called with. */
+  input?: string;
   status?: number;
   request?: string;
 }
@@ -82,13 +84,14 @@ export class PageWatch {
       }
       case 'Network.requestWillBeSent':
         if (!['XHR', 'Fetch', 'Document', 'Script', 'Stylesheet'].includes(p.type)) break;
-        this.going.set(p.requestId, { method: p.request.method, url: plain(p.request.url), kind: p.type, key: header(p.request.headers, 'x-api-key') || undefined });
+        this.going.set(p.requestId, { method: p.request.method, url: plain(p.request.url), kind: p.type, key: header(p.request.headers, 'x-api-key') || undefined, input: /\/functions\/[^/]+\/invoke/.test(p.request.url) ? p.request.postData : undefined });
         break;
       case 'Network.responseReceived': {
         const g = this.going.get(p.requestId);
         if (!g) break;
         g.status = p.response.status;
         g.request = header(p.response.headers, 'x-client-request-id') || header(p.response.headers, 'x-request-id') || undefined;
+        if (g.request && g.input && g.key && boxOfKey(g.key)) rememberInput(header(p.response.headers, 'x-request-id') || g.request, g.input);
         break;
       }
       case 'Network.loadingFinished': {

@@ -188,6 +188,14 @@ main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 }
 .banner.error { color: var(--bad); }
 
+.cut-off { flex: none; padding: 6px 14px; background: var(--raised); border-bottom: 1px solid var(--line); font-size: 13px; }
+.cut-off .row { display: flex; align-items: center; gap: 8px; min-height: 26px; }
+.cut-off b { color: var(--warn); font-weight: 600; }
+.cut-off .grow { flex: 1; }
+.cut-off .muted { flex: none; font-size: 12px; }
+.cut-off ul { margin: 0; padding: 0; list-style: none; max-height: 30vh; overflow: auto; }
+.cut-off .name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 .tabs {
   display: flex;
   align-items: stretch;

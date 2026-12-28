@@ -158,6 +158,14 @@ function trimInput(input: unknown): unknown {
   return out;
 }
 
+/** Goes with a message sent during a turn, after the user's own words; it is not shown in the conversation. */
+const MEANWHILE =
+  '(A note from the development environment, not from the user: the message above was sent while you were working. If it asks something, answer that now, in text the user can read, before your next tool call; look something up first only if the answer needs it. Do not leave the answer for the end of the work, and do not let it replace the work: carry on with that afterwards, unless the message says otherwise. If it asks for a change or for more work, say in a sentence how you take it, and carry on. Do not mention this note.)'
+
+/** For when Claude read such a message and went on working without a word to the user. */
+const answerNow = (text: string): string =>
+  `A note from the development environment: the user sent you this message while you were working, and you have gone on without a word to them:\n\n${text.slice(0, 2000)}\n\nReply to it now, in text the user can read, before your next tool call: answer what it asks, or say how you take it. Then carry on with your work. Do not mention this note.`;
+
 export class ClaudeSession implements AgentSession {
   busy = false;
   private inbox = new Inbox<SDKUserMessage>();
@@ -219,6 +227,11 @@ export class ClaudeSession implements AgentSession {
                   if (plan) this.proposed = '';
                   const kept = plan.trim() ? await extra.planned?.(plan).catch(() => undefined) : undefined;
                   if (kept) return { hookSpecificOutput: { hookEventName: 'PostToolUse' as const, additionalContext: kept } };
+                  // The user's message goes first: a note that is not to be mentioned, read beside it, had it passed over.
+                  if (this.steered.size) return {};
+                  const left = this.unanswered;
+                  this.unanswered = undefined;
+                  if (left) return { hookSpecificOutput: { hookEventName: 'PostToolUse' as const, additionalContext: answerNow(left) } };
                   if (!extra.owed) return {};
                   const note = await extra.owed('during').catch(() => undefined);
                   return note ? { hookSpecificOutput: { hookEventName: 'PostToolUse' as const, additionalContext: note } } : {};
@@ -276,17 +289,20 @@ export class ClaudeSession implements AgentSession {
   }
 
   /** Messages handed over during a turn that Claude has not taken up yet, by the uuid each went with. */
-  private steered = new Map<string, number>();
+  private steered = new Map<string, { ref: number; text: string }>();
+  /** What the user sent during the turn, once Claude has read it and until it says something to them. */
+  private unanswered: string | undefined;
 
   /**
    * Claude Code reads a message sent during a turn after the tool call under way, and starts a
    * turn with it when the turn ends first. Commands are left to wait: they are not for mid-turn.
+   * Left to itself it often takes such a message as a remark on its work, and a question in it goes unanswered.
    */
   steer(ref: number, text: string, images: ImageData[] = []): boolean {
     if (this.dead || this.closing || !this.busy || text.trimStart().startsWith('/')) return false;
     const uuid = randomUUID();
-    this.steered.set(uuid, ref);
-    this.inbox.push({ ...this.message(text, images), uuid } as SDKUserMessage);
+    this.steered.set(uuid, { ref, text });
+    this.inbox.push({ ...this.message(text.trim() ? `${text}\n\n${MEANWHILE}` : text, images), uuid } as SDKUserMessage);
     return true;
   }
 
@@ -615,6 +631,7 @@ export class ClaudeSession implements AgentSession {
   private turnOver(): void {
     clearTimeout(this.idleTimer);
     this.idleTimer = undefined;
+    this.unanswered = undefined;
     if (!this.busy) return;
     this.busy = false;
     this.cb.idle();
@@ -690,7 +707,10 @@ export class ClaudeSession implements AgentSession {
         for (const block of m.message.content) {
           if (block.type === 'text') {
             // With an error, the text is only Claude Code's own short notice; ours replaces it.
-            if (block.text.trim() && !m.error) this.cb.event({ k: 'text', text: block.text, parent });
+            if (block.text.trim() && !m.error) {
+              if (!parent) this.unanswered = undefined;
+              this.cb.event({ k: 'text', text: block.text, parent });
+            }
           } else if (block.type === 'thinking') {
             if (block.thinking.trim()) this.cb.event({ k: 'thinking', text: block.thinking, parent });
           } else if (block.type === 'tool_use') {
@@ -703,12 +723,13 @@ export class ClaudeSession implements AgentSession {
       }
       case 'user': {
         if ('isReplay' in m && m.isReplay) {
-          const ref = this.steered.get(m.uuid);
-          if (ref === undefined) break;
+          const sent = this.steered.get(m.uuid);
+          if (!sent) break;
           this.steered.delete(m.uuid);
           // Taken up after the turn it was sent in: it starts one.
           this.wake();
-          this.cb.taken(ref);
+          if (sent.text.trim()) this.unanswered = this.unanswered ? `${this.unanswered}\n\n${sent.text}` : sent.text;
+          this.cb.taken(sent.ref);
           break;
         }
         const content = m.message.content;

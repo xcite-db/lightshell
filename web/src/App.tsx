@@ -927,6 +927,52 @@ function ServerButton() {
   );
 }
 
+/** Above the tabs: the agent sessions that a stop of the server cut off, to take up again or let be. */
+function CutOff({ onShow }: { onShow: (proj: string, tab: string) => void }) {
+  const c = useConn();
+  const cut = c.projects.flatMap((p) => p.tabs.flatMap((t) => (t.cut === undefined ? [] : [{ proj: p.id, tab: t.id, name: `${p.name} › ${t.title}`, at: t.cut }])));
+  if (!cut.length) return null;
+  const act = (list: typeof cut, dismiss = false) => conn.send({ type: 'cutResume', tabs: list.map(({ proj, tab }) => ({ proj, tab })), dismiss });
+  const off = c.status !== 'online';
+  return (
+    <section className="cut-off" aria-label="Sessions that were cut off">
+      <div className="row">
+        <b>{cut.length === 1 ? '1 session was' : `${cut.length} sessions were`} cut off when lightshell stopped</b>
+        <span className="grow" />
+        {cut.length > 1 && (
+          <>
+            <button className="primary small" disabled={off} title="Asks each agent to carry on from where it was" onClick={() => act(cut)}>
+              Resume all
+            </button>
+            <button className="ghost small" disabled={off} title="Takes them off this list; the conversations stay" onClick={() => act(cut, true)}>
+              Dismiss all
+            </button>
+          </>
+        )}
+      </div>
+      <ul>
+        {cut.map((x) => (
+          <li key={`${x.proj}#${x.tab}`} className="row">
+            <button className="link name" title="Show this session" onClick={() => onShow(x.proj, x.tab)}>
+              {x.name}
+            </button>
+            <span className="muted" title={new Date(x.at).toLocaleString()}>
+              {ago(x.at)}
+            </span>
+            <span className="grow" />
+            <button className={cut.length > 1 ? 'ghost bordered small' : 'primary small'} disabled={off} aria-label={`Resume ${x.name}`} title="Asks the agent to carry on from where it was" onClick={() => act([x])}>
+              Resume
+            </button>
+            <button className="ghost small" disabled={off} aria-label={`Dismiss ${x.name}`} title="Takes it off this list; the conversation stays" onClick={() => act([x], true)}>
+              Dismiss
+            </button>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
 /** Under the sidebar's head, opened from the server button there: the version, whether a newer one is there, and updating or restarting the server. */
 function ServerBox() {
   const c = useConn();
@@ -1321,11 +1367,11 @@ function BackendChip({ proj, dir, publishing, onPublish }: { proj: string; dir: 
     <>
       {st.connected && (
         <button
-          className={`ghost git-chip env${st.box ? '' : ' live'}`}
-          title={st.box ? `This checkout works in the sandbox ${st.box.name}${st.box.shared ? ', which it shares with another' : ''}. Nothing done here reaches live data.\nClick to look at its data, functions and rules` : 'This checkout has no sandbox: its app uses live data.\nClick to make one'}
+          className={`ghost git-chip env${st.box || st.own ? '' : ' live'}`}
+          title={st.own ? 'This app uses the keys in its own files.\nClick to see what is deployed, and to deploy' : st.box ? `This checkout works in the sandbox ${st.box.name}${st.box.shared ? ', which it shares with another' : ''}. Nothing done here reaches live data.\nClick to see what is deployed, and to deploy` : 'This checkout has no sandbox: its app uses live data.\nClick to make one'}
           onClick={() => hub.openBackend(undefined, dir)}
         >
-          {st.box ? 'Sandbox' : 'Live data'}
+          {st.own ? 'Backend' : st.box ? 'Sandbox' : 'Live data'}
         </button>
       )}
       {st.site && (
@@ -2030,6 +2076,7 @@ export function App() {
             </button>
           </div>
         )}
+        <CutOff onShow={pickTab} />
         {!project ? (
           <div className="center">
             {c.status === 'connecting' ? (

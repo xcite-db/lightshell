@@ -21,7 +21,7 @@ store those credentials. See
 - Each tab keeps its agent session id, so the conversation resumes after a server restart.
 - When Claude asks a multiple-choice question, the tab shows a form; pick options or type your own answer.
 - Attach images with the Image button, by pasting, or by dropping them on the message box (up to 8 per message; large ones are scaled down in the browser).
-- A message sent while Claude is working is handed to it at once, and Claude reads it at its next step: after the tool call under way, or when the turn ends if there is no further step. It joins the conversation where it was read. **Queue**, shown beside **Send** while Claude works, holds a message until the turn ends instead. Commands (`/…`), messages sent with **Queue**, and messages to an agent that cannot read mid-turn, wait for the turn to end; those can be removed while they wait. Waiting messages are kept when the server stops, and sent by the one that starts next.
+- A message sent while Claude is working is handed to it at once, and Claude reads it at its next step: after the tool call under way, or when the turn ends if there is no further step. It joins the conversation where it was read. Claude is told to answer a question in it right away and then carry on, and is reminded once if it goes on without a word. **Queue**, shown beside **Send** while Claude works, holds a message until the turn ends instead. Commands (`/…`), messages sent with **Queue**, and messages to an agent that cannot read mid-turn, wait for the turn to end; those can be removed while they wait. Waiting messages are kept when the server stops, and sent by the one that starts next.
 
 A dot marks a tab where Claude finished or is waiting for an answer, or a
 command that ran over ten seconds ended, while you were looking elsewhere; the
@@ -105,11 +105,13 @@ What is different:
 ## Tools for the backend
 
 In a project on [XCiteDB](xcitedb.md), Claude and Codex can look at the
-backend of the checkout they work in: its data, functions, rules and logs, and
-who can do what. They can bring the functions and rules of the project's files
-into the sandbox, call a function as a test person, and show the Browser tab as
-one. All of it is in the sandbox. Of the live app they are told only which
-functions failed in the last day. Publishing is yours alone.
+backend of the checkout they work in: what is deployed and what differs from the
+files, data, functions, rules and logs, and who can do what. They can deploy the
+project's files to the sandbox, call a function as a test person, and show the
+Browser tab as one. They can see what went wrong in the sandbox, ask which rule
+decides, and write and run [tests](xcitedb.md#tests). They change only the
+sandbox. Of live they can see how it differs from the files, and which functions
+failed in the last day. Deploying to live and publishing are yours alone.
 
 ## Other agents
 

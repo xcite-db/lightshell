@@ -27,6 +27,14 @@ class EchoSession implements AgentSession {
 
   send(text: string): void {
     this.busy = true;
+    // "die" is a program that ends in the middle of its turn.
+    if (text === 'die') {
+      this.timer = setTimeout(() => {
+        this.alive = false;
+        this.cb.closed('Echo died');
+      }, 300);
+      return;
+    }
     const began = Date.now();
     // Asked where the work stands (see server/src/workwatch.ts), it answers in the lines asked for.
     const reply = text.startsWith('PROGRESS REPORT')

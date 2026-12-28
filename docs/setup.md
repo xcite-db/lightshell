@@ -122,7 +122,13 @@ within a quarter of an hour, the agent is told what happened and asked to carry
 on, in the same conversation. A command, background task or subagent that was
 running at that moment is gone, and the agent starts it again if it still needs
 it. After a longer stop, or one that was not asked for (a crash, a power cut),
-the tab only says that the turn was cut off.
+no agent starts by itself: a list above the tabs names the sessions that were
+cut off, in all projects, with **Resume** for each and **Resume all**. A session
+stays in the list, also through further restarts, until it is resumed, gets a
+message, or is dismissed; one that fails as it is resumed comes back to it.
+
+Rebooting the computer is a restart like any other, provided lightshell is
+started again afterwards: by hand, or at boot as a service (see below).
 
 Both stop everything running in tabs (shells, commands, agents in the middle
 of a turn; their history and conversations are kept), so both ask first and

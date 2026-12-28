@@ -40,7 +40,7 @@ first. Files on disk are not touched.
 
 **Ctrl+K** (or ⌕ beside the tabs) opens a box to type a few letters of a tab
 in any project, a file or a branch of this one, one of its open issues, or a
-function, rule or person of its [backend](xcitedb.md#the-backend-tab), and go
+function, rule or setting of its [backend](xcitedb.md#the-backend-tab), and go
 there.
 
 ### Tabs working together

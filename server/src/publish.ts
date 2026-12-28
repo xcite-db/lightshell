@@ -8,11 +8,13 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, cpSync, mkdirSync, copyFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
-import { bundle, checkAccess, hasBundle, liveErrors, planChanges } from './backend.js';
+import { checkAccess, liveErrors } from './backend.js';
+import { compare, deploy, hasBundle, livePlan } from './controlplane.js';
 import { gitSummary } from './git.js';
 import type { PublishLook, PublishRecord, PublishRun } from './protocol.js';
-import { ask, boxOf, liveOf } from './xcitebox.js';
-import { hasKeys, run as runQuiet, secretsOf, siteEnv, xciteProject } from './xcitedb.js';
+import { ask, boxOf } from './xcitebox.js';
+import { hasCalls, runCalls } from './xcitetests.js';
+import { hasKeys, liveFor, run as runQuiet, secretsOf, siteEnv } from './xcitedb.js';
 
 const TAIL = 4000;
 const plainText = (s: string): string => s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/[^\n]*\r(?!\n)/g, '');
@@ -196,17 +198,15 @@ export async function look(root: string, dir: string, test: string | undefined):
   root = resolve(root);
   const before = kept[root] ?? [];
   const lastOne = before.at(-1);
-  const live = liveOf(xciteProject(dir) ?? xciteProject(root));
+  const live = liveFor(root, dir);
   const [account, git, backend, check] = await Promise.all([
     host.account(dir),
     gitSummary(dir).catch(() => undefined),
     (async (): Promise<PublishLook['backend']> => {
-      if (!hasBundle(dir)) return hasKeys(root) && !live ? { changes: [], error: 'lightshell does not have the live key of this project. Make the sandbox in the Backend tab first.' } : undefined;
-      if (!live) return hasKeys(root) ? { changes: [], error: 'lightshell does not have the live key of this project. Make the sandbox in the Backend tab first.' } : undefined;
+      if (!hasBundle(dir)) return hasKeys(root) && !live ? { changes: [], error: 'lightshell does not have the live key of this project. Open the Backend tab first.' } : undefined;
+      if (!live) return hasKeys(root) ? { changes: [], error: 'lightshell does not have the live key of this project. Open the Backend tab first.' } : undefined;
       try {
-        const plan = await bundle(root, dir, { url: live.url, key: live.deploy }, ['plan']);
-        const red = Array.isArray(plan.surfaced_red) ? plan.surfaced_red.length : 0;
-        return { changes: planChanges(dir, plan), planHash: String(plan.plan_hash ?? '') || undefined, error: red ? `XCiteDB would refuse ${red} of these changes. Ask your agent to run “xcitedb bundle plan”.` : undefined };
+        return livePlan(await compare(root, dir));
       } catch (err) {
         return { changes: [], error: why(err) };
       }
@@ -235,9 +235,8 @@ export function publish(root: string, dir: string, o: { name: string; planHash?:
   root = resolve(root);
   const going = runs.get(root);
   if (going?.state === 'going') throw new Error('This project is being published already.');
-  const project = xciteProject(dir) ?? xciteProject(root);
-  const live = liveOf(project);
-  if (hasKeys(root) && !live) throw new Error('lightshell does not have the live key of this project. Make the sandbox in the Backend tab first.');
+  const live = liveFor(root, dir);
+  if (hasKeys(root) && !live) throw new Error('lightshell does not have the live key of this project. Open the Backend tab first.');
   const p = pack(dir);
   const built = builds(p);
   const name = siteName(o.name);
@@ -257,6 +256,17 @@ export function publish(root: string, dir: string, o: { name: string; planHash?:
         const r = await exec(dir, o.test!, [], { shell: true, said });
         if (r.code !== 0) throw new Error('The tests fail, so nothing was published.');
         return undefined;
+      },
+    });
+  if (live && hasCalls(dir))
+    todo.push({
+      id: 'calls',
+      label: 'Run the calls kept as tests',
+      go: async (said) => {
+        const r = await runCalls(root, dir, { done: (n, of) => said(`${n} of ${of}`) });
+        const bad = r.filter((x) => !x.ok);
+        if (bad.length) throw new Error(`${bad.length} of the calls kept as tests ${bad.length === 1 ? 'does' : 'do'} not give what is expected, so nothing was published:\n${bad.slice(0, 5).map((x) => `${x.id.replace('/', ': ')}. ${x.why}`).join('\n')}`);
+        return `${r.length} worked`;
       },
     });
   if (built)
@@ -283,8 +293,9 @@ export function publish(root: string, dir: string, o: { name: string; planHash?:
       skip: o.planHash ? undefined : 'nothing to change',
       go: async () => {
         // Bound to what the user looked at: XCiteDB refuses if live, or the files, changed since.
-        const r = await bundle(root, dir, { url: live.url, key: live.deploy }, ['apply', '--plan-hash', o.planHash!]);
-        const n = planChanges(dir, r).length;
+        const got = await deploy(root, dir, 'live', { planHash: o.planHash });
+        if (got.refused.length) throw new Error(`XCiteDB refused some of the backend, so the site was not published:\n${got.refused.join('\n')}`);
+        const n = got.changes.length;
         return n ? `${n} change${n === 1 ? '' : 's'}` : 'nothing to change';
       },
     });
@@ -416,6 +427,6 @@ export async function undo(root: string): Promise<PublishRecord> {
 export async function health(root: string): Promise<{ up: boolean; note: string; errors: { fn: string; text: string; at: number }[] }> {
   const it = publishedOf(root);
   if (!it) return { up: false, note: 'Not published yet.', errors: [] };
-  const [bad, errors] = await Promise.all([checkSite(it.url), liveOf(xciteProject(root)) ? liveErrors(root).catch(() => []) : []]);
+  const [bad, errors] = await Promise.all([checkSite(it.url), liveFor(root, root) ? liveErrors(root).catch(() => []) : []]);
   return { up: !bad, note: bad ?? (errors.length ? `${errors.length} failed call${errors.length === 1 ? '' : 's'} in the last day` : 'Working'), errors };
 }

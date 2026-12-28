@@ -1,9 +1,9 @@
 // XCiteDB's access rules, triggers and bundle files in plain sentences.
 
 import { readFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
 import { parse } from 'yaml';
-import type { BackendChange, BackendRule } from './protocol.js';
+import type { BackendChange, CpArea } from './protocol.js';
 import { list, str, type Json } from './xcitebox.js';
 
 const words = (v: unknown): string[] => (Array.isArray(v) ? v.map(String) : typeof v === 'string' ? [v] : []);
@@ -65,11 +65,6 @@ export function isRisky(p: Json): boolean {
   return p.effect !== 'deny' && (type === 'anonymous_app_client' || ((type === 'any' || !type) && all)) && words(p.actions).some((a) => /^(write|delete|\*)$/.test(a)) && !str(((p.conditions ?? {}) as Json).expression);
 }
 
-export function toRule(p: Json): BackendRule {
-  const builtIn = p.system_managed === true || !!p.managed_by;
-  return { id: str(p.policy_id) || str(p.id), says: ruleSays(p), builtIn: builtIn || undefined, risky: (!builtIn && isRisky(p)) || undefined, detail: JSON.stringify(p, null, 2) };
-}
-
 export function jobSays(t: Json): string {
   const match = (t.match ?? {}) as Json;
   const place = str(match.identifier) || str(match.match_start) || str(match.identifier_prefix) || str(match.identifier_pattern);
@@ -92,18 +87,19 @@ export function readPart(file: string): Json | undefined {
   }
 }
 
+const AREA: Record<string, CpArea> = { functions: 'function', helpers: 'helper', agents: 'agent', plugins: 'plugin', 'plugin-bindings': 'binding', policies: 'policy', triggers: 'trigger', profiles: 'profile', settings: 'setting', 'secondary-indexes': 'index', 'child-project-templates': 'child', 'api-keys': 'key' };
 /** What changed files mean for the backend. The paths are from `root`. */
 export function changesOf(root: string, files: { path: string; status: string }[]): BackendChange[] {
   const out = new Map<string, BackendChange>();
   for (const f of files) {
-    const m = /(?:^|\/)xcitedb\/(?:control-plane\/([\w-]+)\/([^/]+)|(xcitedb\.toml)$)/.exec(f.path);
+    const m = /(?:^|\/)xcitedb\/control-plane\/(?:([\w-]+)\/)?([^/]+)/.exec(f.path);
     if (!m) continue;
-    const [, area = 'settings', part = 'settings'] = m;
-    const name = basename(part).replace(/\.(json|ya?ml|ts|js)$/, '');
+    const kind = m[1] ? AREA[m[1]] : /^(isolation|security|public_access)\./.test(m[2]) ? 'security' : undefined;
+    const name = m[2].replace(/\.(json|ya?ml|ts|js)$/, '');
+    if (!kind || /\.md$/.test(m[2])) continue;
     const gone = /^D|D$|deleted/.test(f.status);
     const fresh = /^(A|\?|U)|^added|^untracked/.test(f.status);
-    const kind = area === 'functions' ? 'function' : area === 'policies' ? 'rule' : area === 'triggers' ? 'job' : 'setting';
-    const id = `${kind} ${kind === 'setting' ? area : name}`;
+    const id = `${kind}/${name}`;
     const had = out.get(id);
     const how = gone ? 'removed' : fresh ? 'new' : 'changed';
     if (had) {
@@ -112,12 +108,15 @@ export function changesOf(root: string, files: { path: string; status: string }[
       if (/\/src\.|index\./.test(f.path)) had.file = f.path;
       continue;
     }
-    const c: BackendChange = { kind, name: kind === 'setting' ? area.replace(/[-_]/g, ' ') : name, how, file: f.path };
-    if (!gone && kind !== 'setting') {
-      const at = f.path.slice(0, f.path.indexOf(m[0].replace(/^\//, '')) + m[0].replace(/^\//, '').length);
-      const p = kind === 'function' ? (readPart(join(root, at, 'manifest.json')) ?? readPart(join(root, at, 'manifest.yaml'))) : readPart(join(root, f.path));
-      if (p) c.says = kind === 'rule' ? ruleSays(p) : kind === 'job' ? jobSays(p) : str(p.description) || undefined;
-      if (p && kind === 'rule' && isRisky(p)) c.risky = true;
+    const c: BackendChange = { kind, name, how, file: f.path };
+    if (!gone) {
+      const at = f.path.slice(0, m.index + m[0].length);
+      const folder = kind === 'function' || kind === 'agent';
+      const p = folder ? (readPart(join(root, at, 'manifest.json')) ?? readPart(join(root, at, 'manifest.yaml'))) : readPart(join(root, f.path));
+      // A binding goes by what it says it binds, whatever its file is called.
+      if (p && kind === 'binding' && str(p.interface_id)) c.name = `${str(p.interface_id)}.${str(p.binding_name)}`;
+      if (p) c.says = kind === 'policy' ? ruleSays(p) : kind === 'trigger' ? jobSays(p) : str(p.description) || undefined;
+      if (p && kind === 'policy' && isRisky(p)) c.risky = true;
     }
     out.set(id, c);
   }

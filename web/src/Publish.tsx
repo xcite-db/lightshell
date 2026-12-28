@@ -2,16 +2,16 @@
 // has one button, and then shows how it goes and where the app is.
 
 import { useEffect, useState } from 'react';
-import type { PublishLook, PublishRun } from '../../server/src/protocol.ts';
+import type { BackendChange, PublishLook, PublishRun } from '../../server/src/protocol.ts';
 import { Access } from './Backend.tsx';
-import { askBackend, forgetHealth, HOW_WORD, KIND_WORD, useHealth } from './backendData.ts';
+import { askBackend, forgetHealth, HOW_WORD, KIND_WORD, MANY_WORD, useHealth } from './backendData.ts';
 import { ago } from './Changes.tsx';
 import { conn } from './conn.ts';
 import { hub } from './hub.ts';
 import { Panel } from './WorkPanel.tsx';
 
 const MARK = { todo: '○', doing: '', done: '✓', failed: '✕', skipped: '–' } as const;
-const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`;
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 function Going({ run, dir }: { run: PublishRun; dir: string }) {
   return (
@@ -115,6 +115,19 @@ export function PublishPanel({ proj, dir, name, onClose }: { proj: string; dir: 
   const showRun = run && !again;
   const unsafe = look?.check?.bad.length ?? 0;
   const changes = look?.backend?.changes ?? [];
+  const one = (x: BackendChange) => (
+    <li key={x.kind + x.name}>
+      <b>
+        {KIND_WORD[x.kind]} {x.name}
+      </b>{' '}
+      <span className="muted">{x.kind === 'agent' || x.kind === 'plugin' ? HOW_WORD[x.how] : (x.says ?? HOW_WORD[x.how])}</span>
+      {x.risky && <span className="badge bad">open to everybody</span>}
+    </li>
+  );
+  // A long list is folded by kind, except for what has to be seen before publishing.
+  const kinds = changes.length > 12 ? [...new Set(changes.map((x) => x.kind))].map((k) => [k, changes.filter((x) => x.kind === k && !x.risky && x.how !== 'removed')] as const) : [];
+  const many = kinds.filter(([, l]) => l.length > 3);
+  const few = changes.filter((x) => !many.some(([, l]) => l.includes(x)));
 
   return (
     <div className="pb">
@@ -185,13 +198,15 @@ export function PublishPanel({ proj, dir, name, onClose }: { proj: string; dir: 
                     {look.branch ? `, from ${look.branch}` : ''}
                   </span>
                 </li>
-                {changes.map((x) => (
-                  <li key={x.kind + x.name}>
-                    <b>
-                      {KIND_WORD[x.kind]} {x.name}
-                    </b>{' '}
-                    <span className="muted">{x.says ?? HOW_WORD[x.how]}</span>
-                    {x.risky && <span className="badge bad">open to everybody</span>}
+                {few.map(one)}
+                {many.map(([kind, l]) => (
+                  <li key={kind}>
+                    <details>
+                      <summary>
+                        <b>{plural(l.length, KIND_WORD[kind].toLowerCase(), MANY_WORD[kind])}</b> <span className="muted">{(['new', 'changed'] as const).map((h) => [l.filter((x) => x.how === h).length, HOW_WORD[h]] as const).filter(([n]) => n).map(([n, word]) => (n === l.length ? word : `${n} ${word}`)).join(', ')}</span>
+                      </summary>
+                      <ul>{l.map(one)}</ul>
+                    </details>
                   </li>
                 ))}
                 {look.backend && !changes.length && !look.backend.error && (

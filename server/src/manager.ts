@@ -42,12 +42,15 @@ import type {
   BackendAsk,
   BackendState,
 } from './protocol.js';
-import { applyToBox, checkAccess, cliOf, docOf, folderOf, hasBundle, liveErrors, runsOf, stateOf, tryOut, viewOf } from './backend.js';
+import { checkAccess, docOf, folderOf, functionsOf, liveErrors, runsOf, stateOf, tryOut } from './backend.js';
 import type { BackendApi } from './backendtools.js';
 import { health, isSite, look, publish, publishedOf, publishRun, undo } from './publish.js';
+import { applyToBox, compare, deploy, diff as cpDiff, goBack, hasBundle, part, putProfile, savePart, secrets, setSecret, take, versionDiff, versions } from './controlplane.js';
+import { tryCopy, whyOf, wrongOf } from './xcitedebug.js';
+import { callsOf, dropCall, forgetAnswers, keepCall, runCalls } from './xcitetests.js';
 import { boxOf, dropBox } from './xcitebox.js';
 import { changesOf } from './xciterules.js';
-import { giveBox, hasKeys, xciteCode, xciteConnect, xciteResend, xciteSignIn, xciteSignOut, xciteSignUp, xciteState } from './xcitedb.js';
+import { giveBox, giveLiveKey, hasKeys, xciteCode, xciteConnect, xciteResend, xciteSignIn, xciteSignOut, xciteSignUp, xciteState } from './xcitedb.js';
 import { complete, type Completion } from './complete.js';
 import {
   addWorktree,
@@ -243,13 +246,23 @@ export interface Viewer {
 
 const newId = () => randomBytes(5).toString('hex');
 
-/** A turn that a restart cut off is taken up again by itself when the server is back within this long. */
 /** A turn with this many tool calls is work, whether or not it has changed a file. */
 const LONG_TURN_CALLS = 12;
+/** A turn that a restart cut off is taken up again by itself when the server is back within this long. */
 const CARRY_ON_WITHIN_MS = 15 * 60_000;
 const CARRY_ON =
   '(From lightshell, not typed by the user.) The lightshell server was restarted while you were working, which cut your turn off. ' +
   'A command, background task or subagent that was running at that moment was stopped and may have to be started again. Carry on from where you were.';
+/** For one the user takes up again, which may be days after. */
+const CARRY_ON_LATER =
+  '(From lightshell, not typed by the user.) The lightshell server stopped while you were working, which cut your turn off, and the user now asks you to carry on. ' +
+  'It may have been a while: files may have changed since, so look at how things stand first. ' +
+  'A command, background task or subagent that was running at that moment was stopped and may have to be started again.';
+/**
+ * An agent whose program dies in the middle of a turn counts as working for this much longer: when
+ * the computer shuts down, the agents may be ended before the server is told to stop.
+ */
+const LINGER_MS = 10_000;
 const key = (proj: string, tab: string) => `${proj}#${tab}`;
 
 /** The name a Tasks tab starts with; a project mostly has one, which needs no number. */
@@ -295,6 +308,16 @@ export class Manager {
   private held: (() => void) | true | undefined;
   /** Agent tabs in the middle of a turn, kept in the store so that a server that stops can say which were cut off. */
   private working = new Set<string>();
+  /** Those that broke off a moment ago and are still in `working`; see LINGER_MS. */
+  private lingering = new Map<string, NodeJS.Timeout>();
+  /** Agent tabs whose turn a stop of the server cut off, and when; kept until each is taken up again or dismissed. */
+  private cut = new Map<string, number>();
+  /** Of those, the ones to take up without being asked. */
+  private cutJustNow = new Set<string>();
+  /** Tabs in the turn that takes the work up again, with what `cut` said: should it fail, they go back there. */
+  private resuming = new Map<string, number>();
+  /** Tabs whose turn the user stopped. */
+  private halted = new Set<string>();
   /** Claude tabs: slash commands each tab's session reported, and the latest list from any tab. */
   private commands = new Map<string, SlashCmd[]>();
   /** By agent, as last reported and kept across restarts: commands, models, and what is used of the plan's limits. */
@@ -327,6 +350,7 @@ export class Manager {
       if (quota) this.quota.set(id, quota);
     }
     this.recover();
+    this.findCut();
     this.renameWorkTabs();
     // After the browsers have had a moment to connect: they are told what happens as it does.
     setTimeout(() => this.carryOn(), 1500).unref();
@@ -363,17 +387,41 @@ export class Manager {
     }
   }
 
+  /** Adds the turns that the server before this one cut off to those still waiting to be taken up again. */
+  private findCut(): void {
+    const working = this.store.getMeta<string[]>('working') ?? [];
+    const stopped = this.store.getMeta<number>('stopped') ?? 0;
+    const soon = Date.now() - stopped < CARRY_ON_WITHIN_MS;
+    for (const [k, at] of Object.entries(this.store.getMeta<Record<string, number>>('cut') ?? {})) {
+      const [proj, tab] = k.split('#');
+      if (this.store.getTab(proj, tab)) this.cut.set(k, at);
+    }
+    for (const k of working) {
+      const [proj, tab] = k.split('#');
+      const t = this.store.getTab(proj, tab);
+      // Without a session there is no conversation to carry on.
+      if (t?.type !== 'claude' || !t.sessionId) continue;
+      // After a crash, the last thing that happened in the tab says when.
+      this.cut.set(k, stopped || (this.store.listEvents(proj, tab, Infinity, 1)[0]?.ts ?? Date.now()));
+      if (soon) this.cutJustNow.add(k);
+      else this.addEvent(proj, tab, { k: 'note', text: `The server stopped while ${this.kindOf(t).name} was working, which cut its turn off. Resume it from the list at the top, or send a message for it to carry on.` });
+    }
+    this.keepCut();
+    void this.store.putMeta('working', []);
+    void this.store.putMeta('stopped', 0);
+  }
+
+  private keepCut(): void {
+    void this.store.putMeta('cut', Object.fromEntries(this.cut));
+  }
+
   /**
    * What a server that stopped left for this one: messages that were waiting, which are sent now,
    * and turns it cut off, which are taken up again when it stopped on purpose and not long ago.
+   * The others wait in `cut` for the user.
    */
   private carryOn(): void {
     if (this.stopping) return;
-    const cut = this.store.getMeta<string[]>('working') ?? [];
-    const stopped = this.store.getMeta<number>('stopped') ?? 0;
-    void this.store.putMeta('working', []);
-    void this.store.putMeta('stopped', 0);
-    const soon = Date.now() - stopped < CARRY_ON_WITHIN_MS;
     for (const p of this.openProjects()) {
       for (const t of this.store.listTabs(p.id)) {
         if (t.type !== 'claude') continue;
@@ -384,12 +432,11 @@ export class Manager {
           this.announceQueue(p.id, t.id);
         }
         try {
-          if (cut.includes(k) && t.sessionId) {
+          // (Not when the user has sent something, or dismissed it, in the moment since the start.)
+          if (this.cutJustNow.has(k) && this.cut.has(k)) {
             const who = this.kindOf(t).name;
-            if (soon) {
-              this.addEvent(p.id, t.id, { k: 'note', text: `lightshell was restarted while ${who} was working. ${who} was asked to carry on.` });
-              this.deliver(p.id, t.id, this.agent(p.id, t.id), CARRY_ON, []);
-            } else this.addEvent(p.id, t.id, { k: 'note', text: `The server stopped while ${who} was working, which cut its turn off. Send a message for it to carry on.` });
+            this.addEvent(p.id, t.id, { k: 'note', text: `lightshell was restarted while ${who} was working. ${who} was asked to carry on.` });
+            this.takeUp(p.id, t.id, CARRY_ON);
           }
         } catch (err) {
           this.addEvent(p.id, t.id, { k: 'error', text: `The turn that the restart cut off could not be taken up again: ${err instanceof Error ? err.message : String(err)}` });
@@ -397,11 +444,70 @@ export class Manager {
         if (waiting.length) this.drain(p.id, t.id);
       }
     }
+    this.cutJustNow.clear();
   }
 
-  /** Notes in the store whether an agent tab is in the middle of a turn. */
-  private mark(k: string, on: boolean): void {
-    if (this.stopping || this.working.has(k) === on) return;
+  /** Has an agent carry on with the turn that was cut off. */
+  private takeUp(proj: string, tab: string, text: string): void {
+    const k = key(proj, tab);
+    const at = this.cut.get(k);
+    const a = this.agent(proj, tab);
+    if (at !== undefined) this.resuming.set(k, at);
+    this.deliver(proj, tab, a, text, []);
+  }
+
+  /** Takes up the turns that were cut off in these tabs, or forgets that they were. */
+  resumeCut(tabs: { proj: string; tab: string }[], dismiss: boolean): void {
+    if (!Array.isArray(tabs)) throw new Error('tabs must be a list');
+    if (!dismiss && this.held) throw new Error('lightshell is about to restart. Resume them when it is back.');
+    const failed: string[] = [];
+    for (const { proj, tab } of tabs) {
+      const k = key(String(proj), String(tab));
+      // Another browser, or a message sent to it, was first.
+      if (!this.cut.has(k)) continue;
+      if (dismiss) {
+        this.cut.delete(k);
+        continue;
+      }
+      try {
+        this.takeUp(proj, tab, CARRY_ON_LATER);
+      } catch (err) {
+        failed.push(`“${this.store.getTab(proj, tab)?.title ?? tab}” could not be resumed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    this.keepCut();
+    this.announce();
+    if (failed.length) throw new Error(failed.join('\n'));
+  }
+
+  /** An agent's turn ended; `broke`: not by getting to its end. */
+  private turnEnded(k: string, broke: boolean): void {
+    const at = this.resuming.get(k);
+    this.resuming.delete(k);
+    broke &&= !this.halted.has(k);
+    if (at !== undefined && broke && !this.stopping) {
+      this.cut.set(k, at);
+      this.keepCut();
+    }
+    this.mark(k, false, broke);
+  }
+
+  /** Notes in the store whether an agent tab is in the middle of a turn. With `linger`, that it no longer is is noted a little later. */
+  private mark(k: string, on: boolean, linger = false): void {
+    if (this.stopping) return;
+    if (on || !linger) {
+      clearTimeout(this.lingering.get(k));
+      this.lingering.delete(k);
+    }
+    if (on) {
+      this.halted.delete(k);
+      if (this.cut.delete(k)) this.keepCut();
+    }
+    if (this.working.has(k) === on) return;
+    if (linger && !on) {
+      if (!this.lingering.has(k)) this.lingering.set(k, setTimeout(() => this.mark(k, false), LINGER_MS).unref());
+      return;
+    }
     if (on) this.working.add(k);
     else this.working.delete(k);
     void this.store.putMeta('working', [...this.working]);
@@ -483,7 +589,8 @@ export class Manager {
             const k = key(p.id, t.id);
             const bg = t.type === 'claude' ? this.agents.get(k)?.taskList?.filter((x) => x.status === 'running' && x.background).length : 0;
             const asks = t.type === 'claude' ? this.asksOf(k) : undefined;
-            return { ...t, busy: this.isBusy(k), ...(bg ? { bg } : {}), ...(asks ? { asks } : {}) };
+            const cut = this.cut.get(k);
+            return { ...t, busy: this.isBusy(k), ...(bg ? { bg } : {}), ...(asks ? { asks } : {}), ...(cut !== undefined ? { cut } : {}) };
           }),
         };
       });
@@ -1037,6 +1144,7 @@ export class Manager {
     this.running.delete(k);
     this.tabCache.delete(k);
     if (this.queue.delete(k)) void this.store.putMeta(`queue ${k}`, []);
+    this.resuming.delete(k);
     this.mark(k, false);
     this.contexts.delete(k);
     this.commands.delete(k);
@@ -2395,7 +2503,7 @@ export class Manager {
   private async giveBox(proj: string, dir: string): Promise<string | undefined> {
     const { root } = this.project(proj);
     let note = await giveBox(root, dir);
-    if (hasBundle(dir) && cliOf(root, dir)) await applyToBox(root, dir).catch((err: Error) => (note = `${note ? `${note} ` : ''}Its functions and rules were not brought there: ${err.message}`));
+    if (hasBundle(dir)) await applyToBox(root, dir).catch((err: Error) => (note = `${note ? `${note} ` : ''}Its functions and rules were not brought there: ${err.message}`));
     this.broadcast({ type: 'backendChanged', proj });
     return note;
   }
@@ -2412,7 +2520,11 @@ export class Manager {
     void here().then((d) => (dir = d), () => undefined);
     return {
       state: () => stateOf(root, dir),
-      view: async () => viewOf(root, (dir = await here()), 'sandbox'),
+      compare: async () => compare(root, (dir = await here())),
+      diff: async (id, where) => {
+        const d = await cpDiff(root, await here(), id, where);
+        return [...d.files.map((f) => `${f.name} (- what ${where} has, + the files)\n${f.diff}`), d.note].filter(Boolean).join('\n\n').slice(0, 60_000);
+      },
       data: async (path) => {
         const at = await here();
         const p = `/${path.replace(/^\/+|\/+$/g, '')}`;
@@ -2433,6 +2545,13 @@ export class Manager {
       },
       viewAs: async (person) => this.browserAs(proj, await this.browserTabFor(proj), await here(), person),
       liveErrors: () => liveErrors(root),
+      wrong: async () => wrongOf(root, await here(), 'sandbox'),
+      why: async (o) => whyOf(root, await here(), 'sandbox', o),
+      runTests: async (fn) => {
+        const at = await here();
+        const calls = (await callsOf(root, at)).calls.filter((c) => !fn || c.fn === fn);
+        return calls.length ? { calls, results: await runCalls(root, at, { ids: calls.map((c) => c.id) }) } : { calls, results: [] };
+      },
     };
   }
 
@@ -2450,25 +2569,80 @@ export class Manager {
           const note = await this.giveBox(proj, dir);
           return answer({ note, state: this.backendState(root, dir) });
         }
-        case 'view':
-          return answer({ view: await viewOf(root, dir, from) });
-        case 'folder':
-          return answer({ folders: await folderOf(root, dir, from, String(ask.path)) });
-        case 'doc':
-          return answer({ text: await docOf(root, dir, from, String(ask.path)) });
+        case 'compare':
+          return answer({ view: await compare(root, dir) });
+        case 'functions':
+          return answer({ functions: await functionsOf(root, dir, from) });
+        case 'part':
+          return answer({ part: await part(root, dir, String(ask.id)) });
+        case 'diff':
+          return answer({ diff: await cpDiff(root, dir, String(ask.id), from) });
+        case 'savePart':
+          savePart(dir, String(ask.path), String(ask.text), String(ask.hash));
+          this.broadcast({ type: 'backendChanged', proj });
+          return answer({});
+        case 'take': {
+          const files = await take(root, dir, String(ask.id), from);
+          this.broadcast({ type: 'backendChanged', proj });
+          return answer({ note: `Changed ${files.join(' and ')}.` });
+        }
+        case 'deploy': {
+          const got = await (from === 'live' ? deploy(root, dir, 'live', { planHash: ask.planHash ? String(ask.planHash) : undefined, prune: ask.prune === true, secrets: ask.secrets === true }) : applyToBox(root, dir));
+          this.broadcast({ type: 'backendChanged', proj });
+          return answer({ changes: got.changes, note: got.refused.length ? `XCiteDB refused some of it:\n${got.refused.join('\n')}` : undefined });
+        }
+        case 'secrets':
+          return answer({ secrets: await secrets(root, dir) });
+        case 'setSecret':
+          await setSecret(root, dir, from, String(ask.id), ask.value === null ? null : String(ask.value));
+          return answer({ secrets: await secrets(root, dir) });
+        case 'liveKey':
+          await giveLiveKey(root, String(ask.key ?? ''), String(ask.url ?? ''));
+          this.broadcast({ type: 'backendChanged', proj });
+          return answer({ state: this.backendState(root, dir) });
         case 'runs':
           return answer({ runs: await runsOf(root, dir, from, String(ask.name)) });
         case 'try': {
           const got = await tryOut(dir, String(ask.name), String(ask.input ?? ''), ask.person ? String(ask.person) : undefined);
           return answer({ text: got.text, runs: [got.run] });
         }
+        case 'tryCopy': {
+          const got = await tryCopy(root, dir, String(ask.name), String(ask.input ?? ''), ask.person ? String(ask.person) : undefined, ask.code === 'files' ? 'files' : 'live');
+          return answer({ text: got.text, runs: [got.run], note: got.note });
+        }
+        case 'wrong':
+          return answer({ wrong: await wrongOf(root, dir, from) });
+        case 'why':
+          return answer({ why: await whyOf(root, dir, from, { person: ask.person ? String(ask.person) : undefined, path: String(ask.path), action: (['read', 'write', 'delete', 'list'] as const).find((a) => a === ask.action) ?? 'read', reason: ask.reason ? String(ask.reason) : undefined }) });
+        case 'versions':
+          return answer({ versions: await versions(root, dir, from, String(ask.name)) });
+        case 'versionDiff':
+          return answer({ diff: await versionDiff(root, dir, from, String(ask.name), Number(ask.n)) });
+        case 'goBack':
+          await goBack(root, dir, from, String(ask.name), Number(ask.n));
+          this.broadcast({ type: 'backendChanged', proj });
+          return answer({ versions: await versions(root, dir, from, String(ask.name)) });
+        case 'calls':
+          return answer({ calls: await callsOf(root, dir) });
+        case 'runCalls':
+          return answer({ results: await runCalls(root, dir, { ids: Array.isArray(ask.ids) ? ask.ids.map(String) : undefined, record: ask.record === true }) });
+        case 'keepCall': {
+          const note = await keepCall(root, dir, { name: String(ask.name), fn: String(ask.fn), person: ask.person ? String(ask.person) : undefined, input: String(ask.input ?? ''), needs: Array.isArray(ask.needs) ? ask.needs.map(String) : [], outside: ask.outside ? String(ask.outside) : undefined, expect: ask.expect === 'fails' || ask.expect === 'works' ? ask.expect : 'answer' });
+          this.broadcast({ type: 'backendChanged', proj });
+          return answer({ note });
+        }
+        case 'dropCall':
+          dropCall(dir, String(ask.id));
+          return answer({ calls: await callsOf(root, dir) });
+        case 'forgetAnswers':
+          await forgetAnswers(root, dir);
+          return answer({ calls: await callsOf(root, dir) });
+        case 'putProfile':
+          await putProfile(root, dir, String(ask.name));
+          this.broadcast({ type: 'backendChanged', proj });
+          return answer({ calls: await callsOf(root, dir) });
         case 'check':
           return answer({ check: await checkAccess(dir) });
-        case 'apply': {
-          const changes = await applyToBox(root, dir);
-          this.broadcast({ type: 'backendChanged', proj });
-          return answer({ changes });
-        }
         case 'changed': {
           const files = Array.isArray(ask.files) ? ask.files.map((f) => ({ path: String(f?.path), status: String(f?.status ?? '') })) : undefined;
           const sum = await gitSummary(dir);
@@ -2852,6 +3026,7 @@ export class Manager {
   private async browserAs(proj: string, tab: string, dir: string, name: string | null): Promise<string> {
     const k = key(proj, tab);
     const box = boxOf(dir);
+    if (name !== null && stateOf(this.project(proj).root, dir).own) throw new Error('This app uses the keys in its own files, not the sandbox, so the test people cannot sign in to it.');
     const who = name === null ? undefined : box?.people.find((p) => p.name.toLowerCase() === name.toLowerCase());
     if (name !== null && !who) throw new Error(box ? `There is no test person called ${name}.` : 'There are no test people: this checkout has no sandbox.');
     // It has to be open for another to take its place.
@@ -3077,6 +3252,7 @@ export class Manager {
   }
 
   async claudeInterrupt(proj: string, tab: string): Promise<void> {
+    this.halted.add(key(proj, tab));
     await this.agents.get(key(proj, tab))?.interrupt();
   }
 
@@ -3281,7 +3457,7 @@ export class Manager {
       idle: () => {
         this.agentUsed.set(k, Date.now());
         this.live.delete(k);
-        this.mark(k, false);
+        this.turnEnded(k, this.turnOk.get(k) === false);
         this.announce();
         void this.afterTurn(proj, tab);
         this.heldCheck();
@@ -3328,7 +3504,7 @@ export class Manager {
         }
         this.live.delete(k);
         this.asides.delete(k);
-        this.mark(k, false);
+        this.turnEnded(k, true);
         setTimeout(() => this.heldCheck(), 0);
         // What it was handed and never read goes to the next session.
         if (this.queue.get(k)?.some((m) => m.handed)) {
