@@ -10,12 +10,14 @@
 // conversation, can be interrupted, and can ask for tool approvals.
 
 import { randomUUID } from 'node:crypto';
-import { copyFileSync, cpSync, existsSync, mkdirSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmdirSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { homedir, tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import {
   createSdkMcpServer,
   query,
+  type AccountInfo,
   type McpServerConfig,
   type PermissionResult,
   type PermissionUpdate,
@@ -28,7 +30,7 @@ import type { AgentCallbacks, AgentKind, AgentSession } from './agents.js';
 import { BACKEND_FREE, BACKEND_SERVER, backendTools } from './backendtools.js';
 import { BROWSER_READ_ONLY, BROWSER_SERVER, browserTools } from './browsertools.js';
 import { WORK_READ_ONLY, WORK_RECORD, WORK_SERVER, workTools } from './worktools.js';
-import type { ClaudeMode, ClaudeTask, ImageData, SlashCmd } from './protocol.js';
+import type { ClaudeMode, ClaudeTask, ImageData, SlashCmd, StatusSection } from './protocol.js';
 
 /** The tool Claude uses to ask the user multiple-choice questions. */
 const QUESTION_TOOL = 'AskUserQuestion';
@@ -64,6 +66,89 @@ export function findClaude(): string | undefined {
   }
   located = null;
   return undefined;
+}
+
+// ---------- subscription or API ----------
+//
+// Claude Code takes whatever credential it finds. With a subscription whose sign-in has expired it
+// goes on, without a word, with an API key or a Claude Console sign-in it finds on the machine, and
+// those are billed per use. A session that is to stay on the subscription is therefore started
+// without them, so that an expired sign-in is an error and not a bill.
+
+/** Variables that hold, or lead to, a credential billed per use. */
+const API_VARS = /^ANTHROPIC_(API_KEY|AUTH_TOKEN|PROFILE|IDENTITY_TOKEN|IDENTITY_TOKEN_FILE|FEDERATION_RULE_ID)$/;
+let nowhere: string | undefined;
+
+/** The environment for a session that may use the subscription and nothing else. */
+export function planEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const out = Object.fromEntries(Object.entries(env).filter(([k]) => !API_VARS.test(k)));
+  // The Console sign-in is looked for in this folder; an empty one has none.
+  if (!nowhere || !existsSync(nowhere)) {
+    const made = (nowhere = mkdtempSync(join(tmpdir(), 'lightshell-no-console-')));
+    process.once('exit', () => {
+      try {
+        rmdirSync(made);
+      } catch {
+        /* gone, or no longer empty */
+      }
+    });
+  }
+  out.ANTHROPIC_CONFIG_DIR = nowhere;
+  return out;
+}
+
+/** What Claude would be billed to per use if it were let, in words; undefined when nothing is seen. */
+export function apiAround(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  if (env.ANTHROPIC_API_KEY) return 'the API key in ANTHROPIC_API_KEY';
+  if (env.ANTHROPIC_AUTH_TOKEN) return 'the token in ANTHROPIC_AUTH_TOKEN';
+  const dir = env.ANTHROPIC_CONFIG_DIR || join(env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'anthropic');
+  try {
+    if (readdirSync(join(dir, 'credentials')).length) return `the Claude Console sign-in in ${dir}`;
+  } catch {
+    /* there is none */
+  }
+  return undefined;
+}
+
+/** What an account that is billed per use is billed to; undefined for a subscription, or for no account at all. */
+export function apiOf(a: Pick<AccountInfo, 'apiKeySource' | 'apiProvider'>): string | undefined {
+  if (a.apiProvider && a.apiProvider !== 'firstParty') return `the provider ${a.apiProvider}`;
+  switch (a.apiKeySource) {
+    case undefined:
+    case 'none':
+      return undefined;
+    case 'ANTHROPIC_API_KEY':
+      return 'the API key in ANTHROPIC_API_KEY';
+    case 'apiKeyHelper':
+      return 'the API key that the apiKeyHelper of the Claude Code settings gives';
+    case '/login managed key':
+      return 'the Claude Console API key that Claude Code has saved';
+    default:
+      return `an API key (${a.apiKeySource})`;
+  }
+}
+
+/** The Claude Code that comes with the SDK, for when none is installed. */
+function bundledClaude(): string | undefined {
+  const find = createRequire(import.meta.url).resolve;
+  for (const libc of ['', '-musl']) {
+    try {
+      return find(`@anthropic-ai/claude-agent-sdk-${process.platform}-${process.arch}${libc}/claude${process.platform === 'win32' ? '.exe' : ''}`);
+    } catch {
+      /* not this one */
+    }
+  }
+  return undefined;
+}
+
+/** For a turn that had begun its work when the sign-in ran out. */
+const CARRY_ON_SIGNED_IN =
+  '(From lightshell, not typed by the user.) Your turn was cut off because the Claude sign-in had expired. The user has dealt with that. Carry on from where you were.';
+
+/** Calls of the SDK that its types do not declare; older versions may lack them. */
+interface Undeclared {
+  getStatus?(): Promise<{ sections?: { title?: string; rows?: { label?: string; key?: string; value?: unknown }[] }[] }>;
+  askSideQuestion?(question: string, opts?: { history?: { question: string; response: string }[] }): Promise<{ response: string; synthetic?: boolean } | null>;
 }
 
 /**
@@ -195,8 +280,10 @@ export class ClaudeSession implements AgentSession {
     mode: ClaudeMode,
     private cb: AgentCallbacks,
     /** Extra tools for this session, and the names among them that need no approval. */
-    extra: { mcpServers?: Record<string, McpServerConfig>; allow?: Set<string>; model?: string; env?: Record<string, string>; owed?: (when: 'during' | 'end') => Promise<string | undefined>; planned?: (plan: string) => Promise<string | undefined> } = {},
+    extra: { mcpServers?: Record<string, McpServerConfig>; allow?: Set<string>; model?: string; plan?: boolean; env?: Record<string, string>; owed?: (when: 'during' | 'end') => Promise<string | undefined>; planned?: (plan: string) => Promise<string | undefined> } = {},
   ) {
+    this.plan = !!extra.plan;
+    const env = { ...process.env, ...extra.env };
     this.q = query({
       prompt: this.inbox,
       options: {
@@ -208,7 +295,7 @@ export class ClaudeSession implements AgentSession {
         // Each message comes back when Claude takes it up, which is how `steer` learns it was read.
         extraArgs: { 'replay-user-messages': null },
         // Given at all, this is the whole environment and not an addition to it.
-        env: extra.env && Object.keys(extra.env).length ? { ...process.env, ...extra.env } : undefined,
+        env: this.plan ? planEnv(env) : env,
         pathToClaudeCodeExecutable: findClaude(),
         systemPrompt: { type: 'preset', preset: 'claude_code' },
         mcpServers: extra.mcpServers,
@@ -274,7 +361,40 @@ export class ClaudeSession implements AgentSession {
           }),
       },
     });
+    this.ready = this.q.accountInfo().then<boolean, boolean>(
+      (a) => {
+        this.api = apiOf(a);
+        if (this.api) return !this.plan;
+        if (a.subscriptionType) {
+          this.cb.subscribed();
+          // Started before it was known to be on the subscription: the next process is held to it.
+          this.renew = !this.plan;
+        }
+        return true;
+      },
+      () => true, // it says itself what is wrong
+    );
     void this.pump();
+  }
+
+  /** Whether this session may use the subscription and nothing else. */
+  private plan: boolean;
+  /** Settles once it is known what the session is billed to; false when that is not allowed. Nothing is sent before. */
+  private ready: Promise<boolean>;
+  private api: string | undefined;
+  private renew = false;
+  /** Counts turns, so that one stopped before its message went out is not sent after all. */
+  private turn = 0;
+  /** The message of the turn under way, and whether it has reached Claude and Claude has begun on it. */
+  private asked: { text: string; images: ImageData[]; sent: boolean; begun: boolean } | undefined;
+
+  /** The session cannot go on without the user's word; what it was asked is handed back, to be sent again after. */
+  private stuck(why: 'expired' | 'api'): void {
+    const a = this.asked;
+    this.asked = undefined;
+    this.cb.signIn({ why, source: why === 'api' ? this.api : apiAround(), retry: a && (a.begun ? { text: CARRY_ON_SIGNED_IN, images: [] } : { text: a.text, images: a.images }) });
+    // A new process is needed to pick up a sign-in made after this one started.
+    this.close();
   }
 
   get alive(): boolean {
@@ -285,7 +405,15 @@ export class ClaudeSession implements AgentSession {
     if (this.dead) throw new Error('the Claude session has ended');
     if (this.busy) throw new Error('Claude is still working on the previous message');
     this.busy = true;
-    this.inbox.push(this.message(text, images));
+    const asked: NonNullable<typeof this.asked> = { text, images, sent: false, begun: false };
+    this.asked = asked;
+    const turn = ++this.turn;
+    void this.ready.then((ok) => {
+      if (this.dead || this.closing || turn !== this.turn) return;
+      if (!ok) return this.stuck('api');
+      asked.sent = true;
+      this.inbox.push(this.message(text, images));
+    });
   }
 
   /** Messages handed over during a turn that Claude has not taken up yet, by the uuid each went with. */
@@ -302,7 +430,9 @@ export class ClaudeSession implements AgentSession {
     if (this.dead || this.closing || !this.busy || text.trimStart().startsWith('/')) return false;
     const uuid = randomUUID();
     this.steered.set(uuid, { ref, text });
-    this.inbox.push({ ...this.message(text.trim() ? `${text}\n\n${MEANWHILE}` : text, images), uuid } as SDKUserMessage);
+    const message = { ...this.message(text.trim() ? `${text}\n\n${MEANWHILE}` : text, images), uuid } as SDKUserMessage;
+    // After the message that began the turn, should that still be held back.
+    void this.ready.then((ok) => ok && !this.closing && this.inbox.push(message));
     return true;
   }
 
@@ -328,6 +458,11 @@ export class ClaudeSession implements AgentSession {
 
   async interrupt(): Promise<void> {
     if (this.dead || !this.busy) return;
+    if (this.asked && !this.asked.sent) {
+      this.turn++;
+      this.cb.event({ k: 'result', ok: false, subtype: 'interrupted', ms: 0, cost: 0, turns: 0 });
+      return this.turnOver();
+    }
     for (const id of [...this.pending.keys()]) this.decide(id, 'deny');
     await this.q.interrupt().catch(() => undefined);
     // The CLI normally ends the turn with a result; do not stay busy if it doesn't.
@@ -359,6 +494,57 @@ export class ClaudeSession implements AgentSession {
     p.resolve({ behavior: 'allow', updatedInput: { ...p.input, answers } });
     this.cb.permissionDone(id, 'allow', answers);
     return true;
+  }
+
+  /** What Claude Code's own /status shows. */
+  async status(): Promise<StatusSection[]> {
+    await this.ready;
+    const q = this.q as Query & Undeclared;
+    if (q.getStatus) {
+      const s = await q.getStatus();
+      const out = (s.sections ?? []).map((x) => ({
+        title: String(x.title ?? ''),
+        // (The address is for Claude Code's sessions among themselves.)
+        rows: (x.rows ?? []).filter((r) => r.label && r.key !== 'peer_address').map((r) => ({ label: String(r.label), value: String(r.value ?? '') })),
+      }));
+      if (out.some((x) => x.rows.length)) return [...out, this.billing()];
+    }
+    const a = await this.q.accountInfo();
+    const rows = [['Email', a.email], ['Organization', a.organization], ['Plan', a.subscriptionType], ['API key', a.apiKeySource]];
+    return [{ title: 'Account', rows: rows.flatMap(([label, value]) => (label && value ? [{ label, value }] : [])) }, this.billing()];
+  }
+
+  private billing(): StatusSection {
+    const other = this.plan ? apiAround() : undefined;
+    return {
+      title: 'lightshell',
+      rows: [
+        { label: 'Billing', value: this.api ? `Per use, to ${this.api}${this.plan ? ' · not allowed; nothing is sent' : ''}` : this.plan ? 'Held to your Claude subscription' : 'Whatever Claude Code finds' },
+        ...(other ? [{ label: 'Not used', value: other }] : []),
+      ],
+    };
+  }
+
+  /** Side questions of this session and their answers, so that one can follow up on another. */
+  private asides: { question: string; response: string }[] = [];
+
+  /** Answers a question from what is in the conversation, beside the work and without a trace in it. */
+  async btw(question: string): Promise<string> {
+    if (!(await this.ready)) {
+      this.stuck('api');
+      throw new Error('Not asked: that would have been billed per use. Ask again once that is settled below.');
+    }
+    const q = this.q as Query & Undeclared;
+    if (!q.askSideQuestion) throw new Error('This version of the Claude Agent SDK cannot ask side questions.');
+    const r = await q.askSideQuestion(question, { history: this.asides.slice(-10) });
+    if (!r) throw new Error('Claude had no answer.');
+    // Not from Claude but from Claude Code, about what went wrong.
+    if (r.synthetic) {
+      if (!this.busy && /not logged in|\/login|session expired|failed to authenticate/i.test(r.response)) this.stuck('expired');
+      throw new Error(r.response.replace(/^\((.*)\)$/s, '$1'));
+    }
+    this.asides.push({ question, response: r.response });
+    return r.response;
   }
 
   /** Switches model for the turns that follow; undefined goes back to the default. */
@@ -632,6 +818,7 @@ export class ClaudeSession implements AgentSession {
     clearTimeout(this.idleTimer);
     this.idleTimer = undefined;
     this.unanswered = undefined;
+    this.asked = undefined;
     if (!this.busy) return;
     this.busy = false;
     this.cb.idle();
@@ -667,6 +854,13 @@ export class ClaudeSession implements AgentSession {
       case 'system':
         if (this.handleTask(m)) break;
         if (m.subtype === 'init') {
+          // Said at the start of every turn: a key that came up since the session began is no more allowed than before.
+          const api = apiOf({ apiKeySource: m.apiKeySource });
+          if (this.plan && api) {
+            this.api = api;
+            this.stuck('api');
+            break;
+          }
           this.cb.started({ sessionId: m.session_id, model: m.model });
           this.terminalOnly = new Set(m.terminal_slash_commands ?? []);
           this.measure();
@@ -704,6 +898,7 @@ export class ClaudeSession implements AgentSession {
         const parent = m.parent_tool_use_id ?? undefined;
         if (m.error === 'authentication_failed') this.authFailed = true;
         if (!parent) this.wake();
+        if (!m.error && this.asked) this.asked.begun = true;
         for (const block of m.message.content) {
           if (block.type === 'text') {
             // With an error, the text is only Claude Code's own short notice; ours replaces it.
@@ -718,7 +913,8 @@ export class ClaudeSession implements AgentSession {
             this.cb.event({ k: 'tool', id: block.id, name: block.name, input: trimInput(block.input), parent });
           }
         }
-        if (m.error) this.cb.event({ k: 'error', text: describeError(m.error) });
+        // (What to do about a sign-in is asked when the turn is over.)
+        if (m.error && m.error !== 'authentication_failed') this.cb.event({ k: 'error', text: describeError(m.error) });
         break;
       }
       case 'user': {
@@ -761,10 +957,10 @@ export class ClaudeSession implements AgentSession {
           turns: m.num_turns,
           errors: m.subtype === 'success' ? undefined : m.errors,
         });
+        if (this.authFailed) this.stuck('expired');
         this.turnOver();
         this.measure();
-        // A new process is needed to pick up a sign-in made after this one started.
-        if (this.authFailed) this.close();
+        if (this.renew && ![...this.tasks.values()].some((t) => t.status === 'running')) this.close();
         break;
       default:
         // Not in every SDK version's message types: /clear started a fresh conversation.
@@ -789,18 +985,6 @@ export class ClaudeSession implements AgentSession {
 
 function describeError(code: string): string {
   switch (code) {
-    case 'authentication_failed':
-return [
-        'Claude Code is not signed in on the computer that runs lightshell, so it could not answer.',
-        '',
-        'To fix it, open a terminal on that computer and do one of these:',
-        '  1. Run "claude", type /login and finish signing in in the browser.',
-        '     If the command is not found, install it first: npm install -g @anthropic-ai/claude-code',
-        '  2. Or set ANTHROPIC_API_KEY, then restart lightshell from that terminal.',
-        '',
-        'Then send your message again. Signing in to the Claude desktop app does not count:',
-        'Claude Code keeps its own sign-in.',
-      ].join('\n');
     case 'billing_error':
       return 'The Claude account has a billing problem.';
     case 'rate_limit':
@@ -821,6 +1005,16 @@ export const claudeAgent: AgentKind = {
   images: true,
   steers: true,
   reports: true,
+  own: [
+    { name: 'login', description: 'Sign in to Claude, in a shell tab' },
+    { name: 'status', description: 'Account, billing, version and model of this session' },
+    { name: 'btw', description: 'Ask something on the side, also while Claude works; it stays out of the conversation', hint: '<question>' },
+  ],
+  login: (shell) => {
+    const path = findClaude() ?? bundledClaude();
+    if (!path) throw new Error('Claude Code was not found on the server. Install it with: npm install -g @anthropic-ai/claude-code');
+    return `${shell === 'powershell' ? `& '${path.replace(/'/g, "''")}'` : `'${path.replace(/'/g, `'\\''`)}'`} auth login --claudeai`;
+  },
   models: true,
   commands: true,
   modes: [
@@ -839,19 +1033,24 @@ export const claudeAgent: AgentKind = {
       allow: new Set([...BACKEND_FREE, ...BROWSER_READ_ONLY, ...WORK_READ_ONLY, ...WORK_RECORD]),
       model: opts.model,
       env: opts.env,
+      plan: opts.plan,
       owed: opts.work?.owed,
       planned: opts.work?.planned,
     }),
-  async ask({ cwd, system, prompt, signal }) {
+  async ask({ cwd, system, prompt, signal, plan }) {
     const once = async (model: string | undefined) => {
       const stop = new AbortController();
       signal.addEventListener('abort', () => stop.abort(), { once: true });
       const q = query({
         prompt,
-        options: { cwd, model, abortController: stop, systemPrompt: system, tools: [], maxTurns: 1, persistSession: false, settingSources: [], pathToClaudeCodeExecutable: findClaude() },
+        options: { cwd, model, env: plan ? planEnv(process.env) : undefined, abortController: stop, systemPrompt: system, tools: [], maxTurns: 1, persistSession: false, settingSources: [], pathToClaudeCodeExecutable: findClaude() },
       });
       let text = '';
       for await (const m of q) {
+        if (plan && m.type === 'system' && m.subtype === 'init' && apiOf({ apiKeySource: m.apiKeySource })) {
+          stop.abort();
+          throw new Error('Claude is not signed in to your subscription now. Sign in with /login in a Claude tab.');
+        }
         if (m.type !== 'result') continue;
         if (m.subtype !== 'success' || m.is_error) throw new Error('Claude did not answer.');
         text = m.result;

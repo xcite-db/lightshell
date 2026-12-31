@@ -57,6 +57,9 @@ function complaint(stderr: string, full: boolean): string {
   return (loud.length ? loud : lines).slice(0, 6).join('\n');
 }
 
+/** Why a program could not be started: a folder to run it in that is gone fails just as a missing program does. */
+export const cannotStart = (cwd: string, missing: string): Error => new Error(existsSync(cwd) ? missing : `This folder no longer exists: ${cwd}`);
+
 function git(cwd: string, args: string[], opts: RunOpts | number[] = {}): Promise<string> {
   const o: RunOpts = Array.isArray(opts) ? { okCodes: opts } : opts;
   const okCodes = o.okCodes ?? [0];
@@ -80,7 +83,7 @@ function git(cwd: string, args: string[], opts: RunOpts | number[] = {}): Promis
       },
       (err, stdout, stderr) => {
         const code = err ? ((err as { code?: number | string }).code ?? 1) : 0;
-        if (code === 'ENOENT') return reject(new Error('git is not installed on the server.'));
+        if (code === 'ENOENT') return reject(cannotStart(cwd, 'git is not installed on the server.'));
         if (typeof code === 'number' && okCodes.includes(code)) return resolve(stdout);
         if (err && (err as { killed?: boolean }).killed) return reject(new GitError(`git ${args[0]} took too long and was stopped.`, stderr, stdout));
         reject(new GitError(complaint(stderr, !!o.full) || complaint(stdout, !!o.full) || `git ${args[0]} failed`, stderr, stdout));

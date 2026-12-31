@@ -6,8 +6,8 @@
 
 Claude tabs run through the Claude Agent SDK, which drives the unmodified
 Claude Code executable on the server. That executable uses its own sign-in and
-settings: sign in once with `claude` in a terminal on the server (or set
-`ANTHROPIC_API_KEY` before starting lightshell). lightshell does not read or
+settings: sign in once with `claude` in a terminal on the server, or with
+`/login` in a Claude tab (or set `ANTHROPIC_API_KEY` before starting lightshell). lightshell does not read or
 store those credentials. See
 [Sign-in and Anthropic's terms](#sign-in-and-anthropics-terms) below.
 
@@ -17,6 +17,10 @@ store those credentials. See
 - In *Ask first* mode, edits and commands wait for Allow, Always allow or Deny in the tab.
 - *Accept edits* applies file edits without asking, *Plan only* changes nothing, and in *Auto* a safety check run by Claude Code approves routine actions by itself and asks only when it cannot decide. Modes that skip every check are not offered.
 - Type `/` for the slash commands of the server's Claude Code, including your own commands and skills: `/compact` summarizes the conversation to free up context, `/clear` starts over, `/context` and `/usage` report on the session. Their output appears in the conversation. Commands that open a dialog in Claude Code's terminal (such as `/config` or `/permissions`) have nothing to show here.
+- Three commands are answered by lightshell itself, at once, also while Claude is working:
+  - `/login` runs Claude Code's own sign-in (`claude auth login`) in a shell tab. Open the address it prints; when the browser is on another computer, paste the code it gives you back into the shell tab.
+  - `/status` shows the account, version and model, and what the tab is billed to.
+  - `/btw <question>` asks something on the side. Claude answers from what is in the conversation, without tools, and nothing of it is added to what Claude remembers. A later `/btw` can follow up on an earlier one, until the tab's Claude process is restarted.
 - The Model menu switches model for the messages that follow; *Default* is whatever Claude Code is set to. The list appears once a Claude tab has run on this server.
 - Each tab keeps its agent session id, so the conversation resumes after a server restart.
 - When Claude asks a multiple-choice question, the tab shows a form; pick options or type your own answer.
@@ -29,6 +33,28 @@ count is also in the browser tab's title. Tick **Notify me** in the sidebar for
 desktop notifications as well. Browsers allow those only over HTTPS or on
 `localhost`, so the box is not shown on a plain-HTTP network address.
 
+## Subscription or billing per use
+
+When a subscription's sign-in has expired, Claude Code by itself goes on with
+whatever else it finds: an API key, or a Claude Console sign-in in
+`~/.config/anthropic`. Those are billed per use, and it does not say so.
+
+lightshell does not let that happen unasked. Once a Claude tab has run on a
+subscription, Claude is started without those (`ANTHROPIC_API_KEY` and its like
+are taken out of its environment, and `ANTHROPIC_CONFIG_DIR` points to an empty
+folder), and nothing is sent when it would use a key from its settings all the
+same. When the sign-in does not work, the tab asks: **Sign in**, **Try again**
+(after signing in elsewhere), or, when there is something to bill, **Bill per
+use instead**. Your message is kept and goes on by itself afterwards. Billing
+per use holds for that project, until you sign in again.
+
+Commands that Claude runs do not see those variables either, so a script of
+yours that needs `ANTHROPIC_API_KEY`, or the `ant` tool's sign-in, has to be
+given it some other way (an `.env` file, say) or be run in a shell tab.
+
+If you never used a subscription here, nothing of this applies: Claude Code
+uses your API key or cloud provider as before.
+
 ## Sign-in and Anthropic's terms
 
 lightshell is not made, endorsed or supported by Anthropic. Claude tabs use
@@ -36,7 +62,8 @@ Anthropic's Agent SDK and Claude Code, and Anthropic's terms apply to them.
 
 What lightshell does: it starts the unmodified Claude Code executable on your
 machine, which uses whatever sign-in that executable already has. lightshell
-has no sign-in screen for Claude, never sees your password or tokens, and
+has no sign-in screen for Claude (`/login` only runs Claude Code's own, in a
+shell tab), never sees your password or tokens, and
 sends your requests nowhere but to that executable. Each person installs
 lightshell themselves and uses their own Anthropic account.
 
@@ -130,7 +157,8 @@ another:
    that answers by repeating the message, and read `server/src/agents.ts`,
    which describes every part. Only `send`, `interrupt` and `close` must be
    written. Modes, models, pictures, approvals, subagents, usage meters and
-   single questions (used for commit messages) are optional, and the tab
+   single questions (used for commit messages), and `/login`, `/status` and `/btw`
+   are optional, and the tab
    shows only what the agent has.
 2. Name the file in `LIGHTSHELL_AGENTS` (several are separated like `PATH`
    entries), or register it beside Claude in `server/src/agents.ts`.

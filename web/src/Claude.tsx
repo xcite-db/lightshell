@@ -401,6 +401,58 @@ function seconds(ms: number): string {
   return `${Math.floor(ms / 60_000)} m ${Math.round((ms % 60_000) / 1000)} s`;
 }
 
+/** Asks the user to sign in to the agent, or says how that went. */
+function Signin({ e, proj, tab }: { e: Extract<ClaudeEvent, { k: 'signin' }>; proj: string; tab: string }) {
+  const who = nameOf(proj, tab);
+  const act = (a: 'login' | 'again' | 'api' | 'drop') => conn.send({ type: 'claudeSignin', proj, tab, act: a });
+  if (e.state === 'done') return <div className="turn-end note">Signed in to {who}.</div>;
+  if (e.state === 'api') return <div className="turn-end note">You allowed billing per use in this project, to {e.source}.</div>;
+  const why =
+    e.why === 'api'
+      ? `Your ${who} subscription is not signed in, and ${who} would now be billed per use, to ${e.source}. Nothing was sent.`
+      : e.why === 'expired'
+        ? `${who} is not signed in, or its sign-in has expired.`
+        : `Sign in to ${who}.`;
+  if (e.state === 'old') return e.why === 'asked' ? null : <div className="turn-end note">{why}</div>;
+  return (
+    <div className="signin" role="group" aria-label={`Sign in to ${who}`}>
+      <p>{why}</p>
+      {e.note && <p className="q-note">{e.note}</p>}
+      {e.state === 'running' ? (
+        <p>
+          The sign-in runs in a shell tab: follow what it says there.{' '}
+          <button className="link" onClick={() => hub.showTab(e.shell!)}>
+            Show it
+          </button>
+        </p>
+      ) : (
+        e.held && <p>Your message is kept, and goes on once this is settled.</p>
+      )}
+      <div className="buttons">
+        {e.state === 'open' && (
+          <button className="primary" onClick={() => act('login')}>
+            Sign in
+          </button>
+        )}
+        {e.why !== 'asked' && (
+          <button className="ghost bordered" onClick={() => act('again')} title="If you have signed in somewhere else meanwhile">
+            Try again
+          </button>
+        )}
+        {e.source && (
+          <button className="ghost bordered" onClick={() => act('api')} title={`Uses ${e.source}, in this project, until you sign in again`}>
+            Bill per use instead
+          </button>
+        )}
+        <button className="ghost" onClick={() => act('drop')}>
+          Not now
+        </button>
+      </div>
+      {e.source && <p className="q-note">Billing per use goes to {e.source}, and holds for this project until you sign in again.</p>}
+    </div>
+  );
+}
+
 /** `inRun`: inside a folded run, which says itself what of the backend it touched. */
 const Entry = memo(function Entry({ e, proj, tab, inRun }: { e: ClaudeEvent; proj: string; tab: string; inRun?: boolean }) {
   switch (e.k) {
@@ -454,6 +506,46 @@ const Entry = memo(function Entry({ e, proj, tab, inRun }: { e: ClaudeEvent; pro
             >
               Review {e.changed.files === 1 ? 'the changed file' : `the ${e.changed.files} changed files`}
             </button>
+          )}
+        </div>
+      );
+    case 'signin':
+      return <Signin e={e} proj={proj} tab={tab} />;
+    case 'status':
+      return (
+        <div className="status-card">
+          {e.sections.map((s, i) => (
+            <section key={i}>
+              {s.title && <h4>{s.title}</h4>}
+              <dl>
+                {s.rows.map((r, n) => (
+                  <div key={n}>
+                    <dt>{r.label}</dt>
+                    <dd>{r.value}</dd>
+                  </div>
+                ))}
+              </dl>
+            </section>
+          ))}
+        </div>
+      );
+    case 'btw':
+      return (
+        <div className="btw">
+          <div className="who">By the way · not part of the conversation</div>
+          <Said text={e.q} />
+          {e.a !== undefined ? (
+            <div className="msg assistant">
+              <Markdown text={e.a} />
+            </div>
+          ) : e.error ? (
+            <div className="msg error" role="alert">
+              {e.error}
+            </div>
+          ) : (
+            <div className="working">
+              <span className="spinner" /> Answering…
+            </div>
           )}
         </div>
       );

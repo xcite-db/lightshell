@@ -84,7 +84,7 @@ PS2=''
 bind 'set enable-bracketed-paste off' 2>/dev/null
 `;
 
-const BASH_RUN = ' __ls_c=$(<"$__LS_CMDFILE"); __ls_st; eval "$__ls_c"\r';
+const BASH_RUN = ' [ -f "$__LS_CMDFILE.env" ] && . "$__LS_CMDFILE.env"; __ls_c=$(<"$__LS_CMDFILE"); __ls_st; eval "$__ls_c"\r';
 
 const PS_RC = String.raw`
 $global:__ls_err0 = $null
@@ -155,8 +155,6 @@ export class ShellSession extends EventEmitter<ShellEvents> {
     cwd: string,
     cols = 120,
     rows = 40,
-    /** More for its environment, as the variables of the project's screen. */
-    more: Record<string, string> = {},
   ) {
     super();
     this.cwd = existsSync(cwd) ? cwd : process.cwd();
@@ -174,7 +172,6 @@ export class ShellSession extends EventEmitter<ShellEvents> {
       PAGER: 'cat',
       GIT_PAGER: 'cat',
     });
-    Object.assign(env, more);
 
     // Programs must ask for passwords in the tab, not in a window on the server's own screen,
     // which someone at another computer never sees.
@@ -221,6 +218,20 @@ export class ShellSession extends EventEmitter<ShellEvents> {
     return !this.dead;
   }
 
+  /** Variables to set in the shell before its next command, and what they were last set for. */
+  private setting: string | undefined;
+  private setFor: string | undefined;
+
+  /**
+   * Has the shell export these from its next command on. Done once for each `id`, so what the
+   * user sets afterwards stays; and after .bashrc, which may set the same ones.
+   */
+  export(id: string, vars: Record<string, string>): void {
+    if (this.setFor === id || this.spec.kind !== 'bash') return;
+    this.setFor = id;
+    this.setting = Object.entries(vars).map(([k, v]) => `export ${k}='${v.replaceAll("'", "'\\''")}'\n`).join('');
+  }
+
   /** Starts a command. The caller must not start another until `end` fires. */
   run(text: string): void {
     if (this.dead) throw new Error('shell has exited');
@@ -261,6 +272,9 @@ export class ShellSession extends EventEmitter<ShellEvents> {
 
   private send(text: string): void {
     writeFileSync(this.cmdFile, text, { mode: 0o600 });
+    if (this.setting !== undefined) writeFileSync(`${this.cmdFile}.env`, this.setting, { mode: 0o600 });
+    else rmSync(`${this.cmdFile}.env`, { force: true });
+    this.setting = undefined;
     this.pendingExit = null;
     this.state = 'sent';
     this.proc.write(this.spec.kind === 'bash' ? BASH_RUN : PS_RUN);
@@ -336,6 +350,7 @@ export class ShellSession extends EventEmitter<ShellEvents> {
     this.emit('exit');
     try {
       rmSync(this.cmdFile, { force: true });
+      rmSync(`${this.cmdFile}.env`, { force: true });
     } catch {
       /* best effort */
     }

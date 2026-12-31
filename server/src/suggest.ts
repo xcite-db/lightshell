@@ -65,13 +65,13 @@ export function withIssue(message: string, issue: number): string {
 }
 
 /** Asks an agent for a commit message. It gets the changes, and the reasons known for them, as text and no tools. */
-export async function commitMessage(cwd: string, changes: string, why?: Why): Promise<string> {
+export async function commitMessage(cwd: string, changes: string, why?: Why, plan?: boolean): Promise<string> {
   const kind = askingAgent();
   if (!kind?.ask) throw new Error('No agent on this server can write a message.');
   const stop = new AbortController();
   const timer = setTimeout(() => stop.abort(), 90_000);
   try {
-    let text = await kind.ask({ cwd, system: SYSTEM, prompt: commitPrompt(changes, why), signal: stop.signal });
+    let text = await kind.ask({ cwd, system: SYSTEM, prompt: commitPrompt(changes, why), signal: stop.signal, plan });
     text = text.trim().replace(/^```\w*\n?|\n?```$/g, '').trim();
     if (!text) throw new Error(`${kind.name} did not write a message.`);
     return text;

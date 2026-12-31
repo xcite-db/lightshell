@@ -14,7 +14,7 @@ import qrcode from 'qrcode-generator';
 import type { GhAccount, NetworkView, ProjectView, ServerMsg, TabType } from '../../server/src/protocol.ts';
 import type { AnsiScreen, Style } from './ansi.ts';
 import { BrowserPane } from './Browser.tsx';
-import { DisplayPane } from './Display.tsx';
+import { DisplayPane, screenSize } from './Display.tsx';
 import { WorkPane } from './Work.tsx';
 import { branchOf, folderOf, Standing } from './Checkouts.tsx';
 import { ago, ChangesTab, unsentIn, OwnerPick, useOwner } from './Changes.tsx';
@@ -491,7 +491,7 @@ function Terminal({ proj, tab, state, home, tick }: { proj: string; tab: TabView
         conn.send({ type: 'input', proj, tab: tab.id, data: text + '\r' });
         change('');
       } else if (text.trim()) {
-        conn.send({ type: 'run', proj, tab: tab.id, text });
+        conn.send({ type: 'run', proj, tab: tab.id, text, screen: screenSize() });
         change('');
         setHistAt(-1);
         stick.current = true;
@@ -1752,6 +1752,8 @@ export function App() {
   // A path was opened from a shell or Claude tab: show the Files tab it landed in.
   const revealed = c.revealed;
   useEffect(() => {
+    // A window that a command opened does not take anyone away from another tab.
+    if (revealed?.from && (project?.id !== revealed.proj || tab?.id !== revealed.from)) return;
     if (revealed) setSel((s) => ({ proj: revealed.proj, tabs: { ...s.tabs, [revealed.proj]: revealed.tab } }));
   }, [revealed]);
 
@@ -1805,9 +1807,9 @@ export function App() {
     if (!project) return;
     const proj = project.id;
     const free = project.tabs.find((t) => t.type === 'shell' && t.title === 'run' && !t.busy);
-    if (!free) return newTab('shell', cwd, { title: 'run', then: (key) => conn.send({ type: 'run', proj, tab: key.slice(key.indexOf('#') + 1), text }) });
+    if (!free) return newTab('shell', cwd, { title: 'run', then: (key) => conn.send({ type: 'run', proj, tab: key.slice(key.indexOf('#') + 1), text, screen: screenSize() }) });
     const go = free.cwd === cwd ? '' : windows ? `cd "${cwd}"; ` : `cd '${cwd.replace(/'/g, `'\\''`)}' && `;
-    conn.send({ type: 'run', proj, tab: free.id, text: go + text });
+    conn.send({ type: 'run', proj, tab: free.id, text: go + text, screen: screenSize() });
     pickTab(proj, free.id);
   };
   /** The checkout a folder is in: a worktree's folder, or the project's for the main one. */

@@ -136,7 +136,7 @@ const TAB_ONLY = new Set(['output', 'term', 'ttyMode', 'cmdStart', 'claudeDelta'
  */
 function markOnly(msg: Extract<ServerMsg, { type: 'claudeEvent' }>): ServerMsg | undefined {
   const e = msg.event;
-  if (e.k === 'result') return msg;
+  if (e.k === 'result' || (e.k === 'signin' && e.state === 'open')) return msg;
   if (e.k === 'tool' && e.perm === 'pending') return { ...msg, event: { ...e, input: undefined, result: undefined } };
   return undefined;
 }
@@ -456,7 +456,7 @@ async function handle(ws: WebSocket, viewer: Viewer, m: ClientMsg): Promise<void
     case 'openTab':
       return send(ws, manager.history(m.proj, m.tab, m.before, m.limit));
     case 'run':
-      return manager.run(m.proj, m.tab, String(m.text ?? ''));
+      return manager.run(m.proj, m.tab, String(m.text ?? ''), viewer, m.screen && { width: Number(m.screen.width), height: Number(m.screen.height) });
     case 'complete':
       return send(ws, { type: 'completed', proj: m.proj, tab: m.tab, id: Number(m.id), ...manager.complete(m.proj, m.tab, String(m.text ?? '').slice(0, 20_000), Number(m.pos)) });
     case 'input':
@@ -483,6 +483,8 @@ async function handle(ws: WebSocket, viewer: Viewer, m: ClientMsg): Promise<void
       return manager.claudePermission(m.proj, m.tab, String(m.id), m.decision);
     case 'claudeModel':
       return manager.claudeModel(m.proj, m.tab, m.model === null ? null : String(m.model));
+    case 'claudeSignin':
+      return manager.claudeSignin(m.proj, m.tab, m.act);
     case 'claudeMode':
       return manager.claudeMode(m.proj, m.tab, m.mode);
     case 'fsList':

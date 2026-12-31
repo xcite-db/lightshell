@@ -12,6 +12,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { cannotStart } from './git.js';
 import type { ServerMsg, UpdateState } from './protocol.js';
 
 /** lightshell's own folder: the checkout, or the installed package. */
@@ -42,7 +43,7 @@ function run(cmd: string, args: string[], cwd: string, timeout = 30_000): Promis
   return new Promise((done, fail) => {
     execFile(cmd, args, { cwd, timeout, windowsHide: true, shell: process.platform === 'win32' && cmd === 'npm', env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }, (err, stdout, stderr) => {
       if (!err) return done(stdout.trim());
-      if ((err as { code?: unknown }).code === 'ENOENT') return fail(new Error(`${cmd} is not installed on the server.`));
+      if ((err as { code?: unknown }).code === 'ENOENT') return fail(cannotStart(cwd, `${cmd} is not installed on the server.`));
       fail(new Error(stderr.trim().split('\n').slice(-3).join('\n') || `${cmd} ${args[0]} failed`));
     });
   });
