@@ -106,6 +106,17 @@ function global:__ls_run {
 
 const PS_RUN = '. __ls_run\r';
 
+/** A program named the Windows way at the start of a command: .\\prog.exe, ..\\tools\\x, C:\\dir\\prog. */
+const WINDOWS_PROGRAM = /^(\s*)((?:\.{1,2}|[A-Za-z]:)\\[^\s'"`$|&;<>()*?]*)/;
+
+/**
+ * A command as Git Bash on Windows can run it. Bash drops the backslashes of `.\\prog.exe` and then
+ * finds no `.prog.exe`, so the path of the program that starts the command is written with slashes.
+ */
+export function forWindowsBash(text: string): string {
+  return text.replace(WINDOWS_PROGRAM, (_all, space: string, path: string) => space + path.replaceAll('\\', '/'));
+}
+
 export interface CommandEnd {
   /** null when the shell died instead of returning to its prompt. */
   exit: number | null;
@@ -260,7 +271,7 @@ export class ShellSession extends EventEmitter<ShellEvents> {
   }
 
   private send(text: string): void {
-    writeFileSync(this.cmdFile, text, { mode: 0o600 });
+    writeFileSync(this.cmdFile, this.spec.kind === 'bash' && process.platform === 'win32' ? forWindowsBash(text) : text, { mode: 0o600 });
     this.pendingExit = null;
     this.state = 'sent';
     this.proc.write(this.spec.kind === 'bash' ? BASH_RUN : PS_RUN);

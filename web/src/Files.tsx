@@ -527,19 +527,16 @@ const RUN_WINDOWS: Record<string, string> = { ps1: 'powershell -File', py: 'pyth
 const RUNS_ITSELF = new Set(['exe', 'bat', 'cmd', 'com']);
 
 /** The command that runs a file from its own folder; undefined for one that is not a program. */
-function runLine(e: FsEntry): string | undefined {
+function runLine(e: FsEntry, powershell: boolean): string | undefined {
   if (e.dir) return undefined;
   const windows = /^[A-Za-z]:|^\\\\/.test(e.path);
   const ext = /\.([^.]+)$/.exec(e.name)?.[1] ?? '';
   const plain = /^[\w.+@%-]+$/.test(e.name);
-  const name = plain ? e.name : windows ? `"${e.name}"` : `'${e.name.replace(/'/g, `'\\''`)}'`;
-  if (windows) {
-    if (RUNS_ITSELF.has(ext.toLowerCase())) return plain ? `.\\${e.name}` : `& ".\\${e.name}"`;
-    const how = RUN_WINDOWS[ext] ?? RUN_WITH[ext];
-    return how ? `${how} ${name}` : undefined;
-  }
-  if (e.exec) return plain ? `./${e.name}` : `./${name}`;
-  return RUN_WITH[ext] ? `${RUN_WITH[ext]} ${name}` : undefined;
+  // The command is read by the server's shell, which on Windows is Git Bash when it is installed.
+  const name = plain ? e.name : powershell ? `'${e.name.replace(/'/g, "''")}'` : `'${e.name.replace(/'/g, `'\\''`)}'`;
+  const itself = powershell ? (plain ? `.\\${e.name}` : `& ${name.replace("'", "'.\\")}`) : `./${name}`;
+  const how = windows ? (RUNS_ITSELF.has(ext.toLowerCase()) ? '' : (RUN_WINDOWS[ext] ?? RUN_WITH[ext])) : e.exec ? '' : RUN_WITH[ext];
+  return how === '' ? itself : how ? `${how} ${name}` : undefined;
 }
 
 const RUN_TAB = 'run';
@@ -547,6 +544,7 @@ const RUN_TAB = 'run';
 export function FilesPane({ proj, tab, root, onRun }: { proj: string; tab: TabView; root: string; onRun: (cwd: string, text: string) => void }) {
   const c = useConn();
   const st = c.filesTab(proj, tab.id);
+  const powershell = c.info?.shellKind === 'powershell';
   const [showHidden, setShowHidden] = useState(() => localStorage.getItem(HIDDEN_KEY) === '1');
   const [sort, setSort] = useState<Sort>(loadSort);
   const [filter, setFilter] = useState('');
@@ -962,8 +960,8 @@ export function FilesPane({ proj, tab, root, onRun }: { proj: string; tab: TabVi
               <span className="entry-date">{colDate >= TIME_FROM ? longWhen(e.mtime) : shortWhen(e.mtime)}</span>
             </button>
               <span className="entry-tools">
-                {runLine(e) && (
-                  <button title={`Run ${e.name} in a shell tab; you see the command first`} aria-label={`Run ${e.name}`} onClick={() => setAct({ kind: 'run', path: e.path, name: runLine(e)! })}>
+                {runLine(e, powershell) && (
+                  <button title={`Run ${e.name} in a shell tab; you see the command first`} aria-label={`Run ${e.name}`} onClick={() => setAct({ kind: 'run', path: e.path, name: runLine(e, powershell)! })}>
                     ▶ Run
                   </button>
                 )}

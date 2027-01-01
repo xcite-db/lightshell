@@ -1806,7 +1806,8 @@ export function App() {
     const proj = project.id;
     const free = project.tabs.find((t) => t.type === 'shell' && t.title === 'run' && !t.busy);
     if (!free) return newTab('shell', cwd, { title: 'run', then: (key) => conn.send({ type: 'run', proj, tab: key.slice(key.indexOf('#') + 1), text }) });
-    const go = free.cwd === cwd ? '' : windows ? `cd "${cwd}"; ` : `cd '${cwd.replace(/'/g, `'\\''`)}' && `;
+    // Written for the server's shell, which on Windows may be Git Bash as well as PowerShell.
+    const go = free.cwd === cwd ? '' : c.info?.shellKind === 'powershell' ? `cd '${cwd.replace(/'/g, "''")}'; ` : `cd '${cwd.replace(/'/g, `'\\''`)}' && `;
     conn.send({ type: 'run', proj, tab: free.id, text: go + text });
     pickTab(proj, free.id);
   };

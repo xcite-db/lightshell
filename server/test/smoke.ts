@@ -15,6 +15,7 @@ import { findBrowser, profileFor, snapOf } from '../src/browser.js';
 import { gitSnapshot } from '../src/git.js';
 import { commandDirs, stepOf, Trail } from '../src/where.js';
 import { parseStty } from '../src/tty.js';
+import { forWindowsBash } from '../src/shell.js';
 import { commitPrompt, turnsOf, withIssue } from '../src/suggest.js';
 import { Lan, normalMac, parseProcArp, parseProcRoutes, subnetOf, type Found } from '../src/lan.js';
 import { isLoopback, isNearby, parseTrusted } from '../src/net.js';
@@ -298,6 +299,18 @@ async function main(): Promise<void> {
     check('stdout is a terminal', tty.out === 'tty', tty.out);
     const color = await c.run(proj, tab1, "printf '\\033[31mred\\033[0m\\n'");
     check('colours pass through', (c.output.get(color.cmd.seq) ?? '').includes('\x1b[31m'), c.output.get(color.cmd.seq));
+  }
+
+  // A program named the Windows way runs in Git Bash, which would drop the backslashes.
+  check('bash on Windows: .\\prog is written with slashes', forWindowsBash('.\\prog.exe -a b\\c') === './prog.exe -a b\\c' && forWindowsBash(' ..\\x\\p.cmd') === ' ../x/p.cmd');
+  check('bash on Windows: a drive path is written with slashes', forWindowsBash('C:\\dir\\prog.exe; echo a\\b') === 'C:/dir/prog.exe; echo a\\b');
+  check('bash on Windows: other commands are left alone', forWindowsBash('echo .\\prog "C:\\x"') === 'echo .\\prog "C:\\x"' && forWindowsBash('./prog') === './prog');
+  if (windows) {
+    const progDir = mkdtempSync(join(tmpdir(), 'ls-prog-'));
+    writeFileSync(join(progDir, 'hello.cmd'), '@echo off\r\necho ran-%1\r\n');
+    const ran = await c.run(proj, tab1, `${join(progDir, 'hello.cmd')} ok`);
+    check('a program is run by its Windows path', ran.out.includes('ran-ok') && ran.cmd.exit === 0, ran);
+    rmSync(progDir, { recursive: true, force: true });
   }
 
   // Keyboard input reaches a running command.

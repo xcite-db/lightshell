@@ -1130,6 +1130,8 @@ export interface ServerInfo {
   platform: string;
   home: string;
   shell: string;
+  /** How that shell reads a command, which decides how the web app writes one. */
+  shellKind: 'bash' | 'powershell';
   version: string;
   /** Whether a password is set, for the password dialog. */
   hasPassword: boolean;

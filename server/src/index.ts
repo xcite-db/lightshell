@@ -628,7 +628,7 @@ wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
           clients.add(ws);
           send(ws, {
             type: 'authOk',
-            info: { platform: process.platform, home: homedir(), shell: shell.path, version: VERSION, hasPassword: auth.hasPassword, agents: agentInfos(), build: buildOf(webDir, VERSION) },
+            info: { platform: process.platform, home: homedir(), shell: shell.path, shellKind: shell.kind, version: VERSION, hasPassword: auth.hasPassword, agents: agentInfos(), build: buildOf(webDir, VERSION) },
             // Lets the browser stay signed in without keeping the password.
             token: result.byPassword ? auth.token : undefined,
           });
