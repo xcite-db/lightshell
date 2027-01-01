@@ -4,7 +4,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, renameSync, statSync } from 'node:fs';
 import { homedir, totalmem } from 'node:os';
 import type { BrowserHost, BrowserPage, PageEvents, KeyInput, MouseInput } from './browser.js';
-import { Displays } from './display.js';
+import { Displays, shellScreens, type Screen } from './display.js';
 import { agentKind, agentKinds, DEFAULT_AGENT, type AgentKind, type AgentSession } from './agents.js';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { describeFile, fileOp, listDir, resolvePath, writeText, type FileOp } from './files.js';
@@ -161,6 +161,8 @@ interface Queued {
   handed?: boolean;
   /** The user asked that it wait for the turn to end. */
   wait?: boolean;
+  /** It is in the conversation already: the agent could not take it then, and gets it again. */
+  said?: boolean;
 }
 
 interface Running {
@@ -243,6 +245,12 @@ export interface Viewer {
   /** Bytes waiting to be sent to this client. */
   backlog(): number;
 }
+
+/** An agent's slash commands, with those lightshell answers itself. */
+const withOwn = (agent: string, list: SlashCmd[]): SlashCmd[] => {
+  const own = agentKind(agent)?.own ?? [];
+  return [...list.filter((c) => !own.some((o) => o.name === c.name)), ...own];
+};
 
 const newId = () => randomBytes(5).toString('hex');
 
@@ -344,11 +352,13 @@ export class Manager {
     private browser: BrowserHost,
   ) {
     for (const { id } of agentKinds()) {
-      this.lastCommands.set(id, store.getMeta<SlashCmd[]>(`${id}Commands`) ?? []);
+      this.lastCommands.set(id, withOwn(id, store.getMeta<SlashCmd[]>(`${id}Commands`) ?? []));
       this.models.set(id, store.getMeta<ModelChoice[]>(`${id}Models`) ?? []);
       const quota = store.getMeta<ClaudeQuota>(`${id}Quota`);
       if (quota) this.quota.set(id, quota);
     }
+    // From before this was kept: only a subscription has limits to show.
+    if (this.quota.has(DEFAULT_AGENT) && store.getMeta('claudePlan') === undefined) void store.putMeta('claudePlan', true);
     this.recover();
     this.findCut();
     this.renameWorkTabs();
@@ -543,6 +553,8 @@ export class Manager {
 
   /** What an agent waits for the user to allow or answer, in a few words. */
   private asksOf(k: string): string | undefined {
+    const s = this.signins.get(k);
+    if (s && s.why !== 'asked') return s.why === 'api' ? 'It would be billed per use now, and waits for your word' : 'It needs you to sign in again';
     if (!this.agents.get(k)?.alive) return undefined;
     for (const e of this.tools.get(k)?.values() ?? []) {
       if (e.k !== 'tool' || e.perm !== 'pending') continue;
@@ -787,7 +799,7 @@ export class Manager {
     const kept: { keys(): Iterable<string>; delete(k: string): boolean }[] = [
       this.watchers, this.mirrorTimers, this.mirrored, this.activityLater, this.activityTold, this.treesKnown, this.runs,
       this.agentUsed, this.pageUsed, this.trails, this.turnBase, this.watches, this.bare, this.asides, this.turnOk,
-      this.lastSaid, this.lastAsked, this.askNow, this.owedNot, this.sawAt, this.stepAt, this.progressSeen,
+      this.lastSaid, this.lastAsked, this.windowFor, this.askNow, this.owedNot, this.sawAt, this.stepAt, this.progressSeen,
     ];
     for (const m of kept) for (const k of [...m.keys()]) if (k === proj || k.startsWith(`${proj}#`)) m.delete(k);
   }
@@ -968,7 +980,8 @@ export class Manager {
     };
   }
 
-  async run(proj: string, tab: string, text: string): Promise<void> {
+  /** `viewer`: who runs it, to be shown a window it opens; `size`: what its screen is to be, when it is the first to need one. */
+  async run(proj: string, tab: string, text: string, viewer?: Viewer, size?: { width: number; height: number }): Promise<void> {
     const t = this.tab(proj, tab);
     if (t.type !== 'shell') throw new Error('not a shell tab');
     if (!text.trim()) return;
@@ -983,6 +996,11 @@ export class Manager {
     this.announce();
     const run = this.running.get(k)!;
     run.watch = setInterval(() => this.lookAtTty(proj, tab, run), 1000);
+    const screen = await this.shellScreen(proj, size);
+    // Stopped or closed meanwhile.
+    if (this.running.get(k) !== run) return;
+    if (screen) s.export(screen.state.envFile, screen.state.env);
+    if (viewer) this.windowFor.set(proj, { viewer, tab, run, at: Date.now() });
     try {
       s.run(text);
     } catch (err) {
@@ -1046,7 +1064,7 @@ export class Manager {
     const pageIdle = pressed ? Math.min(BROWSER_IDLE_MS, PRESSED_IDLE_MS) : BROWSER_IDLE_MS;
     if (AGENT_IDLE_MS) {
       for (const [k, a] of this.agents) {
-        if (!a.alive || a.busy || this.queue.get(k)?.length) continue;
+        if (!a.alive || a.busy || this.queue.get(k)?.length || [...this.asking].some((x) => x.startsWith(`${k}#`))) continue;
         // Background work and unanswered questions live in the process.
         if (a.taskList?.some((t) => t.status === 'running')) continue;
         let waiting = false;
@@ -1121,7 +1139,7 @@ export class Manager {
     if (s?.alive) return s;
     const t = this.tab(proj, tab);
     if (t.type !== 'shell') throw new Error('not a shell tab');
-    s = new ShellSession(this.shell, k.replace('#', '-'), t.cwd, undefined, undefined, this.displays.get(proj)?.state.env);
+    s = new ShellSession(this.shell, k.replace('#', '-'), t.cwd);
     this.sessions.set(k, s);
     s.on('output', (data) => this.onOutput(proj, tab, data));
     s.on('end', (result) => this.finish(proj, tab, result));
@@ -1146,6 +1164,7 @@ export class Manager {
     if (this.queue.delete(k)) void this.store.putMeta(`queue ${k}`, []);
     this.resuming.delete(k);
     this.mark(k, false);
+    this.signins.delete(k);
     this.contexts.delete(k);
     this.commands.delete(k);
     this.viewers.delete(k);
@@ -1245,6 +1264,7 @@ export class Manager {
     if (interrupted || result.exit === null) rec.interrupted = true;
     void this.store.putCommand(proj, tab, rec);
     this.broadcast({ type: 'cmdEnd', proj, tab, cmd: rec });
+    this.loginEnded(k, rec);
     this.announce();
   }
 
@@ -1275,15 +1295,30 @@ export class Manager {
     return tab ? this.tab(proj, tab).cwd : this.project(proj).root;
   }
 
+  /**
+   * Turns a Changes tab whose folder was deleted behind our back to the project's; answers where it was.
+   * Only on asking for the status, never on doing something: that must not land in another checkout.
+   */
+  private async bringBack(proj: string, tab: string): Promise<string | undefined> {
+    const t = this.tab(proj, tab);
+    const root = this.project(proj).root;
+    // (With the project's folder gone too, such as on a disk that is not mounted, there is nowhere to go.)
+    if (t.type !== 'changes' || existsSync(t.cwd) || !existsSync(root)) return undefined;
+    await this.saveTab({ ...t, cwd: root });
+    this.announce();
+    return t.cwd;
+  }
+
   async gitStatus(proj: string, tab?: string, quiet = false): Promise<ServerMsg> {
+    const movedFrom = tab ? await this.bringBack(proj, tab) : undefined;
     const dir = this.gitDir(proj, tab);
     try {
       const { common, ...sum } = await gitSummary(dir);
       // Someone is looking: keep "behind" true, unless something is being done to the repository.
       if (!quiet && !this.gitBusy.has(dir)) gitFetchSoon({ ...sum, common });
-      return { type: 'gitStatus', proj, tab, ...sum };
+      return { type: 'gitStatus', proj, tab, movedFrom, ...sum };
     } catch (err) {
-      return { type: 'gitStatus', proj, tab, files: [], error: err instanceof Error ? err.message : String(err), noRepo: !!(err as { noRepo?: boolean }).noRepo || undefined };
+      return { type: 'gitStatus', proj, tab, movedFrom, files: [], error: err instanceof Error ? err.message : String(err), noRepo: !!(err as { noRepo?: boolean }).noRepo || undefined };
     }
   }
 
@@ -1543,7 +1578,7 @@ export class Manager {
       if (sig && sig === unless) return { type: 'gitMessage', id, ok: true, same: true, sig };
       const changes = await gitChangesText(dir, paths);
       const why = await this.whyChanged(proj, dir, paths).catch(() => undefined);
-      const text = withIssue(await commitMessage(dir, changes, why), why?.number ?? 0);
+      const text = withIssue(await commitMessage(dir, changes, why, this.heldToPlan(proj)), why?.number ?? 0);
       return { type: 'gitMessage', id, ok: true, text, sig, from: { issue: why?.issue?.number, turns: why?.turns.length ?? 0 } };
     } catch (err) {
       return { type: 'gitMessage', id, ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -2924,6 +2959,51 @@ export class Manager {
 
   // ---------- Display tabs ----------
 
+  /** The last command run in each project, until a window that it may have opened was shown to who ran it. */
+  private windowFor = new Map<string, { viewer: Viewer; tab: string; run: Running; at: number }>();
+  /** Projects a Display tab is being made for. */
+  private makingDisplay = new Set<string>();
+  /** Set when a screen could not be started for a shell: it is not tried before every command again. */
+  private noShellScreen = false;
+
+  /** The screen for what a shell is about to run, started when there is none. Without one the command runs all the same. */
+  private async shellScreen(proj: string, size?: { width: number; height: number }): Promise<Screen | undefined> {
+    const have = this.displays.get(proj);
+    if (have || this.noShellScreen || !shellScreens()) return have;
+    // On a small server a screen is had by opening a Display tab.
+    if (LOW_MEMORY && (memoryLeft() ?? Infinity) < LOW_MEMORY && !this.store.listTabs(proj).some((t) => t.type === 'display')) return undefined;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const late = new Promise<never>((_, no) => (timer = setTimeout(() => no(new Error('it took too long')), 4000)));
+      const s = await Promise.race([this.startScreen(proj, size?.width || 1280, size?.height || 800), late]);
+      return s;
+    } catch (err) {
+      this.noShellScreen = true;
+      console.error(`Windows of programs run in shell tabs are not shown in Display tabs: ${err instanceof Error ? err.message : String(err)}`);
+      return undefined;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** A window opened on a project's screen: there is a Display tab for it, and who ran the command is taken there. */
+  private async windowOpened(proj: string): Promise<void> {
+    if (this.stopping || this.makingDisplay.has(proj)) return;
+    const w = this.windowFor.get(proj);
+    this.makingDisplay.add(proj);
+    try {
+      const tab = this.store.listTabs(proj).find((t) => t.type === 'display') ?? (await this.createTab(proj, undefined, 'display'));
+      if (!w || this.windowFor.get(proj) !== w) return;
+      this.windowFor.delete(proj);
+      // One started with & may take a moment after its command has ended.
+      if (this.running.get(key(proj, w.tab)) === w.run || Date.now() - w.at < 15_000) w.viewer.send({ type: 'tabRevealed', proj, tab: tab.id, from: w.tab });
+    } catch {
+      /* the project is gone */
+    } finally {
+      this.makingDisplay.delete(proj);
+    }
+  }
+
   /** Starts showing a project's screen to a client. */
   displayOpen(viewer: Viewer, proj: string, tab: string): void {
     if (this.tab(proj, tab).type !== 'display') throw new Error('not a Display tab');
@@ -2949,29 +3029,40 @@ export class Manager {
 
   async displayStart(proj: string, width: number, height: number): Promise<void> {
     this.project(proj);
-    const watching = () => [...(this.watchers.get(proj) ?? [])];
     try {
-      const had = this.displays.get(proj);
-      const s = await this.displays.start(proj, width, height, {
-        frame: (f) => {
-          const msg: ServerMsg = { type: 'displayFrame', proj, ...f };
-          for (const v of watching()) v.send(msg);
-        },
-        // A client on a slow link gets fewer pictures, not a growing line of old ones.
-        busy: () => watching().some((v) => v.backlog() > 1_500_000),
-        gone: (error) => {
-          this.displays.stop(proj);
-          if (!this.stopping) this.broadcast({ type: 'displayState', proj, state: null, error });
-        },
-      });
-      this.broadcast({ type: 'displayState', proj, state: s.state });
-      if (had || !watching().length) return;
-      const full: ServerMsg = { type: 'displayFrame', proj, ...s.full() };
-      for (const v of watching()) v.send(full);
-      s.watch(true);
+      await this.startScreen(proj, width, height);
     } catch (err) {
       this.broadcast({ type: 'displayState', proj, state: null, error: err instanceof Error ? err.message : String(err) });
     }
+  }
+
+  private async startScreen(proj: string, width: number, height: number): Promise<Screen> {
+    const watching = () => [...(this.watchers.get(proj) ?? [])];
+    const had = this.displays.get(proj);
+    const s = await this.displays.start(proj, width, height, {
+      frame: (f) => {
+        const msg: ServerMsg = { type: 'displayFrame', proj, ...f };
+        for (const v of watching()) v.send(msg);
+      },
+      // A client on a slow link gets fewer pictures, not a growing line of old ones.
+      busy: () => watching().some((v) => v.backlog() > 1_500_000),
+      window: () => void this.windowOpened(proj),
+      gone: (error) => {
+        this.displays.stop(proj);
+        if (!this.stopping) this.broadcast({ type: 'displayState', proj, state: null, error });
+      },
+    });
+    // The project was put away or the server told to stop while it started.
+    if (this.stopping || !this.store.getProject(proj) || this.store.getProject(proj)!.archived) {
+      this.displays.stop(proj);
+      throw new Error('the project is closed');
+    }
+    this.broadcast({ type: 'displayState', proj, state: s.state });
+    if (had || !watching().length) return s;
+    const full: ServerMsg = { type: 'displayFrame', proj, ...s.full() };
+    for (const v of watching()) v.send(full);
+    s.watch(true);
+    return s;
   }
 
   displayStop(proj: string): void {
@@ -3130,7 +3221,10 @@ export class Manager {
     }
     if (images.length && !kind.images) throw new Error(`${kind.name} does not take pictures`);
     if (!text.trim() && !images.length) return;
+    if (await this.ownCommand(proj, tab, kind, text, images)) return;
     const k = key(proj, tab);
+    // Sent on in spite of the question about the sign-in: tried again as things are now.
+    this.signinOver(proj, tab, 'old');
     const a = this.agent(proj, tab);
     if (a.busy || this.held || this.queue.get(k)?.length) {
       this.queue.set(k, [...(this.queue.get(k) ?? []), { id: ++this.queueId, text, images, ...(wait ? { wait } : {}) }]);
@@ -3209,8 +3303,8 @@ export class Manager {
     this.announce();
   }
 
-  private deliver(proj: string, tab: string, a: AgentSession, text: string, images: ImageData[]): void {
-    this.said(proj, tab, text, images);
+  private deliver(proj: string, tab: string, a: AgentSession, text: string, images: ImageData[], said = false): void {
+    if (!said) this.said(proj, tab, text, images);
     const t = this.tabCache.get(key(proj, tab)) ?? this.tab(proj, tab);
     this.turnBase.set(key(proj, tab), gitSnapshot(t.tree ?? t.cwd).catch(() => undefined));
     this.agentUsed.set(key(proj, tab), Date.now());
@@ -3220,13 +3314,13 @@ export class Manager {
   }
 
   private queueView(k: string) {
-    return (this.queue.get(k) ?? []).map((m) => ({ id: m.id, text: m.text, images: m.images.length, ...(m.handed ? { handed: true } : {}) }));
+    return (this.queue.get(k) ?? []).filter((m) => !m.said).map((m) => ({ id: m.id, text: m.text, images: m.images.length, ...(m.handed ? { handed: true } : {}) }));
   }
 
   private announceQueue(proj: string, tab: string): void {
     this.broadcast({ type: 'claudeQueue', proj, tab, queued: this.queueView(key(proj, tab)) });
     // Kept for the server that comes after this one, should this one stop first.
-    if (!this.stopping) void this.store.putMeta(`queue ${key(proj, tab)}`, (this.queue.get(key(proj, tab)) ?? []).map(({ text, images, wait }) => ({ id: 0, text, images, wait })));
+    if (!this.stopping) void this.store.putMeta(`queue ${key(proj, tab)}`, (this.queue.get(key(proj, tab)) ?? []).map(({ text, images, wait, said }) => ({ id: 0, text, images, wait, said })));
   }
 
   /** Sends the next queued message once Claude is free. */
@@ -3235,20 +3329,181 @@ export class Manager {
     setTimeout(() => {
       const k = key(proj, tab);
       const q = this.queue.get(k);
-      if (this.stopping || this.held || !q?.length) return;
+      if (this.stopping || this.held || !q?.length || this.signins.has(k)) return;
       try {
         const a = this.agent(proj, tab);
         // The agent starts the next turn itself with a message it already has.
         if (a.busy || q[0].handed) return;
         const [next, ...rest] = q;
         this.queue.set(k, rest);
-        this.deliver(proj, tab, a, next.text, next.images);
+        this.deliver(proj, tab, a, next.text, next.images, next.said);
         this.hand(proj, tab, a);
         this.announceQueue(proj, tab);
       } catch {
         this.queue.delete(k); // the tab is gone
       }
     }, 0);
+  }
+
+  // ---------- signing in, and who pays ----------
+
+  /** Agent tabs that wait for the user to sign in or to allow billing per use: the conversation entry that asks. */
+  private signins = new Map<string, Extract<ClaudeEvent, { k: 'signin' }>>();
+  /** Shell tabs that run a sign-in, and the agent tab each is for. */
+  private logins = new Map<string, { proj: string; tab: string; seq: number }>();
+  /** Side questions on their way, as proj#tab#seq. */
+  private asking = new Set<string>();
+
+  /** Whether agents in this project are held to the subscription: one was seen, and the user has not allowed otherwise here. */
+  private heldToPlan(proj: string): boolean {
+    return !!this.store.getMeta<boolean>('claudePlan') && !(this.store.getMeta<string[]>('claudeApiOk') ?? []).includes(proj);
+  }
+
+  private allowApi(proj: string, on: boolean): void {
+    const now = this.store.getMeta<string[]>('claudeApiOk') ?? [];
+    if (now.includes(proj) !== on) void this.store.putMeta('claudeApiOk', on ? [...now, proj] : now.filter((p) => p !== proj));
+  }
+
+  /** Changes an entry of the conversation. */
+  private putEvent(proj: string, tab: string, e: ClaudeEvent): void {
+    if (!this.store.getTab(proj, tab)) return;
+    this.store.putEvent(proj, tab, e);
+    this.broadcast({ type: 'claudeEvent', proj, tab, event: e });
+  }
+
+  private askSignin(proj: string, tab: string, ask: { why: 'expired' | 'api' | 'asked'; source?: string; held?: boolean }): void {
+    this.signinOver(proj, tab, 'old');
+    const e = this.addEvent(proj, tab, { k: 'signin', state: 'open', ...ask });
+    if (e?.k === 'signin') this.signins.set(key(proj, tab), e);
+    this.announce();
+  }
+
+  /** The question is settled; what waited for it can be sent (see drain). */
+  private signinOver(proj: string, tab: string, state: 'done' | 'api' | 'old'): void {
+    const k = key(proj, tab);
+    const e = this.signins.get(k);
+    if (!e) return;
+    this.signins.delete(k);
+    this.putEvent(proj, tab, { ...e, state, shell: undefined, note: undefined });
+    this.announce();
+  }
+
+  async claudeSignin(proj: string, tab: string, act: 'login' | 'again' | 'api' | 'drop'): Promise<void> {
+    this.kindOf(this.tab(proj, tab));
+    const k = key(proj, tab);
+    if (act === 'login') return this.signInTo(proj, tab);
+    // Another browser was first.
+    const e = this.signins.get(k);
+    if (!e) return;
+    if (act === 'drop') {
+      this.queue.set(k, (this.queue.get(k) ?? []).filter((m) => !m.said));
+      this.announceQueue(proj, tab);
+      return this.signinOver(proj, tab, 'old');
+    }
+    if (act === 'api') {
+      if (!e.source) throw new Error('there is nothing here to bill per use');
+      this.allowApi(proj, true);
+      // One that was started for the subscription alone.
+      const a = this.agents.get(k);
+      if (a?.alive && !a.busy) a.close();
+    } else if (act !== 'again') throw new Error('unknown answer');
+    this.signinOver(proj, tab, act === 'api' ? 'api' : 'old');
+    this.drain(proj, tab);
+  }
+
+  /** Runs the agent's own sign-in in a shell tab, where its questions can be answered; lightshell sees none of it but how it ends. */
+  private async signInTo(proj: string, tab: string): Promise<void> {
+    const k = key(proj, tab);
+    const kind = this.kindOf(this.tab(proj, tab));
+    if (!kind.login) throw new Error(`${kind.name} cannot be signed in to from here`);
+    const text = kind.login(this.shell.kind);
+    if (!this.signins.has(k)) this.askSignin(proj, tab, { why: 'asked' });
+    const e = this.signins.get(k)!;
+    if (e.shell && this.logins.has(key(proj, e.shell))) return this.broadcast({ type: 'tabRevealed', proj, tab: e.shell, from: tab });
+    const title = `sign in to ${kind.name}`;
+    const free = this.store.listTabs(proj).find((t) => t.type === 'shell' && t.title === title && !this.running.has(key(proj, t.id)));
+    const shell = free ?? (await this.createTab(proj, title));
+    this.logins.set(key(proj, shell.id), { proj, tab, seq: e.seq });
+    const now = { ...e, state: 'running' as const, shell: shell.id, note: undefined };
+    this.signins.set(k, now);
+    this.putEvent(proj, tab, now);
+    this.broadcast({ type: 'tabRevealed', proj, tab: shell.id, from: tab });
+    try {
+      await this.run(proj, shell.id, text);
+    } catch (err) {
+      this.logins.delete(key(proj, shell.id));
+      this.signinFailed(proj, tab, e.seq, err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private signinFailed(proj: string, tab: string, seq: number, note: string): void {
+    const e = this.signins.get(key(proj, tab));
+    if (e?.seq !== seq) return;
+    const now = { ...e, state: 'open' as const, shell: undefined, note };
+    this.signins.set(key(proj, tab), now);
+    this.putEvent(proj, tab, now);
+    this.announce();
+  }
+
+  /** A command in a shell tab ended: if it was a sign-in, every tab that waited for one goes on. */
+  private loginEnded(shell: string, rec: CommandRec): void {
+    const l = this.logins.get(shell);
+    if (!l) return;
+    this.logins.delete(shell);
+    if (rec.exit !== 0) return this.signinFailed(l.proj, l.tab, l.seq, 'The sign-in did not finish.');
+    void this.store.putMeta('claudePlan', true);
+    void this.store.putMeta('claudeApiOk', []);
+    const agent = this.store.getTab(l.proj, l.tab)?.agent ?? DEFAULT_AGENT;
+    for (const p of this.openProjects()) {
+      for (const t of this.store.listTabs(p.id)) {
+        if (t.type !== 'claude' || (t.agent ?? DEFAULT_AGENT) !== agent) continue;
+        // One that runs still has the sign-in it began with; the next message starts one with the new.
+        const a = this.agents.get(key(p.id, t.id));
+        if (a?.alive && !a.busy && !a.taskList?.some((x) => x.status === 'running')) a.close();
+        if (!this.signins.has(key(p.id, t.id))) continue;
+        this.signinOver(p.id, t.id, 'done');
+        this.drain(p.id, t.id);
+      }
+    }
+    this.broadcast({ type: 'tabRevealed', proj: l.proj, tab: l.tab, from: shell.slice(shell.indexOf('#') + 1) });
+  }
+
+  /** /login, /status and /btw are answered here, at once and whatever the agent is at. False: the text is for the agent. */
+  private async ownCommand(proj: string, tab: string, kind: AgentKind, text: string, images: ImageData[]): Promise<boolean> {
+    const m = /^\s*\/([a-z]+)(?:\s+([\s\S]*))?$/.exec(text);
+    const name = m?.[1];
+    if (!name || !kind.own?.some((c) => c.name === name)) return false;
+    const k = key(proj, tab);
+    if (name === 'login') {
+      await this.signInTo(proj, tab);
+      return true;
+    }
+    if (name === 'status') {
+      const sections = (await this.agent(proj, tab).status?.()) ?? [];
+      this.agentUsed.set(k, Date.now());
+      this.addEvent(proj, tab, { k: 'status', sections });
+      return true;
+    }
+    if (name !== 'btw') return false;
+    const q = m![2]?.trim();
+    if (!q) throw new Error('Write the question after /btw, as in: /btw what does this function return?');
+    if (images.length) throw new Error('A /btw question cannot take pictures.');
+    const a = this.agent(proj, tab);
+    const e = this.addEvent(proj, tab, { k: 'btw', q });
+    if (e?.k !== 'btw') return true;
+    const id = `${k}#${e.seq}`;
+    this.asking.add(id);
+    const done = (rest: { a?: string; error?: string }) => {
+      this.asking.delete(id);
+      this.agentUsed.set(k, Date.now());
+      this.putEvent(proj, tab, { ...e, ...rest });
+    };
+    // Not waited for: the answer may take a while, and more can be sent meanwhile.
+    void (a.btw?.(q) ?? Promise.reject(new Error(`${kind.name} cannot do that`))).then(
+      (answer) => done({ a: answer }),
+      (err) => done({ error: err instanceof Error ? err.message : String(err) }),
+    );
+    return true;
   }
 
   async claudeInterrupt(proj: string, tab: string): Promise<void> {
@@ -3318,6 +3573,9 @@ export class Manager {
     const n = Math.max(1, Math.min(1000, limit ?? EVENT_PAGE));
     const current = this.agents.get(k)?.alive ? this.tools.get(k) : undefined;
     const events = this.store.listEvents(proj, tab, before ?? Infinity, n).map((e): ClaudeEvent => {
+      // What was waited for when the server stopped is waited for no more.
+      if (e.k === 'signin' && (e.state === 'open' || e.state === 'running') && this.signins.get(k)?.seq !== e.seq) return { ...e, state: 'old' };
+      if (e.k === 'btw' && e.a === undefined && !e.error && !this.asking.has(`${k}#${e.seq}`)) return { ...e, error: 'Not answered: the server stopped.' };
       if (e.k !== 'tool') return e;
       // The in-memory copy can be newer than what storage has committed.
       const fresh = current?.get(e.id);
@@ -3388,7 +3646,7 @@ export class Manager {
     const queue = this.workFor(proj, tab);
     if (queue) this.bare.delete(k);
     else this.bare.add(k);
-    const created: AgentSession = kind.start({ cwd, resume: t.sessionId, mode, model: t.wantModel, env: this.displays.get(proj)?.state.env, browser: () => this.browserFor(proj), work: queue, backend: this.backendFor(proj, tab) }, {
+    const created: AgentSession = kind.start({ cwd, resume: t.sessionId, mode, model: t.wantModel, plan: this.heldToPlan(proj), env: this.displays.get(proj)?.state.env, browser: () => this.browserFor(proj), work: queue, backend: this.backendFor(proj, tab) }, {
       event: (body) => {
         this.agentUsed.set(k, Date.now());
         if (this.asideEvent(k, body)) return;
@@ -3436,7 +3694,8 @@ export class Manager {
         patchTool(ask.id, { perm: 'pending', permTitle: ask.title, permAlways: ask.always });
       },
       permissionDone: (id, decision, answers) => patchTool(id, { perm: decision, ...(answers ? { answers } : {}) }),
-      commands: (list) => {
+      commands: (reported) => {
+        const list = withOwn(kind.id, reported);
         this.commands.set(k, list);
         this.lastCommands.set(kind.id, list);
         void this.store.putMeta(`${kind.id}Commands`, list);
@@ -3453,6 +3712,19 @@ export class Manager {
         if (!cur || (cur.sessionId === sessionId && cur.model === model)) return;
         void this.saveTab({ ...cur, sessionId, model });
         this.announce();
+      },
+      subscribed: () => {
+        if (!this.store.getMeta<boolean>('claudePlan')) void this.store.putMeta('claudePlan', true);
+        // Signed in again: what was allowed for the time without holds no longer.
+        this.allowApi(proj, false);
+      },
+      signIn: ({ why, source, retry }) => {
+        // A question of lightshell's own is not asked again.
+        if (retry && !this.asides.has(k)) {
+          this.queue.set(k, [{ id: ++this.queueId, ...retry, said: true }, ...(this.queue.get(k) ?? [])]);
+          this.announceQueue(proj, tab);
+        }
+        this.askSignin(proj, tab, { why, source, held: !!retry });
       },
       idle: () => {
         this.agentUsed.set(k, Date.now());

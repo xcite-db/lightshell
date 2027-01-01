@@ -8,6 +8,10 @@ import { connect, type Socket } from 'node:net';
 const pad4 = (n: number) => (n + 3) & ~3;
 
 /** Opcodes of the core requests used. */
+const CHANGE_WINDOW_ATTRIBUTES = 2;
+const GET_GEOMETRY = 14;
+const INTERN_ATOM = 16;
+const GET_PROPERTY = 20;
 const QUERY_POINTER = 38;
 const QUERY_EXTENSION = 98;
 const CHANGE_KEYBOARD_MAPPING = 100;
@@ -17,6 +21,11 @@ const FAKE_INPUT = 2;
 const KEY_PRESS = 2;
 const BUTTON_PRESS = 4;
 const MOTION = 6;
+/** The event that a window came to be seen, and the mask that asks for those of the root's children. */
+const MAP_NOTIFY = 19;
+const SUBSTRUCTURE_NOTIFY = 0x80000;
+/** Window managers keep windows smaller than this for their own use. */
+const SMALLEST = 16;
 
 export const SHIFT_L = 0xffe1;
 
@@ -159,6 +168,7 @@ export class X11 {
       if (this.got.length < size) return;
       const b = this.got.subarray(0, size);
       this.got = this.got.subarray(size);
+      if ((b[0] & 0x7f) === MAP_NOTIFY && this.onWindow) void this.opened(b.readUInt32LE(8), this.onWindow);
       if (b[0] > 1) continue;
       const w = this.waiting.get(b.readUInt16LE(2));
       if (!w) continue;
@@ -166,6 +176,38 @@ export class X11 {
       if (b[0] === 1) w.resolve(b);
       else w.reject(new Error(`the screen refused a request (X error ${b[1]})`));
     }
+  }
+
+  /** Whether a window manager has said that it runs the screen, by a property of the root window. */
+  async managed(): Promise<boolean> {
+    const name = Buffer.from('_NET_SUPPORTING_WM_CHECK');
+    const atom = Buffer.alloc(8 + pad4(name.length));
+    atom.writeUInt16LE(name.length, 4);
+    name.copy(atom, 8);
+    const req = Buffer.alloc(24);
+    req.writeUInt32LE(this.root, 4);
+    req.writeUInt32LE((await this.ask(INTERN_ATOM, 0, atom)).readUInt32LE(8), 8);
+    req.writeUInt32LE(1, 20); // as much of it as says that it is there
+    return (await this.ask(GET_PROPERTY, 0, req)).readUInt32LE(8) !== 0;
+  }
+
+  private onWindow: (() => void) | undefined;
+
+  /** Calls `fn` whenever a window opens on the screen. */
+  windows(fn: () => void): void {
+    this.onWindow = fn;
+    const req = Buffer.alloc(16);
+    req.writeUInt32LE(this.root, 4);
+    req.writeUInt32LE(0x800, 8); // the attribute that is set: which events to be told of
+    req.writeUInt32LE(SUBSTRUCTURE_NOTIFY, 12);
+    this.send(CHANGE_WINDOW_ATTRIBUTES, 0, req);
+  }
+
+  private async opened(window: number, fn: () => void): Promise<void> {
+    const req = Buffer.alloc(8);
+    req.writeUInt32LE(window, 4);
+    const g = await this.ask(GET_GEOMETRY, 0, req).catch(() => undefined); // it may be gone already
+    if (g && g.readUInt16LE(16) >= SMALLEST && g.readUInt16LE(18) >= SMALLEST) fn();
   }
 
   /** Sends a request whose first four bytes are filled in here. */

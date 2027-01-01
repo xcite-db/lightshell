@@ -161,7 +161,7 @@ class Conn {
   private termBacklog = new Map<string, string>();
   private termListeners = new Map<string, (data: string) => void>();
   /** The Files tab a clicked path was opened in; a new object each time. */
-  revealed: { proj: string; tab: string } | null = null;
+  revealed: { proj: string; tab: string; from?: string } | null = null;
   private saves = 0;
   /** Object URLs of attached images already fetched, by proj#tab#seq#n; null when the image is gone. */
   private images = new Map<string, string | null>();
@@ -1095,7 +1095,8 @@ class Conn {
           else if (ev.k === 'tool' && ev.perm === 'pending' && !this.asked.has(ev.id)) {
             this.asked.add(ev.id);
             this.attention(m.proj, m.tab, 'Claude is waiting for you', ev.permTitle ?? ev.name);
-          } else return;
+          } else if (ev.k === 'signin' && ev.why !== 'asked') this.attention(m.proj, m.tab, 'Claude is waiting for you', 'It needs you to sign in');
+          else return;
           break;
         }
         const e = m.event;
@@ -1104,6 +1105,7 @@ class Conn {
         else t.events = [...t.events, e];
         // The finished text replaces what was streamed for it.
         if ((e.k === 'text' && !e.parent) || e.k === 'result' || e.k === 'error') t.live = '';
+        if (e.k === 'signin' && e.state === 'open' && e.why !== 'asked') this.attention(m.proj, m.tab, 'Claude is waiting for you', 'It needs you to sign in');
         if (e.k === 'result') this.attention(m.proj, m.tab, e.ok ? 'Claude finished' : 'Claude stopped', '');
         else if (e.k === 'tool' && e.perm === 'pending' && !this.asked.has(e.id)) {
           this.asked.add(e.id);
@@ -1132,7 +1134,7 @@ class Conn {
       case 'tabRevealed':
       case 'shellDraft':
       case 'fsRevealed':
-        this.revealed = { proj: m.proj, tab: m.tab };
+        this.revealed = { proj: m.proj, tab: m.tab, from: m.type === 'tabRevealed' ? m.from : undefined };
         break;
       case 'fsSaved': {
         const t = this.filesTab(m.proj, m.tab);

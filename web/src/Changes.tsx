@@ -495,6 +495,15 @@ export function ChangesTab({ project, tab, onNewTab }: { project: ProjectView; t
   useEffect(() => void conn.lookAtCheckouts(proj), [proj]);
   // Something else asked the tab for another checkout: that is what it shows.
   useEffect(() => setBranch(null), [tab.cwd]);
+  // (Heard here, as the pane starts anew when the tab is turned to another folder.)
+  useEffect(
+    () =>
+      conn.tap((m) => {
+        if (m.type !== 'gitStatus' || m.proj !== proj || m.tab !== tab.id || !m.movedFrom) return;
+        setNote({ ok: true, text: `The folder this tab showed no longer exists (${m.movedFrom}). It shows the project’s folder now.` });
+      }),
+    [proj, tab.id],
+  );
   const windows = c.info?.platform === 'win32';
   const at = treeOf(tab.cwd, o?.checkouts, windows) ?? o?.checkouts.find((w) => w.main);
   const holder = branch ? o?.checkouts.find((w) => w.branch === branch) : undefined;
@@ -506,8 +515,8 @@ export function ChangesTab({ project, tab, onNewTab }: { project: ProjectView; t
         branch={branch && !holder ? branch : undefined}
         onCheckout={(w) => {
           setBranch(null);
-          if (w.path === at?.path) return;
-          setNote(null);
+          // (Sent for the one shown too: a tab whose folder is gone is shown as the main checkout without being there.)
+          if (w.path !== at?.path) setNote(null);
           conn.send({ type: 'changesDir', proj, tab: tab.id, path: w.path });
         }}
         onBranch={(b) => setBranch(b.name)}
@@ -859,7 +868,7 @@ function ChangesPane({
     const off = conn.tap((m) => {
       if ((m.type !== 'gitStatus' && m.type !== 'gitDiff') || m.proj !== proj || m.tab !== tab.id) return;
       if (m.type === 'gitStatus') {
-        const { type: _t, proj: _p, tab: _b, ...rest } = m;
+        const { type: _t, proj: _p, tab: _b, movedFrom: _m, ...rest } = m;
         setSum(rest);
         // Follow the list: drop a file that is no longer changed, pick the first when none is picked.
         const cur = pickedRef.current;

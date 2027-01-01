@@ -19,6 +19,9 @@ import { X11, keysymOf } from './x11.js';
 const XVFB = process.env.LIGHTSHELL_XVFB || 'Xvfb';
 const WM = process.env.LIGHTSHELL_WM ?? 'openbox';
 
+/** Whether windows of what shells start go to the project's screen without being asked to: not with LIGHTSHELL_WINDOWS=desktop. */
+export const shellScreens = (): boolean => process.platform === 'linux' && process.env.LIGHTSHELL_WINDOWS !== 'desktop' && installed(XVFB);
+
 export const NO_XVFB =
   'Showing windows needs Xvfb on the server, which is not installed. On Debian or Ubuntu: sudo apt install xvfb. Then start the screen again.';
 
@@ -28,6 +31,8 @@ const BAND = 32;
 /** How often the screen is read while it is changing, and at the least while it is still. */
 const QUICK_MS = 40;
 const SLOW_MS = 250;
+/** From when a window manager says it is there until it is sure to notice windows. */
+const WM_READY_MS = 100;
 /** One turn of the wheel in a browser is about this many of its pixels. */
 const NOTCH = 100;
 
@@ -47,6 +52,8 @@ interface Hooks {
   frame(f: Frame): void;
   /** A viewer has more waiting to be sent than it takes in: pictures wait. */
   busy(): boolean;
+  /** A window opened on it. */
+  window(): void;
   /** The screen ended by itself. */
   gone(error?: string): void;
 }
@@ -109,7 +116,9 @@ export class Screen {
         const colours = head.readUInt32BE(4 * 19);
         if (depth !== 24 || bpp !== 32 || byteOrder !== 0 || red !== 0xff0000 || w !== width || h !== height) throw new Error('the screen keeps its picture in a form that is not understood');
         const x = await X11.connect(n, cookie);
+        x.windows(() => hooks.window());
         const wm = startWm({ ...process.env, ...env });
+        if (wm) await settled(x, wm.child);
         return new Screen({ display: env.DISPLAY, width, height, env, envFile: join(dir, 'env.sh'), wm: wm?.name }, dir, child, wm?.child, x, fd, headSize + 12 * colours, stride, hooks);
       } catch (e) {
         closeSync(fd);
@@ -304,10 +313,26 @@ function displayNumber(child: ChildProcess): Promise<number> {
   });
 }
 
+/**
+ * Waits for the window manager to have taken the screen over: a window that opens while it does
+ * is never shown. One that does not say when it has gets a second.
+ */
+async function settled(x: X11, wm: ChildProcess): Promise<void> {
+  const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  for (const until = Date.now() + 1000; Date.now() < until && wm.exitCode === null && wm.pid !== undefined; await pause(20)) {
+    // It says so a little before it listens for windows.
+    if (await x.managed()) return void (await pause(WM_READY_MS));
+  }
+}
+
+function installed(file: string): boolean {
+  return file.includes('/') ? existsSync(file) : (process.env.PATH ?? '').split(delimiter).some((d) => d && existsSync(join(d, file)));
+}
+
 function startWm(env: NodeJS.ProcessEnv): { name: string; child: ChildProcess } | undefined {
   const [file, ...args] = (WM === 'none' ? '' : WM).split(/\s+/);
   // Not installed: the screen works without, only less comfortably.
-  if (!file || !(file.includes('/') ? existsSync(file) : (process.env.PATH ?? '').split(delimiter).some((d) => d && existsSync(join(d, file))))) return undefined;
+  if (!file || !installed(file)) return undefined;
   const child = spawn(file, args, { env, stdio: 'ignore' });
   child.once('error', () => undefined);
   return { name: file.split('/').pop()!, child };

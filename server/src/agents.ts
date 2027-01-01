@@ -21,7 +21,8 @@ import type { BrowserPage } from './browser.js';
 import type { WorkApi } from './work.js';
 import { claudeAgent } from './claude.js';
 import { codexAgent } from './codex.js';
-import type { AgentInfo, AgentMode, ClaudeContext, ClaudeEventBody, ClaudeQuota, ClaudeTask, ImageData, ModelChoice, SlashCmd } from './protocol.js';
+import type { AgentInfo, AgentMode, ClaudeContext, ClaudeEventBody, ClaudeQuota, ClaudeTask, ImageData, ModelChoice, SlashCmd, StatusSection } from './protocol.js';
+import type { ShellKind } from './shell.js';
 
 /** The agent of tabs that name none: every tab made before there was a choice. */
 export const DEFAULT_AGENT = 'claude';
@@ -55,6 +56,13 @@ export interface AgentCallbacks {
   commands(list: SlashCmd[]): void;
   /** The models this session can be switched to. */
   models(list: ModelChoice[]): void;
+  /** The account is a subscription. Sessions started from now on get `plan`, until the user allows otherwise. */
+  subscribed(): void;
+  /**
+   * The session cannot go on until the user has signed in, or allowed that it is billed per use; it
+   * closes. `source`: what it would be billed to. `retry`: the message to send again after.
+   */
+  signIn(ask: { why: 'expired' | 'api'; source?: string; retry?: { text: string; images: ImageData[] } }): void;
   /** The current turn is over; the session is ready for the next message. */
   idle(): void;
   /** How full the context window is now. */
@@ -100,6 +108,10 @@ export interface AgentSession {
   decide?(id: string, decision: 'allow' | 'always' | 'deny'): boolean;
   /** Answers questions the agent put to the person, by question text. */
   answer?(id: string, answers: Record<string, string>): boolean;
+  /** What the agent says of its account and setup, for /status. */
+  status?(): Promise<StatusSection[]>;
+  /** Answers a question beside the work, for /btw. Called during a turn too. */
+  btw?(question: string): Promise<string>;
   /** Switches model for the turns that follow; undefined goes back to the default. */
   setModel?(model: string | undefined): Promise<void>;
   /** Switches to another of the kind's modes. */
@@ -122,6 +134,8 @@ export interface AgentStart {
   mode: string;
   /** The model the person picked, if any. */
   model?: string;
+  /** To be paid for with the user's subscription and nothing else: when that fails, `signIn` is called. */
+  plan?: boolean;
   /** More for the environment of what the agent runs, as the variables of the project's screen. */
   env?: Record<string, string>;
   /** The project's Browser tab, for an agent that can be given tools to drive it. */
@@ -150,13 +164,17 @@ export interface AgentKind {
   /** Its sessions report models to pick from (the `models` callback), and slash commands (`commands`). */
   models?: boolean;
   commands?: boolean;
+  /** Commands lightshell answers itself, of `login`, `status` and `btw`: those its sessions, or `login`, can do. */
+  own?: SlashCmd[];
+  /** The command that signs in to the agent, for a shell of this kind. */
+  login?(shell: ShellKind): string;
   /** How much the agent may do without asking, for the person to choose from; the first is the default. */
   modes?: AgentMode[];
   /** Why the agent cannot be used on this machine (not installed), or undefined when it can. */
   unavailable?(): string | undefined;
   start(opts: AgentStart, cb: AgentCallbacks): AgentSession;
   /** One answer to one question, with no tools and no conversation; used for commit messages. */
-  ask?(opts: { cwd: string; system: string; prompt: string; signal: AbortSignal }): Promise<string>;
+  ask?(opts: { cwd: string; system: string; prompt: string; signal: AbortSignal; plan?: boolean }): Promise<string>;
 }
 
 const kinds = new Map<string, AgentKind>();

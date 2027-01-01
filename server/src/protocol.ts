@@ -553,6 +553,12 @@ export interface SlashCmd {
   hint?: string;
 }
 
+/** A part of what /status shows. */
+export interface StatusSection {
+  title: string;
+  rows: { label: string; value: string }[];
+}
+
 export interface ProjectMeta {
   id: string;
   name: string;
@@ -1113,6 +1119,17 @@ export type ClaudeEventBody =
     }
   /** Something that happened to the conversation itself, such as being compacted or cleared. */
   | { k: 'note'; text: string }
+  /**
+   * The agent has to be signed in to. `why`: its sign-in does not work (any more), it would have been
+   * billed per use without the user having allowed that, or the user asked to sign in. `source`: what
+   * it could be billed to per use instead. `state`: waiting for the user, signing in in the shell tab
+   * `shell`, signed in, allowed to be billed per use, or no longer waited for.
+   */
+  | { k: 'signin'; why: 'expired' | 'api' | 'asked'; state: 'open' | 'running' | 'done' | 'api' | 'old'; source?: string; shell?: string; note?: string; held?: boolean }
+  /** The answer to /status. */
+  | { k: 'status'; sections: StatusSection[] }
+  /** A question on the side (/btw), of which the agent keeps nothing; answered once `a` or `error` is set. */
+  | { k: 'btw'; q: string; a?: string; error?: string }
   | { k: 'error'; text: string };
 
 export type ClaudeEvent = ClaudeEventBody & { seq: number; ts: number };
@@ -1501,7 +1518,8 @@ export type ClientMsg =
   | { type: 'renameTab'; proj: string; tab: string; title: string }
   | { type: 'closeTab'; proj: string; tab: string }
   | { type: 'openTab'; proj: string; tab: string; before?: number; limit?: number }
-  | { type: 'run'; proj: string; tab: string; text: string }
+  /** `screen`: the size for the project's screen, should this be the first command to need one. */
+  | { type: 'run'; proj: string; tab: string; text: string; screen?: { width: number; height: number } }
   | { type: 'input'; proj: string; tab: string; data: string }
   /** Gives the running command a terminal that takes every key, as if it had asked for one. */
   | { type: 'keys'; proj: string; tab: string }
@@ -1521,6 +1539,8 @@ export type ClientMsg =
   | { type: 'claudeInterrupt'; proj: string; tab: string }
   | { type: 'claudePermission'; proj: string; tab: string; id: string; decision: 'allow' | 'always' | 'deny' }
   | { type: 'claudeMode'; proj: string; tab: string; mode: string }
+  /** What to do about a `signin` entry: sign in, try again as it is, allow billing per use in this project, or leave it. */
+  | { type: 'claudeSignin'; proj: string; tab: string; act: 'login' | 'again' | 'api' | 'drop' }
   /** Lists a folder in a Files tab and makes it the tab's folder; without a path, the tab's current one. */
   | { type: 'fsList'; proj: string; tab: string; path?: string }
   /** Describes a file for preview and remembers it on the tab; null closes the preview. */
@@ -1648,7 +1668,8 @@ export type ServerMsg =
   | { type: 'cmdStart'; proj: string; tab: string; cmd: CommandRec }
   | { type: 'output'; proj: string; tab: string; seq: number; data: string }
   | { type: 'cmdEnd'; proj: string; tab: string; cmd: CommandRec }
-  | ({ type: 'gitStatus'; proj: string; tab?: string } & RepoStatus)
+  /** `movedFrom`: the tab's folder is gone, and it was just turned to the project's; this is where it was. */
+  | ({ type: 'gitStatus'; proj: string; tab?: string; movedFrom?: string } & RepoStatus)
   | { type: 'gitBranches'; proj: string; id: number; list: GitBranch[]; error?: string }
   /**
    * How a gitOp went. `text` says what was done. `diverged`: a pull needs to be told how to join the
@@ -1800,7 +1821,8 @@ export type ServerMsg =
   /** Answers fsReveal: the Files tab that now shows the path. */
   | { type: 'fsRevealed'; proj: string; tab: string }
   /** Answers browserReveal: the Browser tab that is opening the address. */
-  | { type: 'tabRevealed'; proj: string; tab: string }
+  /** Also sent to who ran a command when it opened a window: the Display tab; `from` is the shell tab, and only who still looks at that is taken there. */
+  | { type: 'tabRevealed'; proj: string; tab: string; from?: string }
   /** Answers shellReveal: the shell tab to show, and what to put in its command line. */
   | { type: 'shellDraft'; proj: string; tab: string; text: string }
   | {

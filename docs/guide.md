@@ -143,6 +143,8 @@ in the default branch (+), and the agents working in it; then the branches that
 are not checked out anywhere. Pick a checkout and the tab turns to it. Pick a
 branch to read what it adds to the default branch, by file or by commit;
 **Not in main** does that for the checkout you are in.
+When the folder a tab shows is deleted, the tab goes back to the project's folder
+and says so.
 
 - **Changed files** are listed at the left; pick one to see its differences.
   Write a message and press **Commit** (Ctrl+Enter). Untick a file to leave
@@ -297,20 +299,31 @@ page needs no approval; Claude asks before actions like for any other tool.
 
 A Display tab is a screen on the server for programs that open windows, for
 when lightshell is used from another computer and the server's own screen is
-out of sight. **Start the screen** makes one for the project, at the size of
-the tab or one you choose. Type a program in the bar and press **Start**: it
-runs in the “run” shell tab and its window opens on the screen, where it takes
-this computer's mouse and keyboard, pasted text included. Shell and agent tabs
-opened in the project after the screen started send their windows there too;
-**Copy shell setup** gives the line that makes an older shell do so.
+out of sight. Run a program in a shell tab and its window opens there: the
+project's screen is started with the first command, and when a window opens you
+are taken to the Display tab, which is made if there is none. The window takes
+this computer's mouse and keyboard, pasted text included.
+
+**Start the screen** in a Display tab does so by hand, at the size of the tab
+or one you choose, and the bar above it runs a program in the “run” shell tab.
+Agent tabs send their windows to the screen when it was there before their
+session started. **Copy shell setup** gives the line that makes a terminal
+outside lightshell do so.
+
+To have windows open on the server's own desktop instead, start lightshell with
+`LIGHTSHELL_WINDOWS=desktop`, or set `DISPLAY` (and `WAYLAND_DISPLAY`) back in
+one shell tab: what you set there stays. A program that hands over to a copy of
+itself already running on the desktop, as web browsers do, may still open there.
 
 **Fit** shrinks the screen to the tab, **1:1** shows it at its own size.
 **Stop** ends the screen and the programs on it, as does closing the project's
-last Display tab. On a phone or tablet a tap clicks, a drag drags, a long press
+last Display tab; the next command in a shell tab starts a new one. On a phone or tablet a tap clicks, a drag drags, a long press
 is a right click, two fingers scroll, and **⌨** brings up the keyboard.
 
 This needs a Linux server with Xvfb installed (`sudo apt install xvfb`); the
-tab says so when it is missing. The screen is not accelerated, so programs
+tab says so when it is missing, and windows then open wherever the server's
+own programs do. On a server short of memory the screen is started only once
+the project has a Display tab. The screen is not accelerated, so programs
 draw with the processor; sound and the clipboard are not carried, and the
 screen keeps the size it was started with. When `openbox` is installed
 (or the window manager named in `LIGHTSHELL_WM`; `none` for none) windows have

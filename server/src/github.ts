@@ -2,7 +2,9 @@
 // password or token of its own: whoever `gh auth login` signed in is who acts.
 
 import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
 
+import { cannotStart } from './git.js';
 import type { GhAccount, GhIssue, GhIssueDetail, GhLabel, GhLineComment, GhPull, GhPullDetail, GhRun, GhRunDetail, GhWorkflow } from './protocol.js';
 
 const MINUTE = 60_000;
@@ -25,7 +27,7 @@ function gh(cwd: string, args: string[], timeout = MINUTE): Promise<string> {
       },
       (err, stdout, stderr) => {
         if (!err) return resolve(stdout);
-        if ((err as { code?: unknown }).code === 'ENOENT') return reject(new Error(NOT_INSTALLED));
+        if ((err as { code?: unknown }).code === 'ENOENT') return reject(cannotStart(cwd, NOT_INSTALLED));
         if ((err as { killed?: boolean }).killed) return reject(new Error('GitHub took too long to answer.'));
         const said = `${stderr}\n${stdout}`;
         if (/gh auth login|not logged in|authentication required|HTTP 401/i.test(said)) return reject(new Error(NOT_SIGNED_IN));
@@ -45,7 +47,7 @@ export async function ghAccount(cwd: string, fresh = false): Promise<GhAccount> 
   try {
     // Older versions print this on stderr.
     const said = await new Promise<string>((resolve, reject) => {
-      execFile(GH, ['auth', 'status'], { cwd, timeout: 20_000, windowsHide: true, env: { ...process.env, NO_COLOR: '1' } }, (err, stdout, stderr) => {
+      execFile(GH, ['auth', 'status'], { cwd: existsSync(cwd) ? cwd : undefined, timeout: 20_000, windowsHide: true, env: { ...process.env, NO_COLOR: '1' } }, (err, stdout, stderr) => {
         if (err && (err as { code?: unknown }).code === 'ENOENT') reject(err);
         else resolve(`${stdout}\n${stderr}`);
       });

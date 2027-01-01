@@ -14,6 +14,17 @@ const FIT_KEY = 'lightshell.displayFit';
 /** The height the bar above the screen takes once there is a screen. */
 const BAR = 47;
 
+/** The size for a screen that is started for a command: the one last chosen, or as large as a Display tab would be. */
+export function screenSize(): { width: number; height: number } {
+  const chosen = /^(\d+)x(\d+)$/.exec(localStorage.getItem(SIZE_KEY) ?? '');
+  if (chosen) return { width: +chosen[1], height: +chosen[2] };
+  const main = document.querySelector('main');
+  const tabs = main?.querySelector('.tabs')?.clientHeight ?? 40;
+  const even = (n: number) => Math.floor(n / 2) * 2;
+  // Not as small as a phone: few programs' windows fit there.
+  return { width: Math.max(1024, even(main?.clientWidth ?? 1280)), height: Math.max(700, even((main?.clientHeight ?? 800) - tabs - BAR)) };
+}
+
 /** The pixels of a picture's parts: base64, then deflate, undone. */
 async function pixels(data: string): Promise<ArrayBuffer> {
   const bin = atob(data);
@@ -215,7 +226,7 @@ export function DisplayPane({ proj, tab, root, onRun }: { proj: string; tab: Tab
           <button
             type="button"
             className="ghost bordered small"
-            title={`New shell and agent tabs in this project open their windows here. A shell that was open before does after this line, which this copies:\n${setup}`}
+            title={`Programs run in this project's shell tabs, and new agent tabs, open their windows here. A terminal outside lightshell does after this line, which this copies:\n${setup}`}
             onClick={() => {
               void navigator.clipboard?.writeText(setup).then(
                 () => {

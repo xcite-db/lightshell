@@ -223,6 +223,16 @@ async function main(): Promise<void> {
   process.env.LIGHTSHELL_AGENTS = join(here, 'echo-agent.ts');
   // Codex is played by a script that prints what the real one prints.
   if (process.platform !== 'win32') process.env.LIGHTSHELL_CODEX = join(here, 'fake-codex.mjs');
+  if (process.platform !== 'win32') {
+    process.env.LIGHTSHELL_CLAUDE = join(here, 'fake-claude.mjs');
+    process.env.FAKE_CLAUDE_DIR = mkdtempSync(join(tmpdir(), 'lightshell-fake-claude-'));
+    // A Console sign-in, which Claude Code uses when the subscription's has expired.
+    process.env.ANTHROPIC_CONFIG_DIR = process.env.FAKE_CLAUDE_DIR;
+    mkdirSync(join(process.env.FAKE_CLAUDE_DIR, 'credentials'));
+    writeFileSync(join(process.env.FAKE_CLAUDE_DIR, 'credentials', 'default.json'), '{}');
+    delete process.env.ANTHROPIC_API_KEY;
+    delete process.env.ANTHROPIC_AUTH_TOKEN;
+  }
   // Where an agent works, told from its commands.
   {
     const at = resolve(tmpdir(), 'r');
@@ -951,6 +961,25 @@ async function main(): Promise<void> {
       tl = await trees;
       check('it is removed when asked to anyway', !!tl.op?.ok && tl.list.length === 1 && !existsSync(side.path), tl);
       check('its tab goes back to the project folder', await back, c.projects.at(-1)!.tabs);
+      // One deleted by something else, such as an agent that tidies up after itself.
+      const root = c.projects.at(-1)!.root;
+      const lost = join(root, '.claude', 'worktrees', 'lost');
+      execFileSync('git', ['worktree', 'add', '-q', '--detach', lost], { cwd: root, stdio: 'ignore' });
+      const sent = c.wait((m) => m.type === 'projects' && m.projects.at(-1)!.tabs.find((t) => t.id === wtab.id)?.cwd === lost, 5000).then(() => true, () => false);
+      c.send({ type: 'changesDir', proj: repo, tab: wtab.id, path: lost });
+      const wasThere = await sent;
+      execFileSync('git', ['worktree', 'remove', '--force', lost], { cwd: root, stdio: 'ignore' });
+      const diff = c.wait<Extract<ServerMsg, { type: 'gitDiff' }>>((m) => m.type === 'gitDiff' && m.tab === wtab.id);
+      c.send({ type: 'gitDiff', proj: repo, tab: wtab.id, path: 'b.txt' });
+      const said2 = (await diff).error ?? '';
+      check('a folder that is gone is not taken for a missing git', wasThere && said2.includes('no longer exists') && said2.includes(lost), said2);
+      for (const first of [true, false]) {
+        wst = c.wait<Extract<ServerMsg, { type: 'gitStatus' }>>((m) => m.type === 'gitStatus' && m.tab === wtab.id);
+        c.send({ type: 'gitStatus', proj: repo, tab: wtab.id });
+        const st = await wst;
+        const at = c.projects.at(-1)!.tabs.find((t) => t.id === wtab.id)?.cwd;
+        check(first ? 'a Changes tab whose folder is gone turns to the project folder, and says so' : 'which it says only once', !st.error && !!st.branch && at === root && st.movedFrom === (first ? lost : undefined), [st, at]);
+      }
     }
     // ---- Changes tab: commit, branches, push, pull, merge ----
     type Status = Extract<ServerMsg, { type: 'gitStatus' }>;
@@ -1808,6 +1837,87 @@ async function main(): Promise<void> {
   c.send({ type: 'openTab', proj, tab: ctab });
   check('a Claude tab opens with a command list', Array.isArray((await chist).commands));
   check('a Claude tab opens with its list of subagents and background commands', Array.isArray((await chist).tasks));
+
+  // ---- Claude: signing in, and never billed per use unasked ----
+  if (!windows) {
+    const fdir = process.env.FAKE_CLAUDE_DIR!;
+    const plan = (is: string) => writeFileSync(join(fdir, 'plan'), is);
+    const billed = () => (existsSync(join(fdir, 'billed')) ? readFileSync(join(fdir, 'billed'), 'utf8') : '');
+    type Ev = Extract<ServerMsg, { type: 'claudeEvent' }>;
+    const before = new Set(c.projects[0].tabs.map((t) => t.id));
+    c.send({ type: 'createTab', proj, kind: 'claude' });
+    await c.wait((m) => m.type === 'projects' && m.projects[0].tabs.some((t) => !before.has(t.id)));
+    const ct = c.projects[0].tabs.find((t) => !before.has(t.id))!.id;
+    c.send({ type: 'openTab', proj, tab: ct });
+    const next = (test: (e: Ev['event']) => boolean) => c.wait<Ev>((m) => m.type === 'claudeEvent' && m.tab === ct && test(m.event), 10_000).then((m) => m.event, () => undefined);
+    const says = (text: string) => next((e) => e.k === 'text' && e.text === text);
+    const card = () => next((e) => e.k === 'signin' && e.state === 'open');
+    const send = (text: string) => c.send({ type: 'claudeSend', proj, tab: ct, text });
+
+    plan('good');
+    let got = says('plan: one');
+    let over = next((e) => e.k === 'result');
+    send('one');
+    check('a Claude tab runs on the subscription', !!(await got));
+    await over;
+
+    // The sign-in expires, with a Console sign-in lying about that Claude Code would go on with.
+    plan('expired');
+    let asked = card();
+    send('two');
+    let e = await asked;
+    check('an expired sign-in asks, and names what else could be billed', e?.k === 'signin' && e.why === 'expired' && !!e.held && /Console/.test(e.source ?? ''), e);
+    check('nothing was billed per use', billed() === '', billed());
+
+    asked = card();
+    c.send({ type: 'claudeSignin', proj, tab: ct, act: 'again' });
+    check('trying again unchanged asks again', (await asked)?.k === 'signin' && billed() === '', billed());
+
+    // /login runs the agent's own sign-in in a shell tab, and the message goes on by itself.
+    got = says('plan: two');
+    over = next((x) => x.k === 'result' && x.ok);
+    const done = next((x) => x.k === 'signin' && x.state === 'done');
+    const ran = c.wait<Extract<ServerMsg, { type: 'cmdEnd' }>>((m) => m.type === 'cmdEnd', 10_000).catch(() => undefined);
+    send('/login');
+    check('/login signs in in a shell tab', / auth login --claudeai$/.test((await ran)?.cmd.text ?? ''), (await ran)?.cmd);
+    check('the tab hears of it', !!(await done));
+    check('and the message that failed is sent again', !!(await got));
+    await over;
+
+    // Answered here, also while Claude works.
+    const slow = says('plan: slow three');
+    over = next((x) => x.k === 'result');
+    const aside = next((x) => x.k === 'btw' && x.a !== undefined);
+    const status = next((x) => x.k === 'status');
+    send('slow three');
+    send('/btw what is this?');
+    send('/status');
+    e = await aside;
+    check('/btw is answered beside the work', e?.k === 'btw' && e.a === 'aside: what is this?', e);
+    e = await status;
+    check('/status says how it is signed in and billed', e?.k === 'status' && e.sections.some((s) => s.rows.some((r) => r.label === 'Login method' && r.value === 'plan')) && e.sections.some((s) => s.rows.some((r) => r.label === 'Billing' && /subscription/.test(r.value))), e);
+    check('the turn goes on meanwhile', !!(await slow));
+    await over;
+
+    // Only the user's word lets it be billed.
+    plan('expired');
+    asked = card();
+    send('four');
+    await asked;
+    got = says('console: four');
+    over = next((x) => x.k === 'result' && x.ok);
+    c.send({ type: 'claudeSignin', proj, tab: ct, act: 'api' });
+    check('billing per use starts when the user allows it', !!(await got) && billed() === 'console: four\n', billed());
+    await over;
+
+    const hist = c.wait<Extract<ServerMsg, { type: 'claudeHistory' }>>((m) => m.type === 'claudeHistory' && m.tab === ct);
+    c.send({ type: 'openTab', proj, tab: ct });
+    const h = await hist;
+    check('a message sent again is in the conversation once', h.events.filter((x) => x.k === 'user').map((x) => (x.k === 'user' ? x.text : '')).join() === 'one,two,slow three,four', h.events.map((x) => x.k));
+    check('the command menu has them', ['login', 'status', 'btw', 'compact'].every((n) => h.commands.some((x) => x.name === n)), h.commands);
+    for (const t of c.projects[0].tabs.filter((x) => !before.has(x.id))) c.send({ type: 'closeTab', proj, tab: t.id });
+    await c.wait((m) => m.type === 'projects' && m.projects[0].tabs.length === before.size);
+  }
 
   // ---- An agent other than Claude, added as a module ----
   {
@@ -2759,6 +2869,26 @@ async function main(): Promise<void> {
     st = c.wait<State>((m) => m.type === 'displayState' && m.proj === sp && m.state === null);
     c.send({ type: 'closeTab', proj: sp, tab: dtab });
     check('the screen ends when its last tab is closed', (await st).state === null);
+    // The same shell, open since before: its next command has a new screen.
+    st = c.wait<State>((m) => m.type === 'displayState' && m.proj === sp && !!m.state);
+    const now = await c.run(sp, shell, 'echo "d=$DISPLAY,$XAUTHORITY"');
+    const anew = (await st).state;
+    check('a command in a shell has a screen without one being asked for', now.out === `d=${anew?.display},${anew?.env.XAUTHORITY}` && now.cmd.exit === 0, now.out);
+    check('and no Display tab is made while nothing opens a window', !mine().tabs.some((t) => t.type === 'display'));
+    await c.run(sp, shell, 'export DISPLAY=:77');
+    const kept = await c.run(sp, shell, 'false; echo "$?"; echo "d=$DISPLAY"');
+    check('what the user sets in the shell stays', kept.out.endsWith('d=:77'), kept.out);
+    const prog = ['xclock', 'xeyes', 'xterm'].find(onPath);
+    if (prog) {
+      // As the first command there is a screen for: its window opens the moment the screen is there.
+      st = c.wait<State>((m) => m.type === 'displayState' && m.proj === sp && m.state === null);
+      c.send({ type: 'displayStop', proj: sp });
+      await st;
+      const shown = c.wait<Extract<ServerMsg, { type: 'tabRevealed' }>>((m) => m.type === 'tabRevealed' && m.proj === sp, 15_000).catch(() => undefined);
+      await c.run(sp, shell, `${prog} >/dev/null 2>&1 &`);
+      const to = await shown;
+      check('a window that a command opens is shown in a Display tab', !!to && to.from === shell && mine().tabs.some((t) => t.id === to.tab && t.type === 'display'), to);
+    }
     c.send({ type: 'deleteProject', proj: sp });
     await c.wait((m) => m.type === 'projects' && !m.projects.some((p) => p.id === sp));
   }
